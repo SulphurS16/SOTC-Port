@@ -1250,6 +1250,14 @@ fn write_counts() {
 
 pub fn shutdown(code: i32) -> ! {
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    // (A graphics driver that never comes back from a call doesn't keep the program: `native::still_there`.)
+    let _ = std::thread::Builder::new().name("the end".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(25));
+        warn!("the program ends without waiting any longer");
+        crate::log::try_flush();
+        // SAFETY: this program.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+    });
     // A save being written finishes first.
     hle::libs::savedata::wait_writes(Duration::from_secs(3));
     window::restore_display();
@@ -1272,6 +1280,28 @@ pub fn shutdown(code: i32) -> ! {
     }
     loop {
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Nothing has been shown for ten seconds: what every thread is in, for the log.
+fn standstill() {
+    // (Each part written out before the next: a part that blocks on a lock a stuck thread holds kept the earlier parts in the log's buffer too, run 20261222-160014.)
+    thread::dump_threads("no flips");
+    crate::log::try_flush();
+    // (And where each fiber put aside waits: the game's jobs run on fibers, and a job that waits for another is one.)
+    info!("{}", hle::libs::fiber::report());
+    crate::log::try_flush();
+    // (And the game's job queues: where each job array is, which counters jobs wait for.)
+    info!("{}", jobdump::report());
+    crate::log::try_flush();
+    native::report();
+    crate::log::try_flush();
+    // (Where the port's own threads stand, the frame builder's above all: innermost first, as offsets in the modules; `tools/profile.py` or llvm-symbolizer names them from the executable.)
+    sampler::log_stacks("no flips", "");
+    // (Diagnosing the starts that hung while loading: whether waking the game's sleeping job workers lets the game go on, which would mean a wake-up was lost, not a start condition never met.)
+    if std::env::var("SOTC_WAKE_ON_STALL").is_ok_and(|v| v == "1") {
+        let n = hle::kernel::sync::wake_waiters("BPE JobWorkerThread");
+        warn!("no flips: {n} sleeping job workers woken (SOTC_WAKE_ON_STALL)");
     }
 }
 
@@ -1695,27 +1725,8 @@ fn main() {
         } else if flip > 0 && !hang_reported && last_flip_at.elapsed() > Duration::from_secs(10) {
             hang_reported = true;
             warn!("no flip for 10 s (last flip {flip})");
-            // (Each part written out before the next: a part that blocks on a lock a stuck thread holds kept the earlier parts in the
-            // log's buffer too, run 20261222-160014.)
-            thread::dump_threads("no flips");
-            crate::log::try_flush();
-            // (And where each fiber put aside waits: the game's jobs run on fibers, and a job that waits for another is one.)
-            info!("{}", hle::libs::fiber::report());
-            crate::log::try_flush();
-            // (And the game's job queues: where each job array is, which counters jobs wait for.)
-            info!("{}", jobdump::report());
-            crate::log::try_flush();
-            native::report();
-            crate::log::try_flush();
-            // (Where the port's own threads stand, the frame builder's above all: innermost first, as offsets in the modules;
-            // `tools/profile.py` or llvm-symbolizer names them from the executable.)
-            sampler::log_stacks("no flips", "");
-            // (Diagnosing the starts that hung while loading: whether waking the game's sleeping job workers lets the game go on,
-            // which would mean a wake-up was lost, not a start condition never met.)
-            if std::env::var("SOTC_WAKE_ON_STALL").is_ok_and(|v| v == "1") {
-                let n = hle::kernel::sync::wake_waiters("BPE JobWorkerThread");
-                warn!("no flips: {n} sleeping job workers woken (SOTC_WAKE_ON_STALL)");
-            }
+            // (By a thread of its own: a driver that never comes back from a call would keep this one, `native::still_there`.)
+            let _ = std::thread::Builder::new().name("report".into()).spawn(standstill);
         }
         if ticks % 8 == 0 && exception::break_stats_enabled() {
             exception::dump_break_stats();

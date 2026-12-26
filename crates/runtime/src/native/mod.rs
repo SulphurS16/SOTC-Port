@@ -410,10 +410,39 @@ pub fn touched(address: u64, write: bool, at: String) -> bool {
     CORE.get().is_some() && buffers::touched(address, write, at)
 }
 
-/// No frame has come for a while: whether the card still answers. (A lost one is told, `card_lost`, instead of a picture that stands still.)
+/// No frame has come for a while (asked once a second): whether the card still answers. (A lost one is told, `card_lost`, instead of a picture that stands still.)
+///
+/// A thread of its own asks: a driver that never comes back from a call keeps whoever made it, and with it the game stood still for good, its window's button to close it too. One without an answer
+/// at the thirtieth time counts as lost. (Times, not seconds: a PC that slept is no silent driver. After another port, bf1a8f1, and Another port, 2e92255.)
 pub fn still_there() {
-    if let Some(c) = CORE.get() {
-        c.g.still_there();
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    const SILENT: u32 = 30;
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    let Some(c) = CORE.get() else { return };
+    match ASKED.fetch_add(1, Relaxed) {
+        0 => {
+            let ask = move || {
+                deaf();
+                c.g.still_there();
+                ASKED.store(0, Relaxed);
+            };
+            if std::thread::Builder::new().name("asks the card".into()).spawn(ask).is_err() {
+                ASKED.store(0, Relaxed);
+            }
+        }
+        SILENT => {
+            crate::error!("the graphics driver doesn't answer any more");
+            crate::card_lost();
+        }
+        _ => {}
+    }
+}
+
+/// For a test (`fault driver`): as if the driver never came back from a call again.
+pub static DEAF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn deaf() {
+    while DEAF.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 

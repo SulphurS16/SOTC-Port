@@ -81,6 +81,7 @@ fn send(m: Message) {
                 let mut frame = super::between::begin();
                 let mut between = super::between::Between::default();
                 for m in from {
+                    super::deaf();
                     match m {
                         Message::List(l) => frame.add(core(), l),
                         Message::Flip(w) => show(w, std::mem::replace(&mut frame, super::between::begin()), &mut between),

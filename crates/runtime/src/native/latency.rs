@@ -49,6 +49,8 @@ pub enum Way {
 }
 
 impl Way {
+    const ALL: [Way; 4] = [Way::Off, Way::Own, Way::Reflex, Way::AntiLag];
+
     pub fn name(self) -> &'static str {
         match self {
             Way::Off => "off",
@@ -631,7 +633,7 @@ struct Phase {
     waits: Vec<f32>,
     slept: f64,
     /// Frames begun each way: off, the port's own, Reflex.
-    ways: [u32; 3],
+    ways: [u32; Way::ALL.len()],
     /// With V-Sync: from a frame's beginning to its being on the screen (ms).
     screen: Vec<f32>,
 }
@@ -715,7 +717,7 @@ fn summary(p: &Phase) -> String {
     } else {
         String::new()
     };
-    let ways: Vec<String> = [Way::Off, Way::Own, Way::Reflex, Way::AntiLag].iter().filter(|w| p.ways[**w as usize] > 0).map(|w| format!("{} {}", w.name(), p.ways[*w as usize])).collect();
+    let ways: Vec<String> = Way::ALL.iter().filter(|w| p.ways[**w as usize] > 0).map(|w| format!("{} {}", w.name(), p.ways[*w as usize])).collect();
     let screen = if p.screen.is_empty() {
         String::new()
     } else {
