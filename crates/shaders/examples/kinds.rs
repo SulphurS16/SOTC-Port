@@ -1,5 +1,5 @@
 //! Where the guess at what a program's images are (`emit::shapes`) was wrong in play: kinds <pack> <native-images.txt> [names]. By what was guessed and what they were;
-//! `names`: each program with the instructions that read such an image.
+//! `names`: each program with the instructions that read such an image (`tools/run/proglist.py` reads these lines).
 use shaders::{Class, Shape};
 use std::collections::{BTreeMap, HashMap};
 #[path = "pack.rs"]
@@ -46,8 +46,8 @@ fn main() {
             for (_, u) in &uses {
                 if !seen.insert(u.resource) { continue }
                 let real = kept.get(&h).and_then(|k| k.iter().find(|k| k.0 == u.resource));
-                println!("{:?}|{}|{:?}|{:?} {:?}{}|{}|{code:016x}|{}", p.stage, kind(&name), plan.resources[u.resource as usize].dwords.first(), u.shape, u.class, if u.storage { " written" } else { "" },
-                    real.map_or(if kept.contains_key(&h) { "as guessed".to_string() } else { String::new() }, |r| format!("{:?} {:?}", r.1, r.2)), &name[..name.len().min(120)]);
+                println!("{:?}|{}|{:?}|{:?} {:?}{}|{}|{code:016x}|{h:016x}|{}|{}", p.stage, kind(&name), plan.resources[u.resource as usize].dwords.first(), u.shape, u.class, if u.storage { " written" } else { "" },
+                    real.map_or(if kept.contains_key(&h) { "as guessed".to_string() } else { String::new() }, |r| format!("{:?} {:?}", r.1, r.2)), u.resource, &name[..name.len().min(120)]);
             }
         }
         let Some(k) = kept.get(&h).filter(|k| !k.is_empty()) else { continue };

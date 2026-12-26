@@ -356,7 +356,10 @@ pub struct Programs {
     more: Condvar,
     /// What earlier runs learned of programs' images, by their hash (`Program::images`); and the file that remembers. A start begins
     /// with it, and looks again all the same.
-    known: RwLock<(HashMap<u64, Vec<Kind>>, Option<std::path::PathBuf>)>,
+    /// (Each way they were met once, the last one first: near water the effects of water read a picture of whole numbers where the engine puts a stand-in of floats elsewhere.)
+    known: RwLock<(HashMap<u64, Vec<Vec<Kind>>>, Option<std::path::PathBuf>)>,
+    /// Programs' other editions, made when all else is: a program that changes from one to the other in play found the second not made yet, and the frame waited for a dozen of them at once.
+    alternates: Mutex<Vec<(&'static Program, u8)>>,
     /// Goes up when a settled program's edition changes: what was worked out with it is worked out anew.
     pub changed: AtomicU32,
     /// Sets of formats vertex programs' buffers have (`formats`).
@@ -475,8 +478,8 @@ pub struct Left {
 }
 
 /// Compute programs a helper has taken from its lines and is making (`Programs::computes_left`): those earlier runs dispatched or a
-/// dispatch waits for, and the others.
-static COMPUTING: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// dispatch waits for, the others, and other editions of known ones.
+static COMPUTING: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 /// The one of them all.
 static ALL: OnceLock<&'static Programs> = OnceLock::new();
@@ -532,6 +535,7 @@ impl Programs {
             merged: Default::default(),
             more: Condvar::new(),
             known: RwLock::default(),
+            alternates: Mutex::default(),
             changed: AtomicU32::new(0),
             sets: RwLock::default(),
             stands: Mutex::default(),
@@ -621,9 +625,10 @@ impl Programs {
                 for w in sets.into_iter().flatten() {
                     self.set(&p.sets, h, &w);
                 }
-                if let Some(k) = self.known.read().0.get(&h).filter(|k| !k.is_empty()) {
-                    p.others.write().push(Box::leak(Box::new(Edition { images: k.clone(), ..Default::default() })));
-                    p.edition.store(1, Relaxed);
+                if let Some(k) = self.known.read().0.get(&h) {
+                    let l: Vec<u8> = k.iter().filter_map(|k| p.edition_with(k, false)).collect();
+                    p.edition.store(l.first().copied().unwrap_or(0), Relaxed);
+                    self.alternates.lock().extend(l.iter().skip(1).map(|e| (p, *e)));
                 }
                 l.insert(h, p);
                 let kept = self.kept_with(h, &l);
@@ -758,6 +763,11 @@ impl Programs {
                         None => match q.pop_front() {
                             Some(p) => break (p, p.edition()),
                             None => {
+                                if let Some((p, e)) = self.alternates.lock().pop() {
+                                    counted = Some(2);
+                                    COMPUTING[2].fetch_add(1, Relaxed);
+                                    break (p, e);
+                                }
                                 if let Some(p) = Some(()).filter(|_| listed).and_then(|_| compute()) {
                                     counted = Some(1);
                                     break (p, p.edition());
@@ -913,16 +923,23 @@ impl Programs {
                 let [r, s, c] = n[..] else { return None };
                 Some((r, *SHAPES.get(s as usize)?, *CLASSES.get(c as usize)?))
             };
-            k.0.entry(hash).or_insert_with(|| rest.iter().filter_map(|x| one(x)).collect());
+            let (is, l) = (rest.iter().filter_map(|x| one(x)).collect::<Vec<_>>(), k.0.entry(hash).or_default());
+            if !l.contains(&is) {
+                l.push(is);
+            }
         }
     }
     /// What a program's images are, for the starts to come.
     fn keep_images(&self, p: &Program, images: &[Kind]) {
         let mut k = self.known.write();
-        if k.0.get(&p.hash).map_or(images.is_empty(), |l| l == images) {
+        let l = k.0.entry(p.hash).or_default();
+        if l.is_empty() && images.is_empty() {
             return;
         }
-        k.0.insert(p.hash, images.to_vec());
+        if let Some(i) = l.iter().position(|x| x == images) {
+            return l[..=i].rotate_right(1);
+        }
+        l.insert(0, images.to_vec());
         let Some(f) = &k.1 else { return };
         let number = |x: &Kind| format!(" {},{},{}", x.0, SHAPES.iter().position(|s| *s == x.1).unwrap_or(1), CLASSES.iter().position(|c| *c == x.2).unwrap_or(0));
         let l = format!("{:016x}{}\n", p.hash, images.iter().map(number).collect::<String>());

@@ -308,8 +308,8 @@ impl Gpu {
             }
             let layer = c"VK_LAYER_KHRONOS_validation".as_ptr();
             let layers: Vec<*const c_char> = if validate && entry.enumerate_instance_layer_properties().unwrap_or_default().iter().any(|l| l.layer_name_as_c_str() == Ok(c"VK_LAYER_KHRONOS_validation")) { vec![layer] } else { vec![] };
-            if validate && layers.is_empty() {
-                gpu_log!(1, "no validation layer found");
+            if validate {
+                gpu_log!(1, "{}", if layers.is_empty() { "no validation layer found" } else { "Vulkan's own checks are on" });
             }
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts).enabled_layer_names(&layers).flags(flags), None).map_err(|e| format!("Vulkan instance: {e}"))?;
             let debug = if debug {
