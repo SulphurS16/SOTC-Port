@@ -938,6 +938,11 @@ impl Gpu {
         self.memory.of_pc()
     }
 
+    /// Who has the card's memory (`Memory::who`).
+    pub fn who(&self, card: bool) -> Vec<(String, u64, u64)> {
+        self.memory.who(card)
+    }
+
     /// Bytes of video memory our own things take: blocks of those that stay, what of them is used, and the same for images that come and go (`usage::PASSING`).
     pub fn video_memory_of(&self) -> [u64; 4] {
         self.memory.of_device()

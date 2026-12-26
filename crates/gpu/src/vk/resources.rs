@@ -245,6 +245,7 @@ impl Gpu {
         unsafe { self.dev.update_descriptor_sets(&w, &[]) };
     }
 
+    #[track_caller]
     pub fn image(&'static self, d: &ImageDesc) -> Result<Image, String> {
         let depth = d.usage & usage::DEPTH != 0;
         let f = if depth { d.format.depth() } else { d.format };
@@ -398,6 +399,7 @@ impl Gpu {
         if self.sharing.len() > 1 { i.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.sharing) } else { i }
     }
 
+    #[track_caller]
     fn buffer_in(&'static self, size: u64, kind: Kind) -> Result<Buffer, String> {
         use vk::BufferUsageFlags as U;
         let mut usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER;
@@ -411,10 +413,12 @@ impl Gpu {
         if self.caps.rays { vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR } else { vk::BufferUsageFlags::empty() }
     }
     /// What a tree lies in.
+    #[track_caller]
     pub(crate) fn tree_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_for(size, Kind::Device, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
     }
 
+    #[track_caller]
     fn buffer_for(&'static self, size: u64, kind: Kind, usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let size = size.max(16).next_multiple_of(16);
         // SAFETY: as for images.
@@ -444,25 +448,31 @@ impl Gpu {
     }
 
     /// Device memory for `size` bytes.
+    #[track_caller]
     pub fn buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Device)
     }
     /// Memory the processor fills in order and the device reads.
+    #[track_caller]
     pub fn upload_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Upload)
     }
     /// As `upload_buffer`, but only in video memory the processor writes directly; an error where the device has none left.
+    #[track_caller]
     pub fn direct_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Direct)
     }
     /// The same for what is only copied from.
+    #[track_caller]
     pub fn staging_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Staging)
     }
     /// In the PC's memory, for what the device reads seldom.
+    #[track_caller]
     pub fn far_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Far)
     }
+    #[track_caller]
     pub fn readback_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_in(size, Kind::Readback)
     }

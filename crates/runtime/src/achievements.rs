@@ -46,7 +46,9 @@ pub fn set() -> &'static Set {
     static SET: OnceLock<Set> = OnceLock::new();
     SET.get_or_init(|| {
         let mut s = Set { trophies: Vec::new(), trp: Vec::new(), icons: Vec::new(), texts: Vec::new() };
-        if let Some(p) = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/trophy/trophy00.trp") {
+        // (`SOTC_TROPHIES=<file>`: one made for a test, `tools/run/trophies.py`.)
+        let file = std::env::var_os("SOTC_TROPHIES").map(Into::into);
+        if let Some(p) = file.or_else(|| crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/trophy/trophy00.trp")) {
             s.trp = std::fs::read(p).unwrap_or_default();
         }
         let b = &s.trp;

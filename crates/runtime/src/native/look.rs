@@ -351,6 +351,7 @@ pub fn control(line: &str) {
             crate::info!("native: {n} files' textures: {} MiB of their own, {} MiB of loaded parts, whole they would take {} MiB; all video memory: {} MiB used, {} MiB taken", own >> 20, parts >> 20, whole >> 20, used >> 20, reserved >> 20);
             let m = core().g.video_memory_of().map(|b| b >> 20);
             crate::info!("native: of the card's own: {} MiB taken for what stays ({} used), {} for loaded parts ({} used); the system grants {:?} MiB, counts {:?}", m[0], m[1], m[2], m[3], core().g.video_memory().map(|x| x[0] >> 20), core().g.video_memory().map(|x| x[1] >> 20));
+            crate::info!("native: beside our own things the driver has {:?} MiB of the card", core().g.beside().map(|b| b >> 20));
             crate::info!("native: the processor's memory, MiB handed out and taken: {}", crate::falloc::holds());
             let m = core().g.pc_memory_of();
             crate::info!("native: the PC's memory for the card: {} MiB taken ({} used) for what goes there, {} ({}) for what comes back, {} blocks rest empty", m[0] >> 20, m[1] >> 20, m[2] >> 20, m[3] >> 20, m[4]);
@@ -370,6 +371,10 @@ pub fn control(line: &str) {
                 crate::info!("native: {} other images: {} MiB; what isn't images: {} MiB", l.len(), sum >> 20, used.saturating_sub(sum + own + parts) >> 20);
                 for x in l.iter().take(40) {
                     crate::info!("native:   {:7.1} MiB {}", x.0 as f64 / 1048576.0, x.1);
+                }
+                for (card, name) in [(true, "the card's"), (false, "the PC's")] {
+                    crate::info!("native: {name} memory by who asked for it:");
+                    core().g.who(card).iter().take(24).for_each(|(at, n, b)| crate::info!("native:   {:7.1} MiB in {n} by {at}", *b as f64 / 1048576.0));
                 }
             }
         }

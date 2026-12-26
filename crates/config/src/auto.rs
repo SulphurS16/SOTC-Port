@@ -60,7 +60,13 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
     let (dw, dh, _) = h.display.unwrap_or((1920, 1080, 60));
     // Drawn as large as the screen where the card can; else smaller and brought up to it; on the slowest, up to less than the screen.
     let lines = |n: u32| ((dw * n / dh.max(1)) & !15, n);
-    let screens = [(dw, dh), lines(1080), lines(720)];
+    // (No larger than leaves the card's memory room for the game's textures: a million points take some 200 MiB, all else at least 2.5 GB.)
+    let most = match h.vram_mib {
+        1..=5500 => 1080,
+        5501..=7500 => 1440,
+        _ => u32::MAX,
+    };
+    let screens = [if dh > most { lines(most) } else { (dw, dh) }, lines(1080), lines(720)];
     let scales = [Upscaling::Native, Upscaling::UltraQuality, Upscaling::Quality, Upscaling::Balanced, Upscaling::Performance];
     let ms = |(w, hh): (u32, u32), s: f32| {
         let points = (w * hh) as f32 / 1e6;
@@ -94,8 +100,8 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
     // Finer than the PS4 where there is room for it, coarser where the picture is brought up from half its size.
     let whole = ms(screen, 1.0);
     let level = match scale {
-        Upscaling::Native if whole <= 5.5 => "ultra",
-        Upscaling::Native if whole <= 9.0 => "high",
+        Upscaling::Native if whole <= 5.5 && most > 1440 => "ultra",
+        Upscaling::Native if whole <= 9.0 && most > 1080 => "high",
         Upscaling::Performance => "low",
         _ => "ps4",
     };
@@ -144,6 +150,21 @@ mod tests {
         let (v, s) = choose(&hw(20.0, 0x8086, "Iris Xe", (1920, 1080)));
         assert_eq!((of(&v, "render_resolution"), of(&v, "detail"), of(&v, "anti_aliasing")), ("1280x720".into(), "low".into(), "xess".into()));
         assert!(s.contains("integrated"));
+    }
+
+    /// A fast card with little memory on a large screen: a picture its memory holds, shown as large as the screen.
+    #[test]
+    fn as_large_as_its_memory_holds() {
+        let on = |vram_mib: u64, slow: f32, display: (u32, u32)| {
+            let (v, _) = choose(&Hardware { vram_mib, ..hw(slow, 0x10de, "RTX 3050", display) });
+            (of(&v, "render_resolution"), of(&v, "detail"))
+        };
+        assert_eq!(on(4096, 1.0, (3840, 2160)), ("1920x1080".into(), "ps4".into()));
+        assert_eq!(on(4096, 1.0, (3440, 1440)).0, "2576x1080");
+        assert_eq!(on(4096, 5.0, (1920, 1080)).0, "display");
+        assert_eq!(on(6144, 1.0, (3840, 2160)), ("2560x1440".into(), "high".into()));
+        assert_eq!(on(6144, 1.0, (2560, 1440)).0, "display");
+        assert_eq!(on(12288, 1.0, (3840, 2160)).0, "display");
     }
 
     #[test]

@@ -90,8 +90,8 @@ struct Side {
 }
 impl Side {
     /// Room for a block, in the fullest piece that has it, so that the others empty; None: a new piece is needed.
-    fn place(&mut self, n: u64, not: Option<u32>) -> Option<(u32, u64)> {
-        let l = self.chunks.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| (i as u32, c))).filter(|(i, c)| Some(*i) != not && c.room.free >= n);
+    fn place(&mut self, n: u64, not: &[u32]) -> Option<(u32, u64)> {
+        let l = self.chunks.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| (i as u32, c))).filter(|(i, c)| !not.contains(i) && c.room.free >= n);
         let (_, i, at) = l.filter_map(|(i, c)| c.room.fits(n).map(|at| (c.room.free, i, at))).min()?;
         self.chunks[i as usize].as_mut().unwrap().room.take(at, n);
         Some((i, at))
@@ -111,10 +111,36 @@ impl Side {
             self.chunks[chunk as usize] = None;
         }
     }
+    /// Pieces that lie half empty or more, to be cleared: what is in them, `most` bytes at most, goes to the others, which have room for twice as much. (Of blocks of all ages, as they
+    /// come and go, the longest used one keeps a piece: after half a minute's ride 386 MiB were taken for 113, 2026-12-26.) None while little lies empty.
+    fn clear(&self, most: u64) -> Vec<u32> {
+        let l: Vec<(u64, u64)> = self.chunks.iter().map(|c| c.as_ref().map_or((0, 0), |c| (c.room.size - c.room.free, c.room.size))).collect();
+        cleared(&l, most).into_iter().map(|i| i as u32).collect()
+    }
     /// Bytes in use, and taken.
     fn used(&self) -> (u64, u64) {
         self.chunks.iter().flatten().fold((0, 0), |s, c| (s.0 + c.room.size - c.room.free, s.1 + c.room.size))
     }
+}
+
+/// `Side::clear` by what of each piece is used and how large it is.
+fn cleared(pieces: &[(u64, u64)], most: u64) -> Vec<u64> {
+    let (used, taken) = pieces.iter().fold((0, 0), |s, p| (s.0 + p.0, s.1 + p.1));
+    if taken - used <= (used / 4).max(4 * CHUNK[0]) {
+        return vec![];
+    }
+    let mut l: Vec<(u64, u64)> = pieces.iter().enumerate().filter(|(_, p)| p.1 == CHUNK[0] && p.0 <= p.1 / 2).map(|(i, p)| (p.0, i as u64)).collect();
+    l.sort_unstable();
+    let (mut moved, mut free, mut out) = (0, taken - used, vec![]);
+    for (n, i) in l {
+        free -= CHUNK[0] - n;
+        if moved + n > most || free < 2 * (moved + n) {
+            break;
+        }
+        moved += n;
+        out.push(i);
+    }
+    out
 }
 
 struct Block {
@@ -191,12 +217,15 @@ impl Still {
         (START..END).contains(&address)
     }
 
-    /// Room in a side for a block; `not`: in another piece than that one.
-    fn place(&self, a: &mut All, side: usize, bytes: u64, not: Option<u32>) -> Option<Place> {
+    /// Room in a side for a block; `not`: in other pieces than those, and `new`: in a new one if need be.
+    fn place(&self, a: &mut All, side: usize, bytes: u64, not: &[u32], new: bool) -> Option<Place> {
         let n = size(bytes);
         let alone = n > CHUNK[side] / 4;
         if !alone && let Some((chunk, at)) = a.sides[side].place(n, not) {
             return Some(Place { side, chunk, at });
+        }
+        if !new {
+            return None;
         }
         let whole = if alone { n.next_multiple_of(64 << 10) } else { CHUNK[side] };
         let b = if side == 0 { self.g.buffer(whole) } else { self.g.far_buffer(whole) };
@@ -226,10 +255,10 @@ impl Still {
             }
             None => return None,
         };
-        let place = match self.place(&mut a, full as usize, n, None) {
+        let place = match self.place(&mut a, full as usize, n, &[], true) {
             Some(p) => p,
             None => {
-                let Some(p) = self.place(&mut a, !full as usize, n, None) else {
+                let Some(p) = self.place(&mut a, !full as usize, n, &[], true) else {
                     a.free.push(number);
                     return None;
                 };
@@ -394,19 +423,16 @@ impl Still {
             room -= b;
             come.push(n);
         }
-        // Where nothing else is to be done, and pieces of the card's memory lie half empty: the emptiest one's blocks go to the others.
-        let mut whole = None;
-        if out.is_empty() && come.is_empty() && over > 0 {
-            let l = a.sides[0].chunks.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| (i, c))).filter(|(_, c)| c.room.free > c.room.size / 2 && c.room.size == CHUNK[0]);
-            let free: u64 = a.sides[0].chunks.iter().flatten().map(|c| c.room.free).sum();
-            if let Some((i, c)) = l.max_by_key(|x| x.1.room.free)
-                && free - c.room.free > 2 * (c.room.size - c.room.free)
-            {
-                whole = Some(i as u32);
-                come = a.blocks.iter().enumerate().filter_map(|(n, b)| b.as_ref().filter(|b| still(b) && b.place.side == 0 && b.place.chunk == i as u32).map(|_| n as u16)).collect();
-            }
-        }
-        if out.is_empty() && come.is_empty() {
+        // Pieces of the card's memory that lie nearly empty are cleared.
+        let bytes = |a: &All, l: &[u16]| l.iter().map(|n| size(a.blocks[*n as usize].as_ref().unwrap().bytes)).sum::<u64>();
+        let clear = a.sides[0].clear(ONCE.saturating_sub(bytes(a, &out) + bytes(a, &come)));
+        let within: Vec<u16> = if clear.is_empty() {
+            vec![]
+        } else {
+            let there = |b: &Block| still(b) && b.place.side == 0 && clear.contains(&b.place.chunk);
+            a.blocks.iter().enumerate().filter_map(|(n, b)| b.as_ref().filter(|b| there(b)).map(|_| n as u16)).filter(|n| !out.contains(n)).collect()
+        };
+        if out.is_empty() && come.is_empty() && within.is_empty() {
             return;
         }
         let mut c = match self.g.commands_on(Queue::Copies) {
@@ -416,13 +442,13 @@ impl Still {
         c.buffers(Access::All, Access::CopyFrom);
         c.barriers();
         let mut moves = vec![];
-        for (l, side) in [(out, 1), (come, 0)] {
+        for (l, side, new) in [(out, 1, true), (come, 0, true), (within, 0, false)] {
             for n in l {
                 let (bytes, from) = {
                     let b = a.blocks[n as usize].as_ref().unwrap();
                     (b.bytes, b.place)
                 };
-                let Some(to) = self.place(a, side, bytes, whole) else { break };
+                let Some(to) = self.place(a, side, bytes, if side == 0 { &clear } else { &[] }, new) else { break };
                 let at = |p: Place| a.sides[p.side].chunks[p.chunk as usize].as_ref().map(|k| (k.buffer.clone(), p.at));
                 let (Some((f, o)), Some((t, q))) = (at(from), at(to)) else { break };
                 c.copy_buffer(&f, o, &t, q, size(bytes).min(f.size - o).min(t.size - q));
@@ -517,6 +543,21 @@ mod tests {
         r.take(768, 1024);
         r.give(256, 512);
         assert_eq!((r.fits(512), r.fits(600)), (Some(256), Some(1792)));
+    }
+
+    /// Which pieces are cleared: the emptiest, as many as the others have room for, and none while little lies empty.
+    #[test]
+    fn half_empty_pieces_are_cleared() {
+        let few = |l: &[u64]| {
+            let mut n = l.to_vec();
+            n.sort_unstable();
+            n
+        };
+        // (The free bytes alone count here: what a piece's holes are is `Room`'s.)
+        let side = |used: &[u64]| -> Vec<(u64, u64)> { used.iter().map(|u| (*u << 20, CHUNK[0])).collect() };
+        assert_eq!(few(&cleared(&side(&[8, 8, 8, 8, 1, 7]), 48 << 20)), [0; 0]);
+        assert_eq!(few(&cleared(&side(&[1, 2, 1, 7, 2, 1, 6, 1]), 48 << 20)), [0, 2, 5, 7]);
+        assert_eq!(few(&cleared(&side(&[1, 2, 1, 7, 2, 1, 6, 1]), 2 << 20)), [0, 2]);
     }
 
     /// Addresses in the windows the programs know by their number.

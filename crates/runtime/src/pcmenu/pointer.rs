@@ -774,10 +774,10 @@ extern "sysv64" fn text(scale: f32, canvas: u64, place: u64, colour: u64, what: 
     }
 }
 /// Where the help line of the settings' pages goes instead, in a picture `high` units high: it hangs below the paper in the middle, and large menus have nothing below that. (Known by what it
-/// lies in, as wide as the picture and 300 high; only while a list is shown: other texts, the credits' for one, come from below on their own.)
+/// lies in, as wide as the picture and 300 high, or 1,920 wide on the page of items; only while a list is shown: other texts, the credits' for one, come from below on their own.)
 fn kept_in(at: (f32, f32), size: (f32, f32), high: f32) -> Option<[f32; 2]> {
     let lowest = high - 60.0;
-    let help = size.1 == 300.0 && size.0 > high && at.1 > lowest && at.1 < high + 200.0;
+    let help = (size.1 == 300.0 && size.0 > high || size.0 == 1920.0) && at.1 > lowest && at.1 < high + 200.0;
     (help && shown().iter().any(|g| read::<i32>(g + 0x190).is_some_and(|s| s >= 0))).then_some([at.0, lowest])
 }
 

@@ -50,13 +50,15 @@ pub struct Memory {
     pub(crate) size: u64,
     pub(crate) ptr: *mut u8,
     block: u32,
+    /// Where in the port it was asked for (`Allocator::who`).
+    by: Option<&'static std::panic::Location<'static>>,
 }
 
 impl Memory {
-    pub(crate) const NONE: Memory = Memory { raw: vk::DeviceMemory::null(), offset: 0, size: 0, ptr: std::ptr::null_mut(), block: u32::MAX };
+    pub(crate) const NONE: Memory = Memory { raw: vk::DeviceMemory::null(), offset: 0, size: 0, ptr: std::ptr::null_mut(), block: u32::MAX, by: None };
     /// An allocation of its own, outside the blocks.
     pub(crate) fn own(raw: vk::DeviceMemory, size: u64, ptr: *mut u8) -> Memory {
-        Memory { raw, offset: 0, size, ptr, block: u32::MAX - 1 }
+        Memory { raw, offset: 0, size, ptr, block: u32::MAX - 1, by: None }
     }
 }
 
@@ -119,6 +121,8 @@ pub(crate) struct Allocator {
     said: Mutex<Option<Said>>,
     /// Blocks of the card's memory not asked for because of that.
     spilled: std::sync::atomic::AtomicU64,
+    /// How many pieces and bytes of the card's memory (or of the PC's: false) each place in the port has.
+    who: Mutex<std::collections::BTreeMap<(bool, &'static str, u32), (u64, u64)>>,
 }
 
 unsafe impl Send for Allocator {}
@@ -126,7 +130,7 @@ unsafe impl Sync for Allocator {}
 
 impl Allocator {
     pub fn new(props: vk::PhysicalDeviceMemoryProperties, addresses: bool, direct: u64, budget: Option<(ash::Instance, vk::PhysicalDevice)>) -> Allocator {
-        Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, used: Default::default(), direct_used: Default::default(), budget, said: Mutex::new(None), spilled: Default::default() }
+        Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, used: Default::default(), direct_used: Default::default(), budget, said: Mutex::new(None), spilled: Default::default(), who: Default::default() }
     }
 
     /// How much of a heap the system leaves this program and how much it uses (asked at most four times a second, with what has been taken since): none without the extension, or where
@@ -174,6 +178,13 @@ impl Allocator {
     pub fn used(&self) -> (u64, u64) {
         let reserved = self.blocks.lock().iter().flatten().map(|b| b.size).sum();
         (self.used.load(std::sync::atomic::Ordering::Relaxed), reserved)
+    }
+
+    /// Who has the card's memory: file and line of the port, pieces, bytes, the most first. (`card` false: the PC's memory for the card.)
+    pub fn who(&self, card: bool) -> Vec<(String, u64, u64)> {
+        let mut l: Vec<_> = self.who.lock().iter().filter(|x| x.0.0 == card && x.1.0 > 0).map(|(k, w)| (format!("{}:{}", k.1, k.2), w.0, w.1)).collect();
+        l.sort_by_key(|x| std::cmp::Reverse(x.2));
+        l
     }
 
     /// The PC's memory taken for the device's use: bytes taken by blocks and used in them, what is written by the processor and what it reads, and how many blocks rest empty.
@@ -243,10 +254,17 @@ impl Allocator {
     }
 
     /// `spill`: it may lie in the PC's memory once what the system leaves of the card is used up (textures, which are only read; what is drawn into stays on the card all the same).
+    #[track_caller]
     pub fn alloc(&self, dev: &ash::Device, req: vk::MemoryRequirements, kind: Kind, class: Class, spill: bool) -> Result<Memory, String> {
         let types = self.types(kind, req.memory_type_bits);
+        let by = std::panic::Location::caller();
         for &ty in &types {
-            if let Some(m) = self.alloc_from(dev, req, ty, class, spill)? {
+            if let Some(mut m) = self.alloc_from(dev, req, ty, class, spill)? {
+                m.by = Some(by);
+                let mut who = self.who.lock();
+                let w = who.entry((self.on_card(ty), by.file(), by.line())).or_default();
+                *w = (w.0 + 1, w.1 + m.size);
+                drop(who);
                 trace(format_args!("+ {} {} {} {} {class:?} {ty}", m.block, m.offset, m.size, req.alignment));
                 self.used.fetch_add(m.size, std::sync::atomic::Ordering::Relaxed);
                 return Ok(m);
@@ -270,7 +288,7 @@ impl Allocator {
                 let x = blocks[i].as_mut().unwrap();
                 x.empty = None;
                 x.holes = if x.size > size { vec![(size, x.size - size)] } else { vec![] };
-                return Ok(Some(Memory { raw: x.raw, offset: 0, size, ptr: x.ptr, block: i as u32 }));
+                return Ok(Some(Memory { raw: x.raw, offset: 0, size, ptr: x.ptr, block: i as u32, by: None }));
             }
         } else {
             // The smallest hole that fits; where holes count, one in the fullest block, so that the others empty.
@@ -300,7 +318,7 @@ impl Allocator {
                 if at + size < o + n {
                     x.holes.insert(i, (at + size, o + n - at - size));
                 }
-                return Ok(Some(Memory { raw: x.raw, offset: at, size, ptr: if x.ptr.is_null() { x.ptr } else { x.ptr.wrapping_add(at as usize) }, block: b as u32 }));
+                return Ok(Some(Memory { raw: x.raw, offset: at, size, ptr: if x.ptr.is_null() { x.ptr } else { x.ptr.wrapping_add(at as usize) }, block: b as u32, by: None }));
             }
         }
         let t = self.props.memory_types[ty as usize];
@@ -360,7 +378,7 @@ impl Allocator {
                     blocks.len() - 1
                 }
             };
-            Ok(Some(Memory { raw, offset: 0, size, ptr, block: i as u32 }))
+            Ok(Some(Memory { raw, offset: 0, size, ptr, block: i as u32, by: None }))
         }
     }
 
@@ -377,6 +395,9 @@ impl Allocator {
         let mut blocks = self.blocks.lock();
         trace(format_args!("- {} {}", m.block, m.offset));
         let b = blocks[m.block as usize].as_mut().unwrap();
+        if let Some(by) = m.by && let Some(w) = self.who.lock().get_mut(&(self.on_card(b.ty), by.file(), by.line())) {
+            *w = (w.0 - 1, w.1 - m.size);
+        }
         let i = b.holes.partition_point(|h| h.0 < m.offset);
         b.holes.insert(i, (m.offset, m.size));
         if i + 1 < b.holes.len() && b.holes[i].0 + b.holes[i].1 == b.holes[i + 1].0 {

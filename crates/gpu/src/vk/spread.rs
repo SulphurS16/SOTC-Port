@@ -147,6 +147,7 @@ impl Gpu {
         self.sparse
     }
     /// A buffer of `size` bytes with nothing behind it yet: `parts` sees to its memory. Err: the device can't do that.
+    #[track_caller]
     pub fn spread(&'static self, size: u64) -> Result<Buffer, String> {
         use vk::BufferUsageFlags as U;
         if !self.sparse {
