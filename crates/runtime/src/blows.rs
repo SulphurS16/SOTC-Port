@@ -247,6 +247,11 @@ pub fn frame(wander: u64, colossus: u64) {
         row += &format!(" {:.4} {:.4} {:.4}", -w[0], w[1], w[2]);
         let (motion, into) = if wander == 0 { (0, 0.0) } else { (rd::<u64>(wander + 0x120 + 0x260), rd::<f32>(wander + 0x120 + 0x274)) };
         row += &format!(" {:#x} {into:.3}", motion.saturating_sub(b));
+        // (For what else happens at that moment, by the log's own clock.)
+        static WAS: AtomicU64 = AtomicU64::new(0);
+        if WAS.swap(motion, Relaxed) != motion {
+            crate::info!("blows: he does {:#x} from {time:.3} s on", motion.saturating_sub(b));
+        }
         for n in NUMBERS {
             row += &format!(" {:.3}", rd::<f32>(b + n));
         }

@@ -14,8 +14,10 @@ use std::path::{Path, PathBuf};
 pub const TITLE_ID: &str = "CUSA08809";
 /// All of them: Europe, America, Japan, Asia, China.
 pub const RELEASES: [&str; 5] = [TITLE_ID, "CUSA08034", "CUSA06648", "CUSA08804", "CUSA08805"];
-/// The game's newest update, for all of them.
+/// The game's newest update: seen for the first two and the fourth, taken for the others too.
 pub const VERSION: &str = "1.01";
+/// Those whose newest update nobody here has seen a list of: another number doesn't refuse them.
+const UNSURE: [&str; 2] = ["CUSA06648", "CUSA08805"];
 /// The add-ons by the names the game asks for them (0x52fe50), and what a player knows them by. They hold nothing: what they are lies in every copy.
 pub const ADD_ONS: [(&str, &str); 6] = [
     ("ANCIENTBOW000001", "Ancient Bow"),
@@ -302,6 +304,7 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Vec<Part> {
     let seen = there("eboot.bin").map(|p| program(&p));
     let known = matches!(&seen, Some(Seen::Sum(s)) if s == WANTS[0].sum);
     let ours = t.id == TITLE_ID || t.id.is_empty();
+    let sure = !UNSURE.contains(&t.id.as_str());
     let updated = dirs.iter().any(|d| is_update(d, &title(d)));
     let mut l = Vec::new();
     // (Its program tells for sure which it is; what the folder says of itself may be missing, or be another's.)
@@ -310,10 +313,11 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Vec<Part> {
         _ if known && ours => part(GAME, State::Right, ""),
         _ if !t.id.is_empty() && !RELEASES.contains(&t.id.as_str()) => part(GAME, State::Wrong, format!("This is {} ({}), another game.", t.name, t.id)),
         _ if known => part(GAME, State::Odd, format!("{} is untested but should play.", t.id)),
+        // (Of those the program decides as it starts: every place the port changes is looked at first, `places`.)
         _ if !t.version.is_empty() && t.version.as_str() < VERSION && !updated => {
-            part(GAME, State::Wrong, format!("The update {VERSION} is missing. It goes beside the game, in a folder named {}.", format_args!("{}-patch", if t.id.is_empty() { TITLE_ID } else { &t.id })))
+            part(GAME, if sure { State::Wrong } else { State::Odd }, format!("The update {VERSION} is missing. It goes beside the game, in a folder named {}.", format_args!("{}-patch", if t.id.is_empty() { TITLE_ID } else { &t.id })))
         }
-        _ if !t.version.is_empty() && t.version != VERSION => part(GAME, State::Wrong, format!("This is version {}. The port needs {VERSION}.", t.version)),
+        _ if !t.version.is_empty() && t.version != VERSION => part(GAME, if sure { State::Wrong } else { State::Odd }, format!("This is version {}. The port needs {VERSION}.", t.version)),
         _ => part(GAME, if t.id.is_empty() { State::Odd } else { State::Right }, if t.id.is_empty() { "sce_sys/param.sfo is missing." } else { "" }),
     });
     let sizes: Vec<u64> = WANTS.iter().map(|w| there(w.path).and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())).collect();
@@ -471,6 +475,10 @@ mod tests {
         assert_eq!(l[0].state, State::Right, "{:?}", l[0]);
         assert!(problems(&l).contains(&"eboot.bin is damaged. Copy it again.".to_string()));
         assert!(!l.iter().any(|p| p.says.starts_with("gameversion.txt")), "another release may have no such file");
+        // (Japan's and China's newest number isn't known: said, not refused.)
+        let d = Folder::new("unsure");
+        d.copy("CUSA06648", &[("TITLE_ID", "CUSA06648"), ("CATEGORY", "gd"), ("VERSION", "01.00")], true);
+        assert_eq!(check(&d.0, None)[0].state, State::Odd);
         let d = Folder::new("another");
         d.copy("x", &[("TITLE_ID", "CUSA03627"), ("TITLE", "Another port\u{2122}"), ("CATEGORY", "gd"), ("VERSION", "01.03")], true);
         let l = check(&d.0, None);
