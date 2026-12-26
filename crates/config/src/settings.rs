@@ -623,7 +623,7 @@ impl Default for Settings {
             filter: Filter::Bicubic,
             frame_limit: FrameLimit::Display,
             perf_overlay: false,
-            in_between_frames: false,
+            in_between_frames: true,
             // (Skip: on a first play, waiting for each new effect's compile
             // made a walk at Valus present 42 frames in 75 s against 139 --
             // run 20261102-023511.)
@@ -705,7 +705,7 @@ frame_limit = display
 # Shows the frame rate in the corner
 perf_overlay = off
 # Draws more frames for smoother motion when the card has time
-in_between_frames = off
+in_between_frames = on
 # off, on, reflex, boost or antilag
 low_latency = on
 # The buttons the menus show, auto, keyboard, xbox or playstation

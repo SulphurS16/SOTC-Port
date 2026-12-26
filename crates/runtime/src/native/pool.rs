@@ -8,7 +8,7 @@
 use super::core;
 use super::patch::{base, rd, wr};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The player's choice, MiB; 0: by the card.
@@ -33,6 +33,8 @@ struct State {
     frame: f32,
     unseen: u32,
     pool: u32,
+    /// When the budget was last changed.
+    told: Instant,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -76,7 +78,7 @@ fn loads() -> u32 {
 pub fn tend(ms: f32) {
     let now = Instant::now();
     let mut s = STATE.lock();
-    let s = s.get_or_insert_with(|| State { at: now - Duration::from_secs(9), frame: 0.033, unseen: 0, pool: 0 });
+    let s = s.get_or_insert_with(|| State { at: now - Duration::from_secs(9), frame: 0.033, unseen: 0, pool: 0, told: now });
     s.frame += (ms.clamp(1.0, 100.0) / 1e3 - s.frame) * 0.05;
     let unseen = ((1.0 / 6.0 / s.frame).ceil() as u32).clamp(5, 60);
     if unseen.abs_diff(s.unseen) > s.unseen / 5 && set(UNSEEN, unseen) {
@@ -91,8 +93,10 @@ pub fn tend(ms: f32) {
         0 => by_the_card(),
         n => n,
     };
-    // (Small changes aren't worth textures that go and come back.)
-    if (want < s.pool - s.pool / 32 || want > s.pool + s.pool / 8 || s.pool == 0 && want != 0) && set(POOL, want) {
+    // (Small changes aren't worth textures that go and come back; a smaller gain is taken once it has been there for a while.)
+    let more = if now - s.told > Duration::from_secs(8) { s.pool / 32 } else { s.pool / 8 };
+    if (want < s.pool - s.pool / 32 || want > s.pool + more || s.pool == 0 && want != 0) && set(POOL, want) {
+        s.told = now;
         if s.pool != 0 || want != GAMES {
             crate::info!("native: the game's textures may take {want} MiB (before: {})", if s.pool == 0 { GAMES } else { s.pool });
         }
@@ -100,15 +104,23 @@ pub fn tend(ms: f32) {
     }
 }
 
+/// What the levels take that are always there.
+static OWN: AtomicU64 = AtomicU64::new(0);
+pub fn own() -> u64 {
+    OWN.load(Relaxed)
+}
+
 /// What this card has for textures now.
 fn by_the_card() -> u32 {
     let g = core().g;
     let (_, [own, ..]) = core().textures.files();
+    OWN.store(own, Relaxed);
     let granted = g.video_memory().map_or((g.caps.video_memory as f64 * 0.85) as u64, |x| x[0]);
     // (All that is counted for this program but the streamed parts: programs' code, lists and what else the driver keeps are some 900 MiB beside our own things.)
     let [stays, _, parts, _] = g.video_memory_of();
-    // (Meshes nobody reads make room when textures want it: `heat`.)
-    let stays = g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts)).saturating_sub(super::heat::cold());
+    // (Meshes nobody reads make room when textures want it, and those that are read come before textures: `heat`.)
+    let (cold, near) = super::heat::wants();
+    let stays = (g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts)) + near).saturating_sub(cold);
     pool(granted, stays, own)
 }
 

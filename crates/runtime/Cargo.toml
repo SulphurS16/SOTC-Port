@@ -20,6 +20,7 @@ sdl = { path = "../sdl" }
 watch = { path = "../watch" }
 rays = { path = "../rays" }
 sotc-config = { path = "../config" }
+sotc-trophy = { path = "../trophy" }
 bpdata = { path = "../bpdata" }
 clib = { path = "../clib" }
 parking_lot = "0.12"

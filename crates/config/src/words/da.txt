@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	Det gemte spil er beskadiget. Gendan si
 There are too many saves.	Der er for mange gemte spil.
 The save can't be used.	Det gemte spil kan ikke bruges.
 # Achievements
+Trophy Key	Trofænøgle
+Saved	Gemt
+Clear	Ryd
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	Din PS4-trofænøgle, 32 tegn. Med den giver spillet sine trofæer navne.
+That is no trophy key. One has 32 digits from 0 to F.	Det er ikke en trofænøgle. En har 32 tegn fra 0 til F.
+The trophy key doesn't open this game's trophies.	Nøglen åbner ikke dette spils trofæer.
+The game's files hold no trophies.	Spillets filer har ingen trofæer.
+The trophy key is saved.	Trofænøglen er gemt.
+The trophy key can't be written. {}	Trofænøglen blev ikke gemt. {}
 Trophy Names	Trofænavne
 Choose the folder with your decrypted trophy files.	Vælg mappen med dine dekrypterede trofæfiler.
 There is no TROPCONF.SFM in that folder.	Der er ingen TROPCONF.SFM i den mappe.
@@ -296,7 +305,7 @@ The files can't be read.	Filerne kan ikke læses.
 The files can't be copied.	Filerne kan ikke kopieres.
 The trophies have their names from the next start on.	Trofæerne får deres navne ved næste start.
 Trophy {}	Trofæ {}
-Its name needs your decrypted trophy files.	Navnet kræver dine dekrypterede trofæfiler.
+Its name needs your PS4 trophy key.	Navnet kræver din PS4-trofænøgle.
 Hidden Trophy	Skjult trofæ
 Its name shows once you earn it.	Navnet vises, når du opnår det.
 Locked	Låst

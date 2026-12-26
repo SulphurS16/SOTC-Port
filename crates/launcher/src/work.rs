@@ -15,7 +15,6 @@ pub enum For {
     Game,
     Saves,
     Import,
-    Names,
 }
 
 #[derive(Debug)]

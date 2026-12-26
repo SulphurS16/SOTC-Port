@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	저장 데이터가 손상되었습니�
 There are too many saves.	저장 데이터가 너무 많습니다.
 The save can't be used.	이 저장 데이터는 사용할 수 없습니다.
 # Achievements
+Trophy Key	트로피 키
+Saved	저장됨
+Clear	지우기
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	32자리 PS4 트로피 키. 입력하면 트로피 이름이 표시됩니다.
+That is no trophy key. One has 32 digits from 0 to F.	트로피 키가 아닙니다. 0에서 F까지 32자리입니다.
+The trophy key doesn't open this game's trophies.	이 키로는 게임의 트로피를 열 수 없습니다.
+The game's files hold no trophies.	게임 파일에 트로피가 없습니다.
+The trophy key is saved.	트로피 키를 저장했습니다.
+The trophy key can't be written. {}	트로피 키를 저장할 수 없습니다. {}
 Trophy Names	트로피 이름
 Choose the folder with your decrypted trophy files.	복호화된 트로피 파일이 있는 폴더를 고르십시오.
 There is no TROPCONF.SFM in that folder.	그 폴더에 TROPCONF.SFM 파일이 없습니다.
@@ -296,7 +305,7 @@ The files can't be read.	파일을 읽을 수 없습니다.
 The files can't be copied.	파일을 복사할 수 없습니다.
 The trophies have their names from the next start on.	다음 시작부터 트로피 이름이 표시됩니다.
 Trophy {}	트로피 {}
-Its name needs your decrypted trophy files.	이름을 표시하려면 복호화된 트로피 파일이 필요합니다.
+Its name needs your PS4 trophy key.	이름을 보려면 PS4 트로피 키가 필요합니다.
 Hidden Trophy	숨겨진 트로피
 Its name shows once you earn it.	획득하면 이름이 표시됩니다.
 Locked	미획득

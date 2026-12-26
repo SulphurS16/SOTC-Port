@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?
 There are too many saves.
 The save can't be used.
 # Achievements
+Trophy Key
+Saved
+Clear
+Your PS4 trophy key, 32 digits. With it the game names its trophies.
+That is no trophy key. One has 32 digits from 0 to F.
+The trophy key doesn't open this game's trophies.
+The game's files hold no trophies.
+The trophy key is saved.
+The trophy key can't be written. {}
 Trophy Names
 Choose the folder with your decrypted trophy files.
 There is no TROPCONF.SFM in that folder.
@@ -296,7 +305,7 @@ The files can't be read.
 The files can't be copied.
 The trophies have their names from the next start on.
 Trophy {}
-Its name needs your decrypted trophy files.
+Its name needs your PS4 trophy key.
 Hidden Trophy
 Its name shows once you earn it.
 Locked

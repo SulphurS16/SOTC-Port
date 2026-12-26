@@ -348,7 +348,7 @@ fn picture(app: &mut App, paper: &mut Canvas, fonts: &dyn Words, (w, h): (u32, u
 }
 
 /// The same without a window, by a file's lines, for tests: `size W H SCALE`, `language NAME`, `at X Y`, `click X Y`, `wheel N`, `key NAME`, `text ...`, `page NAME`, `catch KEY`, `button NAME`
-/// (an input given to the control that waits), `picked game|saves|import|names PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came), `ended CODE`, `value KEY`, `said`,
+/// (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came), `ended CODE`, `value KEY`, `said`,
 /// `files`, `shot FILE`. What it finds goes to `FILE.out`.
 fn script(own: PathBuf, file: &Path) {
     let text = std::fs::read_to_string(file).unwrap_or_default();
@@ -387,7 +387,7 @@ fn script(own: PathBuf, file: &Path) {
             "button" => app.caught_button(sotc_config::bindings::parse_pad_input(rest)),
             "picked" => {
                 let (w, p) = rest.split_once(' ').unwrap_or((rest, ""));
-                app.told(Told::Picked(match w { "saves" => For::Saves, "import" => For::Import, "names" => For::Names, _ => For::Game }, Some(p.into())));
+                app.told(Told::Picked(match w { "saves" => For::Saves, "import" => For::Import, _ => For::Game }, Some(p.into())));
             }
             "ended" => app.told(Told::Ended(rest.parse().unwrap_or(1))),
             "wait" => {

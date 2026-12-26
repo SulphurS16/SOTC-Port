@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	Сохранение поврежден
 There are too many saves.	Слишком много сохранений.
 The save can't be used.	Это сохранение нельзя использовать.
 # Achievements
+Trophy Key	Ключ трофеев
+Saved	Сохранён
+Clear	Очистить
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	Ваш ключ трофеев PS4, 32 знака. С ним у трофеев появятся названия.
+That is no trophy key. One has 32 digits from 0 to F.	Это не ключ трофеев. В нём 32 знака от 0 до F.
+The trophy key doesn't open this game's trophies.	Ключ не открывает трофеи этой игры.
+The game's files hold no trophies.	В файлах игры нет трофеев.
+The trophy key is saved.	Ключ трофеев сохранён.
+The trophy key can't be written. {}	Ключ трофеев не записывается. {}
 Trophy Names	Названия трофеев
 Choose the folder with your decrypted trophy files.	Выберите папку с расшифрованными файлами трофеев.
 There is no TROPCONF.SFM in that folder.	В этой папке нет файла TROPCONF.SFM.
@@ -296,7 +305,7 @@ The files can't be read.	Не удается прочитать файлы.
 The files can't be copied.	Не удается скопировать файлы.
 The trophies have their names from the next start on.	Названия трофеев появятся при следующем запуске.
 Trophy {}	Трофей {}
-Its name needs your decrypted trophy files.	Для названия нужны ваши расшифрованные файлы трофеев.
+Its name needs your PS4 trophy key.	Для названия нужен ваш ключ трофеев PS4.
 Hidden Trophy	Скрытый трофей
 Its name shows once you earn it.	Название видно после получения.
 Locked	Не получен

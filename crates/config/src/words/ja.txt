@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	セーブデータが破損していま
 There are too many saves.	セーブデータが多すぎます。
 The save can't be used.	このセーブデータは使用できません。
 # Achievements
+Trophy Key	トロフィーキー
+Saved	保存済み
+Clear	消去
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	32桁のPS4トロフィーキー。入力するとトロフィーの名前が表示されます。
+That is no trophy key. One has 32 digits from 0 to F.	トロフィーキーではありません。0からFの32桁です。
+The trophy key doesn't open this game's trophies.	このキーではゲームのトロフィーを開けません。
+The game's files hold no trophies.	ゲームのファイルにトロフィーがありません。
+The trophy key is saved.	トロフィーキーを保存しました。
+The trophy key can't be written. {}	トロフィーキーを保存できません。{}
 Trophy Names	トロフィーの名前
 Choose the folder with your decrypted trophy files.	復号済みトロフィーファイルのあるフォルダを選んでください。
 There is no TROPCONF.SFM in that folder.	そのフォルダにTROPCONF.SFMがありません。
@@ -296,7 +305,7 @@ The files can't be read.	ファイルを読み込めません。
 The files can't be copied.	ファイルをコピーできません。
 The trophies have their names from the next start on.	次回の起動からトロフィーの名前が表示されます。
 Trophy {}	トロフィー{}
-Its name needs your decrypted trophy files.	名前の表示には復号済みトロフィーファイルが必要です。
+Its name needs your PS4 trophy key.	名前の表示にはPS4のトロフィーキーが必要です。
 Hidden Trophy	隠しトロフィー
 Its name shows once you earn it.	獲得すると名前が表示されます。
 Locked	未獲得

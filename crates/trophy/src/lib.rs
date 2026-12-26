@@ -11,10 +11,14 @@
 //! the files' signature comment (`<!--Sce-Np-Trophy-Signature: ..-->`, then
 //! the XML) or an XML declaration. The decrypted files are game-derived:
 //! written under the user's folders only.
+//!
+//! The trophy key is the player's own, entered in the launcher and kept in
+//! `trophy-key.txt` in their folder; it is never shipped, shown again or
+//! logged. (`key_in` and the key's file are Another port's.)
 
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A `.trp` entry: name, offset and size in the file.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +146,57 @@ pub fn np_comm_ids(npbind: &[u8]) -> Vec<String> {
     out
 }
 
+/// The file the player's trophy key is kept in.
+pub fn key_path(user: &Path) -> PathBuf {
+    user.join("trophy-key.txt")
+}
+/// The key kept there, when there is one.
+pub fn read_key(user: &Path) -> Option<[u8; 16]> {
+    key_in(&std::fs::read_to_string(key_path(user)).ok()?)
+}
+/// Keeps the key there (32 hex digits).
+pub fn write_key(user: &Path, key: &[u8; 16]) -> std::io::Result<()> {
+    std::fs::create_dir_all(user)?;
+    std::fs::write(key_path(user), key.iter().map(|b| format!("{b:02X}")).collect::<String>() + "\r\n")
+}
+
+/// 16 bytes from text holding 32 hex digits - in one word, or in groups
+/// split by spaces, dashes or colons - or from a C# byte array
+/// (`0x21, 0xF4, ...`).
+pub fn key_in(t: &str) -> Option<[u8; 16]> {
+    if t.contains("0x") || t.contains("0X") {
+        let bytes: Vec<u8> = t.split(|c: char| !c.is_ascii_alphanumeric()).filter_map(|w| w.strip_prefix("0x").or_else(|| w.strip_prefix("0X"))).filter_map(|h| u8::from_str_radix(h, 16).ok()).collect();
+        return bytes.try_into().ok();
+    }
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit());
+    let words: Vec<&str> = t.split(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | ',' | ';' | '"' | '\'')).filter(|w| !w.is_empty()).collect();
+    // (One word of 32 digits; else a run of hex words that makes 32.)
+    let found = words.iter().find(|w| w.len() == 32 && hex(w)).map(|w| w.to_string()).or_else(|| {
+        let mut runs: Vec<String> = vec![String::new()];
+        for w in &words {
+            if hex(w) {
+                runs.last_mut().unwrap().push_str(w);
+            } else {
+                runs.push(String::new());
+            }
+        }
+        runs.into_iter().find(|r| r.len() == 32)
+    })?;
+    let bytes: Vec<u8> = found.as_bytes().chunks_exact(2).filter_map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()).collect();
+    bytes.try_into().ok()
+}
+
+/// Whether a key opens the names of the game's trophies: of the first of
+/// the folders that has any (the update's before the game's).
+pub fn opens(dirs: &[&Path], key: &[u8; 16]) -> Result<(), &'static str> {
+    for d in dirs {
+        let Ok(trp) = std::fs::read(d.join("sce_sys").join("trophy").join("trophy00.trp")) else { continue };
+        let npbind = dirs.iter().find_map(|d| std::fs::read(d.join("sce_sys").join("npbind.dat")).ok());
+        return decrypt_set(&trp, npbind.as_deref(), key).map(|_| ()).map_err(|_| "The trophy key doesn't open this game's trophies.");
+    }
+    Err("The game's files hold no trophies.")
+}
+
 /// A trophy key from a file or the argument itself: 32 hex digits.
 pub fn parse_key(s: &str) -> Result<[u8; 16], String> {
     let text = if Path::new(s).is_file() { std::fs::read_to_string(s).map_err(|e| format!("{s}: {e}"))? } else { s.to_string() };
@@ -260,6 +315,22 @@ mod tests {
         assert_eq!(d.files[1].0, "TROP.SFM");
         assert!(String::from_utf8_lossy(&d.files[1].1).contains("<name>A</name>"));
         assert!(decrypt_set(&trp, None, &[0x34u8; 16]).is_err());
+    }
+
+    #[test]
+    fn keys_as_they_are_written_down() {
+        let key = [7u8; 16];
+        for t in ["07070707070707070707070707070707\n", " 0707 0707-0707 0707 0707 0707 0707 0707 ", "Trophy key: 07070707 07070707 07070707 07070707\r\n", "my key is \"07070707070707070707070707070707\", see",
+            "new byte[16] { 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07 };"]
+        {
+            assert_eq!(key_in(t), Some(key), "{t}");
+        }
+        assert_eq!((key_in("0707"), key_in("070707070707070707070707070707070707"), key_in("")), (None, None, None));
+        // Kept and read again.
+        let d = std::env::temp_dir().join(format!("sotc-trophy-key-{}", std::process::id()));
+        write_key(&d, &key).unwrap();
+        assert_eq!((read_key(&d), read_key(&d.join("none"))), (Some(key), None));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

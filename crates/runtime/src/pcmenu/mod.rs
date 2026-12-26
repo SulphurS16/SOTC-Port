@@ -331,7 +331,7 @@ fn build() -> Menu {
         let tip = match &t.detail {
             Some(d) if grade.is_empty() => d.clone(),
             Some(d) => format!("{grade}. {d}"),
-            None => "Its name needs your decrypted trophy files.".to_string(),
+            None => "Its name needs your PS4 trophy key.".to_string(),
         };
         let id = format!("trophy_{}", t.id);
         if t.hidden && t.name.is_some() {

@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	存档已损坏。是否要还原备份
 There are too many saves.	存档过多。
 The save can't be used.	无法使用此存档。
 # Achievements
+Trophy Key	奖杯密钥
+Saved	已保存
+Clear	清除
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	你的 PS4 奖杯密钥，共 32 位。有了它，游戏便会显示奖杯名称。
+That is no trophy key. One has 32 digits from 0 to F.	这不是奖杯密钥。密钥为 32 位，由 0 到 F 组成。
+The trophy key doesn't open this game's trophies.	该密钥无法打开此游戏的奖杯。
+The game's files hold no trophies.	游戏文件中没有奖杯。
+The trophy key is saved.	奖杯密钥已保存。
+The trophy key can't be written. {}	无法保存奖杯密钥。{}
 Trophy Names	奖杯名称
 Choose the folder with your decrypted trophy files.	请选择存放解密后奖杯文件的文件夹。
 There is no TROPCONF.SFM in that folder.	该文件夹中没有 TROPCONF.SFM。
@@ -296,7 +305,7 @@ The files can't be read.	无法读取文件。
 The files can't be copied.	无法复制文件。
 The trophies have their names from the next start on.	下次启动起将显示奖杯名称。
 Trophy {}	奖杯 {}
-Its name needs your decrypted trophy files.	需要解密后的奖杯文件才能显示名称。
+Its name needs your PS4 trophy key.	显示名称需要你的 PS4 奖杯密钥。
 Hidden Trophy	隐藏奖杯
 Its name shows once you earn it.	获得后显示名称。
 Locked	未获得

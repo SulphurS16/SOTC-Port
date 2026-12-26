@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	Kayıt bozuk. Yedeği geri yüklensin m
 There are too many saves.	Çok fazla kayıt var.
 The save can't be used.	Kayıt kullanılamıyor.
 # Achievements
+Trophy Key	Kupa Anahtarı
+Saved	Kaydedildi
+Clear	Temizle
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	PS4 kupa anahtarın, 32 basamak. Oyun onunla kupalarına ad verir.
+That is no trophy key. One has 32 digits from 0 to F.	Bu bir kupa anahtarı değil. Anahtar 0 ile F arasında 32 basamaktır.
+The trophy key doesn't open this game's trophies.	Anahtar bu oyunun kupalarını açmıyor.
+The game's files hold no trophies.	Oyun dosyalarında kupa yok.
+The trophy key is saved.	Kupa anahtarı kaydedildi.
+The trophy key can't be written. {}	Kupa anahtarı yazılamıyor. {}
 Trophy Names	Kupa Adları
 Choose the folder with your decrypted trophy files.	Şifresi çözülmüş kupa dosyalarının bulunduğu klasörü seç.
 There is no TROPCONF.SFM in that folder.	O klasörde TROPCONF.SFM yok.
@@ -296,7 +305,7 @@ The files can't be read.	Dosyalar okunamıyor.
 The files can't be copied.	Dosyalar kopyalanamıyor.
 The trophies have their names from the next start on.	Kupa adları sonraki açılıştan itibaren görünecek.
 Trophy {}	{}. Kupa
-Its name needs your decrypted trophy files.	Adı için şifresi çözülmüş kupa dosyaların gerekir.
+Its name needs your PS4 trophy key.	Adı için PS4 kupa anahtarın gerekir.
 Hidden Trophy	Gizli Kupa
 Its name shows once you earn it.	Adı, kazanınca görünür.
 Locked	Kilitli

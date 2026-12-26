@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	Lagringen er skadet. Gjenopprette sikke
 There are too many saves.	Det er for mange lagringer.
 The save can't be used.	Lagringen kan ikke brukes.
 # Achievements
+Trophy Key	Trofénøkkel
+Saved	Lagret
+Clear	Tøm
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	PS4-trofénøkkelen din, 32 tegn. Med den gir spillet trofeene navn.
+That is no trophy key. One has 32 digits from 0 to F.	Det er ingen trofénøkkel. En har 32 tegn fra 0 til F.
+The trophy key doesn't open this game's trophies.	Nøkkelen åpner ikke trofeene i dette spillet.
+The game's files hold no trophies.	Spillets filer har ingen trofeer.
+The trophy key is saved.	Trofénøkkelen er lagret.
+The trophy key can't be written. {}	Kan ikke lagre trofénøkkelen. {}
 Trophy Names	Trofénavn
 Choose the folder with your decrypted trophy files.	Velg mappen med de dekrypterte troféfilene dine.
 There is no TROPCONF.SFM in that folder.	Det finnes ingen TROPCONF.SFM i den mappen.
@@ -296,7 +305,7 @@ The files can't be read.	Filene kan ikke leses.
 The files can't be copied.	Filene kan ikke kopieres.
 The trophies have their names from the next start on.	Trofeene får navnene sine ved neste oppstart.
 Trophy {}	Trofé {}
-Its name needs your decrypted trophy files.	Navnet krever de dekrypterte troféfilene dine.
+Its name needs your PS4 trophy key.	Navnet krever PS4-trofénøkkelen din.
 Hidden Trophy	Skjult trofé
 Its name shows once you earn it.	Navnet vises når du får det.
 Locked	Låst

@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	ไฟล์เซฟเสียหา
 There are too many saves.	มีไฟล์เซฟมากเกินไป
 The save can't be used.	ใช้ไฟล์เซฟนี้ไม่ได้
 # Achievements
+Trophy Key	กุญแจถ้วยรางวัล
+Saved	บันทึกแล้ว
+Clear	ล้าง
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	กุญแจถ้วยรางวัล PS4 ของคุณ 32 หลัก เกมจะแสดงชื่อถ้วยรางวัลได้ด้วยกุญแจนี้
+That is no trophy key. One has 32 digits from 0 to F.	นี่ไม่ใช่กุญแจถ้วยรางวัล กุญแจมี 32 หลักตั้งแต่ 0 ถึง F
+The trophy key doesn't open this game's trophies.	กุญแจถ้วยรางวัลนี้เปิดถ้วยรางวัลของเกมนี้ไม่ได้
+The game's files hold no trophies.	ไฟล์ของเกมไม่มีถ้วยรางวัล
+The trophy key is saved.	บันทึกกุญแจถ้วยรางวัลแล้ว
+The trophy key can't be written. {}	บันทึกกุญแจถ้วยรางวัลไม่ได้ {}
 Trophy Names	ชื่อถ้วยรางวัล
 Choose the folder with your decrypted trophy files.	เลือกโฟลเดอร์ที่มีไฟล์ถ้วยรางวัลซึ่งถอดรหัสแล้ว
 There is no TROPCONF.SFM in that folder.	ไม่มีไฟล์ TROPCONF.SFM ในโฟลเดอร์นั้น
@@ -296,7 +305,7 @@ The files can't be read.	อ่านไฟล์ไม่ได้
 The files can't be copied.	คัดลอกไฟล์ไม่ได้
 The trophies have their names from the next start on.	ชื่อถ้วยรางวัลจะแสดงตั้งแต่เปิดเกมครั้งถัดไป
 Trophy {}	ถ้วยรางวัลที่ {}
-Its name needs your decrypted trophy files.	ต้องมีไฟล์ถ้วยรางวัลที่ถอดรหัสแล้วจึงจะแสดงชื่อได้
+Its name needs your PS4 trophy key.	ต้องใช้กุญแจถ้วยรางวัล PS4 ของคุณเพื่อดูชื่อ
 Hidden Trophy	ถ้วยรางวัลที่ซ่อนอยู่
 Its name shows once you earn it.	ชื่อจะแสดงเมื่อคุณได้รับถ้วยรางวัลนี้
 Locked	ยังไม่ได้รับ

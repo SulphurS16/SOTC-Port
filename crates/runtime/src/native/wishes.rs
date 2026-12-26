@@ -67,8 +67,8 @@ pub fn status() -> Option<String> {
     let coarser = if c[9] > 0 { format!(", {:.1} levels coarser than they would like for want of memory", c[9] as f32 / 10.0) } else { String::new() };
     (c[0] > 0).then(|| {
         format!(
-            "{} textures in parts: {} looked at, {} by others of their material, {} not (room for {} of them); those looked at take {} of {} MiB{coarser}, {} are to be larger, {} could be smaller",
-            c[0], c[1], c[2], c[3], c[7], c[6] >> 20, c[8] >> 20, c[4], c[5]
+            "{} textures in parts: {} looked at, {} by others of their material, {} not (room for {} of them); those looked at take {} of {} MiB{coarser} ({} MiB more would do), {} are to be larger, {} could be smaller",
+            c[0], c[1], c[2], c[3], c[7], c[6] >> 20, c[8] >> 20, wanted() >> 20, c[4], c[5]
         )
     })
 }
@@ -108,7 +108,7 @@ const COARSER: [f32; 7] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0];
 /// Bytes that stay free in the engine's memory beside what it wants free itself, so that something is there for what is looked at next.
 const SPARE: u64 = 160 << 20;
 
-/// How much memory textures may take in all: the budget, less an eighth for what comes on top; and what the engine's own memory has left beside what they take `now`. (Below 220 MiB
+/// How much memory textures may take in all: the budget, less some for what comes on top; and what the engine's own memory has left beside what they take `now`. (Below 220 MiB
 /// free nothing loads any more until some more are free, and with a budget overdrawn it throws parts out by force, the ones looked at too, which then come again: five times a second at the
 /// thirteenth colossus.)
 unsafe fn room(now: u64) -> u64 {
@@ -117,7 +117,10 @@ unsafe fn room(now: u64) -> u64 {
         let free: extern "sysv64" fn() -> i64 = std::mem::transmute(base() + 0x199d0);
         let variable = |at: u64| (rd::<u32>(rd::<u64>(base() + at)) as u64) << 20;
         let keeps = variable(RESERVE) + variable(RECOVERY) + SPARE;
-        (super::pool::budget() / 8 * 7).min((now + free().max(0) as u64).saturating_sub(keeps))
+        let budget = super::pool::budget();
+        // (An eighth of what comes and goes: the small levels are always there.)
+        let own = super::pool::own().min(budget);
+        (budget - (budget - own) / 8).min((now + free().max(0) as u64).saturating_sub(keeps))
     }
 }
 /// Where the engine finds `texturePoolReserveSystemMemMiBs` and `texturePoolLowMemRecoverySizeMiBs`.

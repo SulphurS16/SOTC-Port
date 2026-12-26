@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	A gravação está corrompida. Repor a 
 There are too many saves.	Há demasiadas gravações.
 The save can't be used.	Não é possível usar a gravação.
 # Achievements
+Trophy Key	Chave de troféus
+Saved	Guardada
+Clear	Limpar
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	A chave de troféus da PS4, 32 dígitos. Com ela o jogo dá nome aos troféus.
+That is no trophy key. One has 32 digits from 0 to F.	Isso não é uma chave de troféus. Tem 32 dígitos de 0 a F.
+The trophy key doesn't open this game's trophies.	A chave não abre os troféus deste jogo.
+The game's files hold no trophies.	Os ficheiros do jogo não têm troféus.
+The trophy key is saved.	A chave de troféus está guardada.
+The trophy key can't be written. {}	Chave de troféus não gravada. {}
 Trophy Names	Nomes dos troféus
 Choose the folder with your decrypted trophy files.	Escolher a pasta com os ficheiros de troféus decifrados.
 There is no TROPCONF.SFM in that folder.	Não há nenhum TROPCONF.SFM nessa pasta.
@@ -296,7 +305,7 @@ The files can't be read.	Não é possível ler os ficheiros.
 The files can't be copied.	Não é possível copiar os ficheiros.
 The trophies have their names from the next start on.	Os troféus terão os seus nomes a partir do próximo arranque.
 Trophy {}	Troféu {}
-Its name needs your decrypted trophy files.	Para ver o nome são precisos os ficheiros de troféus decifrados.
+Its name needs your PS4 trophy key.	O nome precisa da chave de troféus da PS4.
 Hidden Trophy	Troféu oculto
 Its name shows once you earn it.	O nome aparece quando for obtido.
 Locked	Bloqueado

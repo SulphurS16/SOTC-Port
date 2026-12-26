@@ -489,6 +489,7 @@ fn count(shown: Duration) {
         crate::info!("files: {l}");
     }
     super::keep_translations();
+    p.tick((crate::log::elapsed_ms() / 1e3) as u32);
     if let Some(l) = super::heat::status() {
         crate::info!("native: {l}");
     }

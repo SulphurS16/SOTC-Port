@@ -11,9 +11,9 @@ pub fn tend() {
     s.sort(super::wishes::wanted());
 }
 
-/// How many bytes of the card's memory would go if something else wanted them.
-pub fn cold() -> u64 {
-    core().arena.still.as_ref().map_or(0, |s| s.cold())
+/// How many bytes of the card's memory would go if something else wanted them, and how many more meshes want themselves.
+pub fn wants() -> (u64, u64) {
+    core().arena.still.as_ref().map_or((0, 0), |s| s.wants())
 }
 
 pub fn status() -> Option<String> {

@@ -219,6 +219,14 @@ struct Kept {
     alone: bool,
 }
 
+impl Kept {
+    /// A number for it, the same in every session.
+    fn number(&self) -> u64 {
+        let h = fnv(0xcbf2_9ce4_8422_2325, &[self.vertex as u32, (self.vertex >> 32) as u32, self.pixel as u32, (self.pixel >> 32) as u32, self.mask, self.depth as u32 | (self.topology as u32) << 8 | (self.lines as u32) << 16 | (self.alone as u32) << 17, self.record[0] as u32 | (self.record[1] as u32) << 8]);
+        fnv(fnv(h, &self.blend), &self.colors.map(|c| c as u32))
+    }
+}
+
 #[derive(Default)]
 struct Store {
     /// By the hash of each of their programs.
@@ -238,6 +246,17 @@ pub struct Planned {
     made: OnceLock<Option<Pipeline>>,
     /// A draw has named it (not only the store of earlier runs).
     drawn: std::sync::atomic::AtomicBool,
+    /// When one did last, in seconds since the start (`Programs::tick`).
+    last: AtomicU32,
+}
+/// What was drawn and dispatched in the last minutes of the last session: a start has those ready, the others rest (`Programs::rests`).
+#[derive(Default)]
+struct Recent {
+    drawn: HashSet<u64>,
+    dispatched: HashSet<u64>,
+    file: Option<std::path::PathBuf>,
+    /// What was written last: how many of each.
+    written: (usize, usize),
 }
 
 impl Planned {
@@ -344,6 +363,12 @@ pub struct Programs {
     /// Programs that no list names are made ready too, after all that is known to be wanted: most of the game's 16,750, few of which it ever draws with. Without, they are made
     /// when they are first needed. (NVIDIA's driver keeps some 170 KB of the PC's memory for each, 2 GB in all, and their code on the card: examples/drivermem.rs, 2026-12-24.)
     pub everything: std::sync::atomic::AtomicBool,
+    /// What is known to be needed is compiled ahead all the same, but stays on the disk until something is drawn with it, there in half a millisecond then: the driver keeps some 300 KB of the
+    /// PC's memory for every pair of programs it has, 2 GB for all that is known (2026-12-26). (The way of other ports.)
+    pub rests: std::sync::atomic::AtomicBool,
+    recent: Mutex<Recent>,
+    /// Seconds since the start.
+    now: AtomicU32,
     /// Pipelines from the store a helper is making (`Left::pipelines`).
     storing: AtomicUsize,
     /// Compute programs whose pipelines dispatches wait for (`want`): made before anything else, the largest first. (A first start's
@@ -531,6 +556,9 @@ impl Programs {
             carried: AtomicUsize::new(0),
             unasked: RwLock::default(),
             everything: std::sync::atomic::AtomicBool::new(true),
+            rests: std::sync::atomic::AtomicBool::new(false),
+            recent: Mutex::default(),
+            now: AtomicU32::new(0),
             storing: AtomicUsize::new(0),
             wanted: Mutex::default(),
             manies: Mutex::default(),
@@ -672,6 +700,8 @@ impl Programs {
             }
             // (A compute program taken from the lines below is counted until it is made: `computes_left`.)
             let mut counted = None;
+            // (Known to be dispatched some time: for the disk, where it rests until then.)
+            let mut resting = false;
             let (p, edition) = {
                 let mut q = self.queue.lock();
                 loop {
@@ -720,6 +750,7 @@ impl Programs {
                     if let Some(p) = kept {
                         COMPUTING[0].fetch_add(1, Relaxed);
                         counted = Some(0);
+                        resting = self.resting() && !self.recent.lock().dispatched.contains(&p.hash);
                         break (p, p.edition());
                     }
                     // (Compute programs nothing is known to dispatch: with the list the port carries, after all that is known to be
@@ -758,7 +789,9 @@ impl Programs {
                     match later {
                         Some(s) => {
                             drop(q);
-                            s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
+                            if !self.resting() || self.recent.lock().drawn.contains(&self.as_kept(&s.key).number()) || !self.rest(&s.key) {
+                                s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
+                            }
                             self.storing.fetch_sub(1, Relaxed);
                             q = self.queue.lock();
                         }
@@ -787,7 +820,7 @@ impl Programs {
                 }
             };
             // (Taken from the lines of what nothing is known to use: only for the disk, where the port keeps what is compiled.)
-            let spare = self.g.keeps() && (counted == Some(1) || counted.is_none());
+            let spare = self.g.keeps() && (counted == Some(1) || counted.is_none()) || resting;
             let _ = match p.source.stage {
                 _ if spare => self.put_by(p, edition),
                 Stage::Compute => self.compute_as(p, edition, false).is_some(),
@@ -1139,11 +1172,11 @@ impl Programs {
             .collect()
     }
 
-    /// A pipeline made: into the store, if it is new there.
-    fn kept(&self, k: &Key) {
+    /// A pipeline as it is written down.
+    fn as_kept(&self, k: &Key) -> Kept {
         // SAFETY: as in `make`.
         let (v, p): (&Program, Option<&Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
-        let x = Kept {
+        Kept {
             vertex: v.hash,
             pixel: p.map_or(0, |p| p.hash),
             blend: k.blend,
@@ -1154,7 +1187,11 @@ impl Programs {
             lines: k.lines,
             record: k.record,
             alone: k.alone,
-        };
+        }
+    }
+    /// A pipeline made: into the store, if it is new there.
+    fn kept(&self, k: &Key) {
+        let x = self.as_kept(k);
         let mut s = self.store.lock();
         if s.file.is_none() || s.known.len() > 500_000 || !s.known.insert(x) {
             return;
@@ -1339,6 +1376,60 @@ impl Programs {
         };
         m.let_go();
         done
+    }
+
+    /// What was in use at the end of the last session, from that file; what is at the end of this one goes there.
+    pub fn keep_recent(&self, file: std::path::PathBuf) {
+        let mut r = self.recent.lock();
+        for l in std::fs::read_to_string(&file).unwrap_or_default().lines() {
+            match l.split_once(' ').map(|(k, h)| (k, u64::from_str_radix(h, 16))) {
+                Some(("d", Ok(h))) => drop(r.drawn.insert(h)),
+                Some(("c", Ok(h))) => drop(r.dispatched.insert(h)),
+                _ => {}
+            }
+        }
+        r.file = Some(file);
+    }
+    /// Every second or so: what is drawn from now on is drawn then (`seconds` since the start). Every half minute that is written down.
+    pub fn tick(&'static self, seconds: u32) {
+        let before = self.now.swap(seconds, Relaxed);
+        if !self.resting() || before / 30 == seconds / 30 {
+            return;
+        }
+        let drawn: Vec<u64> = self.pipelines.read().values().filter(|p| p.drawn.load(Relaxed) && p.last.load(Relaxed) + 180 > seconds).map(|p| self.as_kept(&p.key).number()).collect();
+        let dispatched: Vec<u64> = self.by_hash.lock().values().filter(|p| p.source.stage == Stage::Compute && p.seen.load(Relaxed)).map(|p| p.hash).collect();
+        let (n, file) = {
+            let mut r = self.recent.lock();
+            let n = (drawn.len(), dispatched.len());
+            // (The title and its menus draw little: the place before them counts.)
+            if drawn.len() < 200 || std::mem::replace(&mut r.written, n) == n {
+                return;
+            }
+            (n, r.file.clone())
+        };
+        let Some(file) = file else { return };
+        std::thread::spawn(move || {
+            let text: String = drawn.iter().map(|h| format!("d {h:016x}\n")).chain(dispatched.iter().map(|h| format!("c {h:016x}\n"))).collect();
+            let new = file.with_extension("new");
+            if let Err(e) = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &file)) {
+                gpu::say(1, &format!("which programs are in use can't be kept ({} and {}): {e}", n.0, n.1));
+            }
+        });
+    }
+
+    fn resting(&self) -> bool {
+        self.rests.load(Relaxed) && self.g.keeps() && self.g.caps.parts
+    }
+    /// A known pipeline's programs are compiled, if they aren't on the disk yet, and not held (`rests`). False: that can't be.
+    fn rest(&self, k: &Key) -> bool {
+        let Ok(d) = self.described(k) else { return false };
+        let one = |m: &Module, kind: u8, f: u16| {
+            let (d, pixel) = (self.part_of(m, kind, f), kind == PIXEL_PART);
+            let done = self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok();
+            m.let_go();
+            done
+        };
+        d.vertex.is_some_and(|m| one(m, if d.wireframe { LINES_PART } else { FRONT_PART }, k.formats)) && d.pixel.is_none_or(|m| one(m, PIXEL_PART, 0))
     }
 
     /// A dispatch wants the pipeline of a compute program's edition: a helper makes it before anything else, and what waits for it is the frame's
@@ -1556,6 +1647,9 @@ impl Programs {
     fn plan(&self, k: &Key, drawn: bool) -> &'static Planned {
         let fresh = |p: &'static Planned| drawn && !p.drawn.load(Relaxed) && p.made.get().is_none() && !p.drawn.swap(true, Relaxed);
         if let Some(&p) = self.pipelines.read().get(k) {
+            if drawn {
+                p.last.store(self.now.load(Relaxed), Relaxed);
+            }
             if !fresh(p) {
                 return p;
             }
@@ -1574,10 +1668,16 @@ impl Programs {
             }
             return p;
         }
-        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), drawn: std::sync::atomic::AtomicBool::new(drawn) }));
+        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), drawn: std::sync::atomic::AtomicBool::new(drawn), last: AtomicU32::new(self.now.load(Relaxed)) }));
         l.insert(*k, s);
         drop(l);
-        if drawn { self.slots.lock() } else { self.later.lock() }.push_back(s);
+        if drawn {
+            self.slots.lock().push_back(s);
+        } else if self.resting() && self.recent.lock().drawn.contains(&self.as_kept(k).number()) {
+            self.later.lock().push_front(s);
+        } else {
+            self.later.lock().push_back(s);
+        }
         // (Under the queue's lock, so that no helper misses it on its way to sleep.)
         let _q = self.queue.lock();
         self.more.notify_one();
@@ -1657,7 +1757,8 @@ impl Programs {
         r
     }
 
-    pub(crate) fn make(&self, k: &Key) -> Result<Pipeline, String> {
+    /// What a pipeline is made of.
+    fn described(&self, k: &Key) -> Result<PipelineDesc<'_>, String> {
         // SAFETY: programs are never freed; the key was made from references to them.
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let t = std::time::Instant::now();
@@ -1712,6 +1813,13 @@ impl Programs {
                 d.blend[i].enable = false;
             }
         }
+        Ok(d)
+    }
+
+    pub(crate) fn make(&self, k: &Key) -> Result<Pipeline, String> {
+        // SAFETY: as above.
+        let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
+        let d = self.described(k)?;
         self.made.fetch_add(1, Relaxed);
         let r = if self.g.caps.parts { self.join(&d, k.formats) } else { self.g.graphics(&d) };
         self.g.told_beside(|| format!("the pipeline of {} with {}", v.name, p.map_or("no pixel program", |p| &p.name)));

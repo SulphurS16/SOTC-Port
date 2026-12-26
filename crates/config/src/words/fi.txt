@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	Tallennus on vioittunut. Palautetaanko 
 There are too many saves.	Tallennuksia on liikaa.
 The save can't be used.	Tallennusta ei voi käyttää.
 # Achievements
+Trophy Key	Pokaaliavain
+Saved	Tallennettu
+Clear	Tyhjennä
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	PS4-pokaaliavaimesi, 32 merkkiä. Sen avulla peli nimeää pokaalinsa.
+That is no trophy key. One has 32 digits from 0 to F.	Se ei ole pokaaliavain. Siinä on 32 merkkiä väliltä 0 - F.
+The trophy key doesn't open this game's trophies.	Avain ei avaa tämän pelin pokaaleja.
+The game's files hold no trophies.	Pelin tiedostoissa ei ole pokaaleja.
+The trophy key is saved.	Pokaaliavain on tallennettu.
+The trophy key can't be written. {}	Pokaaliavainta ei voi kirjoittaa. {}
 Trophy Names	Pokaalien nimet
 Choose the folder with your decrypted trophy files.	Valitse kansio, jossa ovat puretut pokaalitiedostosi.
 There is no TROPCONF.SFM in that folder.	Siinä kansiossa ei ole tiedostoa TROPCONF.SFM.
@@ -296,7 +305,7 @@ The files can't be read.	Tiedostoja ei voi lukea.
 The files can't be copied.	Tiedostoja ei voi kopioida.
 The trophies have their names from the next start on.	Pokaalit saavat nimensä seuraavassa käynnistyksessä.
 Trophy {}	Pokaali {}
-Its name needs your decrypted trophy files.	Nimen näyttämiseen tarvitaan puretut pokaalitiedostosi.
+Its name needs your PS4 trophy key.	Nimi vaatii PS4-pokaaliavaimesi.
 Hidden Trophy	Piilotettu pokaali
 Its name shows once you earn it.	Nimi näkyy, kun ansaitset sen.
 Locked	Lukittu

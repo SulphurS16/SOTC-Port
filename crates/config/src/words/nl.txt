@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	Het opslagbestand is beschadigd. De bac
 There are too many saves.	Er zijn te veel opslagbestanden.
 The save can't be used.	Het opslagbestand kan niet worden gebruikt.
 # Achievements
+Trophy Key	Trofeesleutel
+Saved	Opgeslagen
+Clear	Wissen
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	Je PS4-trofeesleutel, 32 tekens. Daarmee geeft de game haar trofeeën een naam.
+That is no trophy key. One has 32 digits from 0 to F.	Dat is geen trofeesleutel. Die heeft 32 tekens van 0 tot F.
+The trophy key doesn't open this game's trophies.	De sleutel opent de trofeeën van deze game niet.
+The game's files hold no trophies.	De gamebestanden bevatten geen trofeeën.
+The trophy key is saved.	De trofeesleutel is opgeslagen.
+The trophy key can't be written. {}	Trofeesleutel niet op te slaan. {}
 Trophy Names	Namen van trofeeën
 Choose the folder with your decrypted trophy files.	Kies de map met je ontsleutelde trofeebestanden.
 There is no TROPCONF.SFM in that folder.	Er staat geen TROPCONF.SFM in die map.
@@ -296,7 +305,7 @@ The files can't be read.	De bestanden zijn niet te lezen.
 The files can't be copied.	De bestanden kunnen niet worden gekopieerd.
 The trophies have their names from the next start on.	Vanaf de volgende start hebben de trofeeën hun naam.
 Trophy {}	Trofee {}
-Its name needs your decrypted trophy files.	Voor de naam zijn je ontsleutelde trofeebestanden nodig.
+Its name needs your PS4 trophy key.	De naam vraagt je PS4-trofeesleutel.
 Hidden Trophy	Verborgen trofee
 Its name shows once you earn it.	De naam verschijnt zodra je hem verdient.
 Locked	Vergrendeld

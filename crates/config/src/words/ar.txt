@@ -288,6 +288,15 @@ The save is damaged. Restore its backup?	ملف الحفظ تالف. هل تري
 There are too many saves.	يوجد عدد كبير جدا من ملفات الحفظ.
 The save can't be used.	لا يمكن استخدام ملف الحفظ.
 # Achievements
+Trophy Key	مفتاح الجوائز
+Saved	محفوظ
+Clear	مسح
+Your PS4 trophy key, 32 digits. With it the game names its trophies.	مفتاح جوائز PS4 الخاص بك، 32 خانة. به تسمي اللعبة جوائزها.
+That is no trophy key. One has 32 digits from 0 to F.	هذا ليس مفتاح جوائز. يتكون المفتاح من 32 خانة من 0 إلى F.
+The trophy key doesn't open this game's trophies.	لا يفتح المفتاح جوائز هذه اللعبة.
+The game's files hold no trophies.	لا توجد جوائز في ملفات اللعبة.
+The trophy key is saved.	تم حفظ مفتاح الجوائز.
+The trophy key can't be written. {}	لا يمكن حفظ مفتاح الجوائز. {}
 Trophy Names	أسماء الجوائز
 Choose the folder with your decrypted trophy files.	اختر مجلد ملفات الجوائز المفكوكة التشفير.
 There is no TROPCONF.SFM in that folder.	لا يوجد ملف TROPCONF.SFM في ذلك المجلد.
@@ -296,7 +305,7 @@ The files can't be read.	تتعذر قراءة الملفات.
 The files can't be copied.	يتعذر نسخ الملفات.
 The trophies have their names from the next start on.	ستظهر أسماء الجوائز ابتداء من التشغيل التالي.
 Trophy {}	الجائزة {}
-Its name needs your decrypted trophy files.	يتطلب عرض اسمها ملفات الجوائز المفكوكة التشفير.
+Its name needs your PS4 trophy key.	يحتاج اسمها إلى مفتاح جوائز PS4 الخاص بك.
 Hidden Trophy	جائزة مخفية
 Its name shows once you earn it.	يظهر اسمها عندما تربحها.
 Locked	مقفلة

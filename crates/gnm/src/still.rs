@@ -26,8 +26,9 @@ const MOST: usize = shaders::HEAT_WORDS as usize;
 const CHUNK: [u64; 2] = [8 << 20, 16 << 20];
 /// Frames a place is kept for after its block has gone from it.
 const KEPT: u64 = 4;
-/// A block nobody has read for so long may leave the card when room is needed.
+/// A block nobody has read for so long may leave the card when room is needed; and for so long the room of what was read isn't given to textures: a player who looks around sees it again.
 const COLD: Duration = Duration::from_secs(4);
+const COLD_FOR_TEXTURES: Duration = Duration::from_secs(20);
 /// How often it is thought over what comes and goes, and how much at once.
 const EVERY: Duration = Duration::from_millis(100);
 const ONCE: u64 = 48 << 20;
@@ -350,8 +351,8 @@ impl Still {
         }
         a.at = Some(now);
         let Some([granted, used]) = self.g.video_memory() else { return };
-        // (Some stays free for what a frame needs suddenly.)
-        let most = granted / 100 * 88;
+        // (Textures go as far, `native::pool`: they give way by their own budget where meshes need the room, `wants`.)
+        let most = granted / 100 * 94;
         let frame = a.frame;
         let still = |b: &Block| !b.moving && !b.gone && b.laid + 3 <= frame;
         // What is read and lies in the PC's memory: small ones first, which are the most for their bytes.
@@ -451,11 +452,16 @@ impl Still {
         }
     }
 
-    /// Bytes on the card that nobody has read for a while: they go when something else wants the room.
-    pub fn cold(&self) -> u64 {
+    /// Bytes on the card that nobody has read for a while, which go when something else wants the room; and bytes that were read lately and lie in the PC's memory.
+    pub fn wants(&self) -> (u64, u64) {
         let now = Instant::now();
         let a = self.all.lock();
-        a.blocks.iter().flatten().filter(|b| b.place.side == 0 && b.read.is_none_or(|t| now - t > COLD)).map(|b| size(b.bytes)).sum()
+        let lately = |b: &Block| b.read.is_some_and(|t| now - t < COLD_FOR_TEXTURES);
+        a.blocks.iter().flatten().filter(|b| !b.gone).fold((0, 0), |s, b| match (b.place.side, lately(b)) {
+            (0, false) => (s.0 + size(b.bytes), s.1),
+            (1, true) => (s.0, s.1 + size(b.bytes)),
+            _ => s,
+        })
     }
     /// Bytes of blocks, and taken for them: on the card, in the PC's memory.
     pub fn used(&self) -> [(u64, u64); 2] {

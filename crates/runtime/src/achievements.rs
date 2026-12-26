@@ -3,7 +3,8 @@
 //! shown as a pop-up the port draws over the picture -- the trophy's own icon
 //! from the game's `trophy00.trp`, "Trophy Unlocked", its name and grade --
 //! one after another, and listed in the PC menu. Names and grades are
-//! encrypted in the game's files, and the port decrypts nothing: it reads them
+//! encrypted in the game's files: they are opened with the player's own PS4
+//! trophy key, entered in the launcher (`sotc_trophy`, 2026-12-26), or read
 //! where the player's own tools have decrypted them (`TROPCONF.SFM`,
 //! `TROP.SFM` and one for each language: XML), beside or in `trophy00.trp`, or
 //! from a folder the player chooses (`names_from`).
@@ -86,14 +87,31 @@ fn name_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
+/// The set's texts opened with the player's trophy key, where there is one.
+fn opened(trp: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let Some(key) = sotc_trophy::read_key(&sotc_config::paths::Paths::current().user) else { return Vec::new() };
+    let npbind = crate::hle::kernel::fs::host_path_existing("/app0/sce_sys/npbind.dat").and_then(|p| std::fs::read(p).ok());
+    match sotc_trophy::decrypt_set(trp, npbind.as_deref(), &key) {
+        Ok(d) => d.files,
+        Err(e) => {
+            crate::warn!("achievements: the trophy key opens no names: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// The names: TROP_<language>.SFM, else TROP.SFM, with the grades,
 /// hidden flags and platinum links of TROPCONF.SFM.
 fn names(s: &Set) -> Vec<Trophy> {
     let lang = crate::hle::libs::app::system_language();
     let dir = name_dirs().into_iter().find(|d| d.join("TROPCONF.SFM").is_file());
+    let opened = if dir.is_none() && s.texts.is_empty() { opened(&s.trp) } else { Vec::new() };
     let read = |name: &str| match &dir {
         Some(d) => std::fs::read_to_string(d.join(name)).ok(),
-        None => s.texts.iter().find(|t| t.0 == name).map(|t| String::from_utf8_lossy(&s.trp[t.1..t.1 + t.2]).into_owned()),
+        None => {
+            let kept = s.texts.iter().find(|t| t.0 == name).map(|t| &s.trp[t.1..t.1 + t.2]);
+            kept.or_else(|| opened.iter().find(|t| t.0.eq_ignore_ascii_case(name)).map(|t| &t.1[..])).map(|b| String::from_utf8_lossy(b).into_owned())
+        }
     };
     let main = read(&format!("TROP_{lang:02}.SFM")).or_else(|| read("TROP.SFM")).unwrap_or_default();
     let mut out = parse(&main);

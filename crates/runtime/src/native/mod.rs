@@ -288,6 +288,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         core.programs.keep_pipelines(cache.with_file_name("native-pipelines.txt"));
         // (And the compute programs dispatched: at a start whose driver cache is empty, those are made right after what draws name.)
         core.programs.keep_computes(cache.with_file_name("native-computes.txt"));
+        // (And what was drawn last, which a start has ready while the others rest on the disk.)
+        core.programs.keep_recent(cache.with_file_name("native-recent.txt"));
     }
     // (What our test runs met everywhere: known on a player's first start already. `SOTC_PROGRAM_LIST=0`: without, to compare.)
     if !std::env::var("SOTC_PROGRAM_LIST").is_ok_and(|v| v == "0") {
@@ -303,6 +305,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         _ => ram >= 23 << 10 && g.caps.video_memory >= 9 << 30,
     };
     core.programs.everything.store(all, std::sync::atomic::Ordering::Relaxed);
+    // (`SOTC_RESTS=0`: all that is known held ready from the start on, as before 2026-12-26.)
+    core.programs.rests.store(!std::env::var("SOTC_RESTS").is_ok_and(|v| v == "0"), std::sync::atomic::Ordering::Relaxed);
     if !all {
         crate::info!("native: programs that aren't known to be needed are made when they are ({} MiB of memory, {} MiB on the card)", ram, g.caps.video_memory >> 20);
     }

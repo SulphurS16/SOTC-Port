@@ -95,6 +95,8 @@ pub struct App {
     running: bool,
     safe: bool,
     custom_rate: bool,
+    /// The player's PS4 trophy key is kept (it is never shown).
+    trophy_key: bool,
     status: (String, bool),
     ask: Option<Ask>,
     backups: Vec<Backup>,
@@ -121,7 +123,7 @@ impl App {
         let program = update::program(own.parent().unwrap_or(&paths.exe_dir), update::GAME);
         let mut a = App {
             paths, own, program, files: Default::default(), stamps: [None; 2], unread: false, measuring: false, here: Here::default(), tab: 0, turned: false, game: PathBuf::new(), parts: Vec::new(), add_ons: Vec::new(),
-            whole: false, reading: None, running: false, safe: false, custom_rate: false, status: Default::default(), ask: None, backups: Vec::new(), found: Vec::new(), release: Release::None, dlss: None,
+            whole: false, reading: None, running: false, safe: false, custom_rate: false, trophy_key: false, status: Default::default(), ask: None, backups: Vec::new(), found: Vec::new(), release: Release::None, dlss: None,
             catching: None, playstation: false, work, acts: Vec::new(),
         };
         a.read_again();
@@ -214,6 +216,7 @@ impl App {
             (self.files[i], self.stamps[i]) = (all, now);
         }
         self.backups = saves::backups(&self.save_dirs().1);
+        self.trophy_key = sotc_trophy::read_key(&self.paths.user).is_some();
         let set = self.get("game_dir");
         let game = if set.is_empty() { self.paths.default_base() } else { PathBuf::from(set) };
         if game != self.game {
@@ -321,10 +324,6 @@ impl App {
                 self.found = l;
                 self.ask = Some(Ask { text: "Import these saves? The ones they replace are backed up first.".into(), buttons: vec!["Import", "Cancel"], tick: None, then: Then::Import });
             }
-            Told::Picked(For::Names, Some(p)) => match self.names_from(&p) {
-                Ok(()) => self.say("The trophies have their names from the next start on."),
-                Err(e) => self.fail(&e),
-            },
             Told::Checked { dir, parts, whole, add_ons } if dir == self.game => {
                 self.add_ons = add_ons;
                 let read = self.reading.take().is_some();
@@ -478,25 +477,6 @@ impl App {
             Err(e) => self.fail(&format!("The saves can't be copied there. {e}")),
         }
     }
-    /// The trophies' names out of files the player decrypted: copied to the port's own.
-    fn names_from(&self, chosen: &Path) -> Result<(), String> {
-        let below = std::fs::read_dir(chosen).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
-        let from = std::iter::once(chosen.to_path_buf()).chain(below).find(|d| d.join("TROPCONF.SFM").is_file()).ok_or("There is no TROPCONF.SFM in that folder.")?;
-        let to = self.paths.cache.join("trophies");
-        std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-        for e in std::fs::read_dir(&from).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_uppercase();
-            if name.starts_with("TROP") && name.ends_with(".SFM") {
-                let b = std::fs::read(e.path()).map_err(|e| e.to_string())?;
-                if !std::str::from_utf8(&b).is_ok_and(|t| t.contains("<troph")) {
-                    return Err("These files are still encrypted.".into());
-                }
-                std::fs::write(to.join(&name), b).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
     // ---- A new key or button -----------------------------------------------------------------------------------------------------------------------------
 
     /// The kind of input waited for now: keys and the mouse (false), or a controller's (true).
@@ -829,12 +809,37 @@ impl App {
             }
             y += self.row(ui, y, k) * part;
         }
-        if PAGES_OF[tab] == [table::GENERAL] {
-            let to = self.paths.cache.join("trophies");
-            let shown = if to.join("TROPCONF.SFM").is_file() { to.display().to_string() } else { String::new() };
-            if self.folder(ui, y + 2.0, "Trophy Names", &shown, &[("Choose...", true)]).is_some() {
-                self.acts.push(Act::Pick(For::Names, None));
+    }
+
+    /// The player's own PS4 trophy key, which opens the names of the game's trophies: written or pasted in, checked, and never shown again. (As in Another launcher.)
+    fn trophy_row(&mut self, ui: &mut Ui, y: f32) {
+        ui.label((LEFT, y, LIST.0 - LEFT - 8.0, 24.0), &self.t("Trophy Key"), TEXT);
+        if self.trophy_key {
+            ui.shown((LIST.0, y, LIST.1, 24.0), &self.t("Saved"));
+            let t = self.t("Clear");
+            let w = (ui.width(&t) + 20.0).max(96.0);
+            if ui.button(id("clear key"), (LIST.0 + LIST.1 + 8.0, y - 1.0, w, 26.0), &t, false, true) {
+                match std::fs::remove_file(sotc_trophy::key_path(&self.paths.user)) {
+                    Ok(()) => self.trophy_key = false,
+                    Err(e) => self.fail(&format!("The trophy key can't be written. {e}")),
+                }
             }
+            return;
+        }
+        let help = self.t("Your PS4 trophy key, 32 digits. With it the game names its trophies.");
+        let Some(t) = ui.edit(id("trophy key"), (LIST.0, y, LIST.1, 24.0), "", 200, &help) else { return };
+        let Some(key) = sotc_trophy::key_in(&t) else { return self.fail("That is no trophy key. One has 32 digits from 0 to F.") };
+        let l = if self.game.join("eboot.bin").is_file() { game::find(&self.game) } else { Vec::new() };
+        let dirs: Vec<&Path> = l.iter().map(PathBuf::as_path).collect();
+        match if dirs.is_empty() { Ok(()) } else { sotc_trophy::opens(&dirs, &key) } {
+            Err(e) => self.fail(e),
+            Ok(()) => match sotc_trophy::write_key(&self.paths.user, &key) {
+                Ok(()) => {
+                    self.trophy_key = true;
+                    self.say("The trophy key is saved.");
+                }
+                Err(e) => self.fail(&format!("The trophy key can't be written. {e}")),
+            },
         }
     }
 
@@ -895,6 +900,8 @@ impl App {
             }
             y += 46.0;
         }
+        self.trophy_row(ui, y);
+        y += 38.0;
         if let Some(on) = self.switch(ui, y, "Safe Mode", self.safe, "Starts once with default settings.") {
             self.safe = on;
         }
