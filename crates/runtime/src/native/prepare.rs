@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 pub static ON: AtomicBool = AtomicBool::new(false);
 /// The player started the game past the launcher, which is there: where this card isn't prepared yet, `start` says so instead of going on.
 pub static ASKS: AtomicBool = AtomicBool::new(false);
+/// The engine has loaded all it has to: its own frames, which nobody sees, only take time from now on.
+static RESTS: AtomicBool = AtomicBool::new(false);
+/// Called where a frame of the engine's begins. (Without a window nothing else held it: it made 150 frames a second beside the work, on the processor and on the card.)
+pub fn rest() {
+    if RESTS.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
 /// What `start` answers then; and what it answers to `--prepare` when all is there.
 pub const UNPREPARED: &str = "not prepared for this graphics card yet";
 pub const NOTHING: &str = "nothing is left to prepare";
@@ -52,6 +60,7 @@ pub fn tick() -> bool {
     }
     // (Its 16,753 programs come within ten seconds; a release with fewer has them all once no more came for ten.)
     let there = n > 0 && s.since.elapsed() > Duration::from_secs(if n >= 10_000 { 2 } else { 10 });
+    RESTS.store(there, Relaxed);
     let l = p.computes_left();
     let left = l.kept + l.pipelines + l.computes + l.others;
     s.of = s.of.max(left).max(1);

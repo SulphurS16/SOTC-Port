@@ -7,12 +7,16 @@ use sotc_config::auto::Hardware;
 
 /// How much memory the PC has.
 pub fn ram_mib() -> u64 {
+    memory_mib().0
+}
+/// That, and how much of it is free.
+pub fn memory_mib() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: a plain question, into a struct of our own.
     unsafe {
         let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
         ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        if GlobalMemoryStatusEx(&mut ms) != 0 { ms.ullTotalPhys >> 20 } else { 0 }
+        if GlobalMemoryStatusEx(&mut ms) != 0 { (ms.ullTotalPhys >> 20, ms.ullAvailPhys >> 20) } else { (0, 0) }
     }
 }
 

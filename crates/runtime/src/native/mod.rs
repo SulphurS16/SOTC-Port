@@ -302,11 +302,18 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     }
     // (What no list names is compiled for the disk while the launcher prepares, `prepare`, `Programs::put_by`; in play never before something asks for it: until 2026-12-26 it was compiled
     // beside the first sessions' play and held up what was needed there. `SOTC_PREPARE=all`: in play as well.)
-    let ram = crate::hwprobe::ram_mib();
+    let (ram, free) = crate::hwprobe::memory_mib();
     let all = prepare::ON.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("SOTC_PREPARE").is_ok_and(|v| v == "all");
     core.programs.everything.store(all, std::sync::atomic::Ordering::Relaxed);
-    // (`SOTC_RESTS=0`: all that is known held ready from the start on, as before 2026-12-26.)
-    core.programs.rests.store(!std::env::var("SOTC_RESTS").is_ok_and(|v| v == "0"), std::sync::atomic::Ordering::Relaxed);
+    // (What is known to be needed is brought from the disk right after the start where the PC has room for it, some 2 GB of its memory. Resting there until it is drawn with, each takes a millisecond
+    // or so, and a new place wants a hundred at once: a player's first visit to each stood still for that, and only the second didn't. `SOTC_RESTS=0|1`: ready, or resting.)
+    let rests = match std::env::var("SOTC_RESTS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => all || ram < 14_000 || free < 8_000,
+    };
+    core.programs.rests.store(rests, std::sync::atomic::Ordering::Relaxed);
+    crate::info!("native: programs known to be needed {} ({free} of {ram} MiB of memory free)", if rests { "rest on the disk until they are" } else { "are held ready" });
     if !all {
         crate::info!("native: programs that aren't known to be needed are made when they are ({} MiB of memory, {} MiB on the card)", ram, g.caps.video_memory >> 20);
     }
@@ -320,6 +327,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if !cold() {
         PREPARED.set((file, stamp)).ok();
     }
+    gnm::programs::WHOLE.store(whole, std::sync::atomic::Ordering::Relaxed);
     if prepare::ON.load(std::sync::atomic::Ordering::Relaxed) && whole {
         prepare::say("ready");
         return Err(prepare::NOTHING.into());

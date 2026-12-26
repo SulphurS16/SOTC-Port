@@ -1,6 +1,7 @@
 //! The layer on Vulkan 1.3.
 
 mod binary;
+pub use binary::compiled_here;
 mod commands;
 mod fault;
 mod generated;

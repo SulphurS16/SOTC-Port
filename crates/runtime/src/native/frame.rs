@@ -280,6 +280,7 @@ pub fn wait_frame(label: u64, want: u64) {
     }
     // (Another window in front, and the player wants the game to wait then.)
     crate::focus::wait_while_paused();
+    super::prepare::rest();
     if !super::between::on() {
         pace();
     }

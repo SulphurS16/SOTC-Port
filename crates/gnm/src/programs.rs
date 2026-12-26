@@ -222,6 +222,21 @@ struct Kept {
 }
 
 impl Kept {
+    /// For the log.
+    fn said(&self) -> String {
+        format!(
+            "{} targets {:?} depth {} blend {:x?} mask {:x} topology {}{}{}, pointers {:?}",
+            if self.pixel == 0 { "no pixel program," } else { "" },
+            self.colors,
+            self.depth,
+            self.blend.iter().take_while(|b| **b != 0).collect::<Vec<_>>(),
+            self.mask,
+            self.topology,
+            if self.lines { ", lines" } else { "" },
+            if self.alone { ", by a stand-in" } else { "" },
+            self.record
+        )
+    }
     /// A number for it, the same in every session.
     fn number(&self) -> u64 {
         let h = fnv(0xcbf2_9ce4_8422_2325, &[self.vertex as u32, (self.vertex >> 32) as u32, self.pixel as u32, (self.pixel >> 32) as u32, self.mask, self.depth as u32 | (self.topology as u32) << 8 | (self.lines as u32) << 16 | (self.alone as u32) << 17, self.record[0] as u32 | (self.record[1] as u32) << 8]);
@@ -486,6 +501,23 @@ const PIXEL_PART: u8 = 0;
 const FRONT_PART: u8 = 1;
 const LINES_PART: u8 = 2;
 
+/// Everything was prepared on this PC: whatever is compiled all the same is said, and by whom it was wanted, so that a run says what the preparing misses.
+pub static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `f` makes something that should be there.
+fn told<T>(what: impl FnOnce() -> String, f: impl FnOnce() -> T) -> T {
+    if !WHOLE.load(Relaxed) {
+        return f();
+    }
+    let (before, t) = (gpu::compiled_here(), std::time::Instant::now());
+    let r = f();
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if gpu::compiled_here() != before && SAID.fetch_add(1, Relaxed) < 600 {
+        gpu::say(1, &format!("compiled after preparing, {} ms: {}", t.elapsed().as_millis(), what()));
+    }
+    r
+}
+/// Nobody plays (`--prepare`): the helpers may have the whole processor. (Before the first of them starts.)
+pub static NOBODY_PLAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Threads waiting for a pipeline being made: while there are any, the helpers run at an ordinary priority (below it otherwise, so
 /// that they don't hold the game up). On a processor other programs kept busy the helpers got next to no time while a first start's
 /// world stood still, waiting for what they were to make (2026-12-22).
@@ -590,8 +622,9 @@ impl Programs {
         }));
         ALL.set(p).ok();
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // (`GNM_HELPERS=N`: so many, to try.)
-        let helpers = std::env::var("GNM_HELPERS").ok().and_then(|v| v.parse().ok()).unwrap_or(n * 3 / 4).clamp(1, 16);
+        // (`GNM_HELPERS=N`: so many, to try. In play a quarter of the processor stays the game's; nobody plays while everything is prepared.)
+        let (usual, most) = if NOBODY_PLAYS.load(Relaxed) { (n, 24) } else { (n * 3 / 4, 16) };
+        let helpers = std::env::var("GNM_HELPERS").ok().and_then(|v| v.parse().ok()).unwrap_or(usual).clamp(1, most);
         BUSY.store(helpers, Relaxed);
         for i in 0..helpers {
             std::thread::Builder::new()
@@ -831,7 +864,13 @@ impl Programs {
             // (Taken from the lines of what nothing is known to use: only for the disk, where the port keeps what is compiled.)
             let spare = self.g.keeps() && (counted == Some(1) || counted.is_none()) || resting;
             let _ = match p.source.stage {
-                _ if spare => self.put_by(p, edition),
+                _ if spare => {
+                    let done = self.put_by(p, edition);
+                    if resting && NOBODY_PLAYS.load(Relaxed) && p.source.stage == Stage::Compute {
+                        self.put_by_forms(p, edition);
+                    }
+                    done
+                }
                 Stage::Compute => self.compute_as(p, edition, false).is_some(),
                 // (The part of its kind made ahead, where pipelines are joined from parts: a vertex program's for the formats its buffers are known to have, else
                 // the one that reads them while running.)
@@ -1378,7 +1417,10 @@ impl Programs {
                 let n = p.size.load(Relaxed);
                 self.made.fetch_add(1, Relaxed);
                 let t = std::time::Instant::now();
-                let r = self.g.compute(m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok();
+                let r = told(
+                    || format!("the compute program {}, edition {edition} for {:?}{}", p.name, p.images(edition), if p.of(edition).moves { ", noting ways" } else { "" }),
+                    || self.g.compute(m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).ok(),
+                );
                 // (A compute pipeline the driver takes long over holds up the frame that dispatches it first: named, to find them.)
                 if t.elapsed().as_millis() >= 500 {
                     gpu::say(1, &format!("{}: its compute pipeline took {} ms to make ({} words{})", p.name, t.elapsed().as_millis(), n, if s.wave64 { ", 64 lanes" } else { "" }));
@@ -1407,6 +1449,25 @@ impl Programs {
             }
         }
         done
+    }
+    /// The other forms play may want of a compute program that is known to be dispatched: for many dispatches at once, and one that notes how far things went for the pictures between frames.
+    /// Compiled and put by while nobody plays. (Asked for in play they were compiled beside it: some thirty in the first ten minutes, half a second to a second each.)
+    fn put_by_forms(&self, p: &'static Program, edition: u8) {
+        let Some(s) = self.shader(p) else { return };
+        let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
+        let mut l = vec![edition];
+        if let Some((how, _)) = crate::moves::HOW.get()
+            && matches!(p.moves(how), Some(shaders::Movers::Sprites(_)))
+            && p.registers <= shaders::MOVES_WORDS
+            && let Some(e) = p.edition_with(p.images(edition), true)
+        {
+            self.put_by_as(p, e);
+            l.clear();
+        }
+        for e in l.into_iter().filter(|e| !p.of(*e).moves) {
+            let v = Variant { images: if e == 0 { vec![] } else { p.of(e).images.clone() }, many: true, ..Default::default() };
+            let _ = self.timed(p, &v, "many at once").and_then(|(_, m)| if self.g.compute_kept(&m, lanes) { Ok(()) } else { self.g.compute(&m, lanes).map(drop) });
+        }
     }
     /// The sets of formats a vertex program's buffers are known to have, or will have by where they lie; none: nobody knows.
     fn likely_sets(&self, p: &'static Program) -> Vec<u16> {
@@ -1541,7 +1602,10 @@ impl Programs {
         x.many.get_or_init(|| {
             let v = Variant { images: if edition == 0 { vec![] } else { x.images.clone() }, many: true, ..Default::default() };
             let (s, m) = self.timed(p, &v, "many at once").map_err(|e| gpu::say(1, &format!("{}: {e}", p.name))).ok()?;
-            self.g.compute(&m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(1, &format!("{}, many at once: {e}", p.name))).ok()
+            told(
+                || format!("the compute program {}, edition {edition}, many at once", p.name),
+                || self.g.compute(&m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(1, &format!("{}, many at once: {e}", p.name))).ok(),
+            )
         });
     }
 
@@ -1898,14 +1962,19 @@ impl Programs {
         let d = self.described(k)?;
         self.made.fetch_add(1, Relaxed);
         // (Where the driver can't join a program's halves it is made in one piece.)
-        let r = if self.g.caps.parts {
-            self.join(&d, k.formats).or_else(|e| {
-                gpu::say(1, &format!("{} with {}: {e}; made in one piece", v.name, p.map_or("no pixel program", |p| &p.name)));
-                self.g.graphics(&d)
-            })
-        } else {
-            self.g.graphics(&d)
-        };
+        let r = told(
+            || format!("the pipeline of {} with {}: {}", v.name, p.map_or("no pixel program", |p| &p.name), self.as_kept(k).said()),
+            || {
+                if self.g.caps.parts {
+                    self.join(&d, k.formats).or_else(|e| {
+                        gpu::say(1, &format!("{} with {}: {e}; made in one piece", v.name, p.map_or("no pixel program", |p| &p.name)));
+                        self.g.graphics(&d)
+                    })
+                } else {
+                    self.g.graphics(&d)
+                }
+            },
+        );
         self.g.told_beside(|| format!("the pipeline of {} with {}", v.name, p.map_or("no pixel program", |p| &p.name)));
         if r.is_ok() {
             self.kept(k);

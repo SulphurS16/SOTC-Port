@@ -1422,6 +1422,7 @@ fn main() {
             std::process::exit(exit::RUNNING as i32);
         }
         native::prepare::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        gnm::programs::NOBODY_PLAYS.store(true, std::sync::atomic::Ordering::Relaxed);
     } else {
         native::prepare::over_for_the_game();
     }

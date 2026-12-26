@@ -65,6 +65,12 @@ enum Unkept {
     Refused,
 }
 
+thread_local!(static COMPILED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+/// How many pipelines and parts this thread has had compiled so far, not found kept: who asks before and after knows whether what it made was there.
+pub fn compiled_here() -> u32 {
+    COMPILED.with(|c| c.get())
+}
+
 /// The programs being compiled in pipelines right now, by the numbers of their words.
 ///
 /// NVIDIA's driver (621.40) takes no kept pipeline while a program of it is being compiled in another one (VK_PIPELINE_COMPILE_REQUIRED), and takes it a moment later. So who is refused
@@ -348,6 +354,7 @@ impl Binaries {
         // SAFETY: the caller's create info.
         if unsafe { (self.key)(self.device, &pci, &mut key) } != vk::Result::SUCCESS {
             self.counts[2].fetch_add(1, Relaxed);
+            COMPILED.with(|c| c.set(c.get() + 1));
             let _here = self.compiling.begin(programs);
             return make(0).map(|p| (p, None));
         }
@@ -362,6 +369,7 @@ impl Binaries {
         // SAFETY: a pipeline made with its data captured.
         let kept = unsafe { self.capture(p) }.is_some_and(|l| self.write(key.bytes(), &l));
         self.counts[if kept { 1 } else { 2 }].fetch_add(1, Relaxed);
+        COMPILED.with(|c| c.set(c.get() + 1));
         Ok((p, kept.then(|| key.bytes().to_vec())))
     }
 
