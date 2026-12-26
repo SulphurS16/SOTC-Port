@@ -12,6 +12,7 @@ crate::native::patch::own! {
     input_sample(also): 0x57bd20, fn(u32), input_sample;
     wait_frames(also): 0x7472f0, fn(i32), wait_frames;
     anim_entity(also): 0x6978a0, fn(u64), anim_entity;
+    effects(also): 0x6974b0, fn(f32, f32, u64, u64, u64), effects;
     menu_stop: 0x55ef20, fn(u64, u64), menu_stop;
     wet_part(also): 0x4f6f40, fn(f32, u64, u64, u64, u64), wet_part;
 }
@@ -1124,8 +1125,38 @@ pub fn anims() {
     ANIMS.store(2, Relaxed);
 }
 
+/// Three lengths of a step stand at main+0x3016700, 16 bytes each (the step, half its square, what is left of a thirtieth, how many thirtieths have passed), put there by `0x6974b0` before it steps
+/// the objects: the game's own, a thirtieth of a second whatever the frame took, the pause menu's. What goes by the second (kinds 2 and 2) went eight times as fast at 240 frames a second as at
+/// thirty; it has the frame's real length here. (It is there for what goes on while the game's own time stands still, so it can't have the first.)
+const FIXED_STEP: u64 = 0x3016710;
+static FIXED_DUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "sysv64" fn effects(step: f32, other: f32, a: u64, b: u64, c: u64) {
+    FIXED_DUE.store(true, Relaxed);
+    if let Some(f) = own::effects() {
+        f(step, other, a, b, c);
+    }
+}
+fn fixed_step() {
+    static REST: AtomicU32 = AtomicU32::new(0);
+    let step = last_step().min(0.1);
+    if !FIXED_DUE.swap(false, Relaxed) || !(step > 0.0) {
+        return;
+    }
+    let all = f32::from_bits(REST.load(Relaxed)) + step;
+    let ticks = (all * 30.0 + 1e-4).floor();
+    let rest = (all - ticks / 30.0).max(0.0);
+    REST.store(rest.to_bits(), Relaxed);
+    let at = crate::native::patch::base() + FIXED_STEP;
+    // SAFETY: the game's own numbers, on its thread, before it reads them.
+    unsafe {
+        crate::native::patch::wr(at, [step, step * 0.5 * step, rest]);
+        crate::native::patch::wr(at + 12, ticks as i32);
+    }
+}
+
 static ANIM_CALLS: AtomicU32 = AtomicU32::new(0);
 extern "sysv64" fn anim_entity(e: u64) {
+    fixed_step();
     if ANIMS.load(Relaxed) == 1 {
         ANIM_CALLS.fetch_add(1, Relaxed);
         let ok = |a: u64, n: u64| crate::mem::readable(a, n);
