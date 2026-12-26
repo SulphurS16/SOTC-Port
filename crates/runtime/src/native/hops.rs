@@ -75,6 +75,47 @@ impl Speeds {
     }
 }
 
+/// What the program knows of the camera's way while the mouse turns the view (`hops.comp`, `Turns`): whether a picture between is being made, the frame's own numbers, that picture's.
+static TURNS: std::sync::OnceLock<Option<gnm::gpu::Buffer>> = std::sync::OnceLock::new();
+const EACH: usize = 14;
+fn turns() -> Option<&'static gnm::gpu::Buffer> {
+    TURNS.get_or_init(|| core().g.buffer(4 + 2 * 4 * EACH as u64).map_err(|e| crate::warn!("native: the mouse's blur has no memory: {e}")).ok()).as_ref()
+}
+/// The time a blur spans and the size of the picture it was told for last.
+static LAST: Mutex<Option<(f32, (u32, u32))>> = Mutex::new(None);
+
+/// The camera's way, as long as a blur makes it: how many points a unit across and up is, one unit off; six numbers as the engine has it in a frame so long, and six as it is to be. Zeros: the mouse
+/// doesn't turn it.
+fn ways(lack: Option<super::camera::Lack>, whole: f32, step: f32, size: (u32, u32)) -> [f32; EACH] {
+    lack.filter(|_| step > 1e-5).map_or([0f32; EACH], |l| {
+        let long = whole / step;
+        let [x, y] = [0.5 * size.0 as f32 * l.sees[0], 0.5 * size.1 as f32 * l.sees[1]];
+        let less = 1.0 - told_of_the_mouse([l.mouse.0[0], l.mouse.0[1]], long, whole, step / super::between::share() as f32, x, size.0 as f32);
+        let [a, b, c] = l.has.0.map(|v| v * long);
+        let [d, e, f] = l.has.1.map(|v| v * long);
+        let [g, h, i] = [0, 1, 2].map(|k| (l.all.0[k] - l.mouse.0[k] * less) * long);
+        let [j, k, m] = [0, 1, 2].map(|k| (l.all.1[k] - l.mouse.1[k] * less) * long);
+        [x, y, a, b, c, d, e, f, g, h, i, j, k, m]
+    })
+}
+
+/// A picture between two frames is about to be made: it is blurred by the camera's way to the next one, `lack` and `step` that one's. None: the last one is made, frames go by their own again. (Until
+/// 2026-12-26 it went by the way before its frame: where the hand began to move or stopped, one picture was smeared all over between two sharp ones. Seen by the check of a tour's pictures.)
+pub fn for_a_picture(c: &mut gnm::gpu::Commands, next: Option<(Option<super::camera::Lack>, f32)>) {
+    let (Some(t), Some((whole, size))) = (turns(), *LAST.lock()) else { return };
+    c.buffers(Access::Compute, Access::CopyTo);
+    c.barriers();
+    match next {
+        Some((lack, step)) => {
+            c.write_buffer(t, 4 + 4 * EACH as u64, &ways(lack, whole, step, size).map(f32::to_bits));
+            c.write_buffer(t, 0, &[1]);
+        }
+        None => c.write_buffer(t, 0, &[0]),
+    }
+    c.buffers(Access::CopyTo, Access::Compute);
+    c.barriers();
+}
+
 /// The blur of a frame is about to be told: how long the frame took, what time its blur spans, and the share of that it gets.
 pub fn told(step: f32, spans: f32, share: f32) {
     [step, spans, share].iter().zip(&TOLD).for_each(|(v, t)| t.store(v.to_bits(), Relaxed));
@@ -91,7 +132,8 @@ pub fn behind(c: &mut Context, p: &'static Program) {
     // (Hardly shorter than the console's: no hop to mend, and what is known is old when it's wanted again.)
     let hops = ON.load(Relaxed) && step <= CONSOLE * 0.8;
     let lack = super::camera::lack();
-    if !(step > 1e-5) || !hops && lack.is_none() {
+    // (Pictures between need it to be there whether the mouse moves in this frame or not.)
+    if !(step > 1e-5) || !hops && lack.is_none() && !super::between::on() {
         if let Some(s) = l.as_mut() {
             s.kept = false;
         }
@@ -109,21 +151,22 @@ pub fn behind(c: &mut Context, p: &'static Program) {
     let first = s.slots.first;
     let part = step / CONSOLE;
     let w = [way.slots.first, depth.slots.first, first + was as u32, first + now as u32, size.0, size.1, part.to_bits(), (1.0 - (-part).exp()).to_bits(), (step / spans.max(1e-4)).min(4.0).to_bits(), if hops { fresh as u32 } else { 2 }];
-    // (While the mouse turns the view the camera's way, as long as a blur makes it: how many points a unit across and up is, one unit off; six numbers as the engine has it in this frame, and
-    // six as it is to be.)
-    let lack = lack.map_or([0f32; 14], |l| {
-        let long = whole / step;
-        let [x, y] = [0.5 * size.0 as f32 * l.sees[0], 0.5 * size.1 as f32 * l.sees[1]];
-        let less = 1.0 - told_of_the_mouse([l.mouse.0[0], l.mouse.0[1]], long, whole, step / super::between::share() as f32, x, size.0 as f32);
-        let [a, b, c] = l.has.0.map(|v| v * long);
-        let [d, e, f] = l.has.1.map(|v| v * long);
-        let [g, h, i] = [0, 1, 2].map(|k| (l.all.0[k] - l.mouse.0[k] * less) * long);
-        let [j, k, m] = [0, 1, 2].map(|k| (l.all.1[k] - l.mouse.1[k] * less) * long);
-        [x, y, a, b, c, d, e, f, g, h, i, j, k, m]
-    });
-    let w: Vec<u32> = w.into_iter().chain(lack.map(f32::to_bits)).collect();
+    let Some(turns) = turns() else { return };
+    let ways = ways(lack, whole, step, size).map(f32::to_bits);
+    // (What lies in new memory nobody knows.)
+    let new = LAST.lock().replace((whole, size)).is_none();
+    let w: Vec<u32> = w.into_iter().chain([turns.address as u32, (turns.address >> 32) as u32]).collect();
     drop(l);
     c.along(p.code, move |c| {
+        // (These commands come again for the pictures behind the frame, which are told theirs beside: `for_a_picture`.)
+        c.buffers(Access::Compute, Access::CopyTo);
+        c.barriers();
+        if new {
+            c.write_buffer(turns, 0, &[0]);
+        }
+        c.write_buffer(turns, 4, &ways);
+        c.buffers(Access::CopyTo, Access::Compute);
+        c.barriers();
         if fresh {
             // (Nothing is in them, or something old: they only have to be there.)
             if let Some(s) = SPEEDS.lock().as_ref().filter(|s| s.slots.first == first) {

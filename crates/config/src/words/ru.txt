@@ -333,7 +333,6 @@ Silver	Серебро
 Bronze	Бронза
 # What the port says over the game
 Quit Game	Выйти из игры
-Preparing the game for this PC, {} %	Подготовка игры для этого ПК, {} %
 This is needed once after an update.	Это нужно один раз после обновления.
 {} can't be used here.	Здесь нельзя использовать {}.
 The game's own filter takes its place.	Вместо него работает фильтр игры.
@@ -342,8 +341,6 @@ The keys can't be saved now.	Сейчас не удается сохранить
 This is another version of the game.	Это другая версия игры.
 Some PC settings may not work.	Некоторые настройки ПК могут не работать.
 # Starting, and how the game ended
-Choose the folder of the game.	Выберите папку игры.
-There is no game in that folder.	В этой папке нет игры.
 The game didn't end properly last time.	В прошлый раз игра закрылась неправильно.
 Start once with default settings?	Запустить один раз с настройками по умолчанию?
 The game was ended from outside.	Игру закрыли извне.

@@ -242,6 +242,8 @@ pub struct Known {
     step: f32,
     /// How long the frame's blur is for how far things went in it: its share (`camera::seen`) over its time.
     blur: f32,
+    /// What the mouse did of the camera's way in it.
+    lack: Option<super::camera::Lack>,
     cloths: Vec<Cloth>,
 }
 
@@ -283,6 +285,7 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
             time: rd::<f64>(scene + 0xD68) as f32,
             step: rd(scene + 0xD50),
             blur: super::camera::share() / rd::<f32>(scene + 0xD48),
+            lack: super::camera::lack(),
             cloths: std::mem::take(&mut *CLOTHS.lock()),
         }
     };
@@ -921,6 +924,7 @@ impl Between {
             let mut c = g.commands()?;
             wall(&mut c);
             self.hand_on(&mut c, &carried, if k == 0 { 0 } else { 1 });
+            super::hops::for_a_picture(&mut c, Some((next.lack, next.step)));
             t.write(&mut c);
             for t in &p.moved.things {
                 if let Some((b, at)) = core().space.find(t.record) {
@@ -966,6 +970,7 @@ impl Between {
         let mut c = core().g.commands()?;
         wall(&mut c);
         self.hand_on(&mut c, carried, 2);
+        super::hops::for_a_picture(&mut c, None);
         self.waves.back(&mut c);
         if gone > 0.0 {
             particles::shift(&mut c, &p.moved.particles, &p.moved.models, gone, 0.0, p.known.step);

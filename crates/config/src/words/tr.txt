@@ -333,7 +333,6 @@ Silver	Gümüş
 Bronze	Bronz
 # What the port says over the game
 Quit Game	Oyundan Çık
-Preparing the game for this PC, {} %	Oyun bu PC için hazırlanıyor, %{}
 This is needed once after an update.	Güncellemeden sonra yalnızca bir kez gerekir.
 {} can't be used here.	{} burada kullanılamıyor.
 The game's own filter takes its place.	Yerine oyunun kendi filtresi kullanılıyor.
@@ -342,8 +341,6 @@ The keys can't be saved now.	Tuşlar şu an kaydedilemiyor.
 This is another version of the game.	Bu, oyunun başka bir sürümü.
 Some PC settings may not work.	Bazı PC ayarları çalışmayabilir.
 # Starting, and how the game ended
-Choose the folder of the game.	Oyunun klasörünü seç.
-There is no game in that folder.	O klasörde oyun yok.
 The game didn't end properly last time.	Oyun geçen sefer düzgün kapanmadı.
 Start once with default settings?	Bir kez varsayılan ayarlarla başlatılsın mı?
 The game was ended from outside.	Oyun dışarıdan kapatıldı.

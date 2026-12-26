@@ -810,7 +810,7 @@ fn preparing(c: &mut Commands, to: &Image, height: u32, percent: u32) {
     let bgra = to.desc.format == gnm::gpu::Format::BGRA8;
     let draw = || {
         use sotc_config::words::t;
-        match crate::ask::waiting(&t(&format!("Preparing the game for this PC, {percent} %")), percent as f32 / 100.0, &t("This is needed once after an update."), height as f32 / 1080.0) {
+        match crate::ask::waiting(&t(&format!("Preparing for your graphics card, {percent} %")), percent as f32 / 100.0, &t("This is needed once after an update."), height as f32 / 1080.0) {
             Some(([w, h], mut px)) => {
                 if bgra {
                     px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));

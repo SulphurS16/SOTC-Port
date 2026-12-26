@@ -333,7 +333,6 @@ Silver	银奖杯
 Bronze	铜奖杯
 # What the port says over the game
 Quit Game	退出游戏
-Preparing the game for this PC, {} %	正在为此电脑准备游戏，{} %
 This is needed once after an update.	更新后仅需进行一次。
 {} can't be used here.	此电脑无法使用 {}。
 The game's own filter takes its place.	将改用游戏默认过滤。
@@ -342,8 +341,6 @@ The keys can't be saved now.	目前无法保存按键设置。
 This is another version of the game.	这是其他版本的游戏。
 Some PC settings may not work.	部分 PC 设置可能无效。
 # Starting, and how the game ended
-Choose the folder of the game.	请选择游戏文件夹。
-There is no game in that folder.	该文件夹中没有游戏。
 The game didn't end properly last time.	游戏上次未正常结束。
 Start once with default settings?	是否要以默认设置启动一次？
 The game was ended from outside.	游戏被外部强制结束。

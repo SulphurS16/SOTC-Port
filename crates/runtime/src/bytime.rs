@@ -1132,6 +1132,7 @@ const FIXED_STEP: u64 = 0x3016710;
 static FIXED_DUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 extern "sysv64" fn effects(step: f32, other: f32, a: u64, b: u64, c: u64) {
     FIXED_DUE.store(true, Relaxed);
+    crate::pcmenu::orders();
     if let Some(f) = own::effects() {
         f(step, other, a, b, c);
     }

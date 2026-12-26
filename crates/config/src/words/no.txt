@@ -333,7 +333,6 @@ Silver	Sølv
 Bronze	Bronse
 # What the port says over the game
 Quit Game	Avslutt spillet
-Preparing the game for this PC, {} %	Klargjør spillet for PC-en, {} %
 This is needed once after an update.	Dette trengs bare én gang etter en oppdatering.
 {} can't be used here.	{} kan ikke brukes her.
 The game's own filter takes its place.	Spillets eget filter brukes i stedet.
@@ -342,8 +341,6 @@ The keys can't be saved now.	Tastene kan ikke lagres nå.
 This is another version of the game.	Dette er en annen versjon av spillet.
 Some PC settings may not work.	Noen PC-innstillinger virker kanskje ikke.
 # Starting, and how the game ended
-Choose the folder of the game.	Velg spillmappen.
-There is no game in that folder.	Det er ikke noe spill i den mappen.
 The game didn't end properly last time.	Spillet ble ikke avsluttet riktig sist.
 Start once with default settings?	Starte én gang med standardinnstillinger?
 The game was ended from outside.	Spillet ble avsluttet utenfra.

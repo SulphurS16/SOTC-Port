@@ -333,7 +333,6 @@ Silver
 Bronze
 # What the port says over the game
 Quit Game
-Preparing the game for this PC, {} %
 This is needed once after an update.
 {} can't be used here.
 The game's own filter takes its place.
@@ -342,8 +341,6 @@ The keys can't be saved now.
 This is another version of the game.
 Some PC settings may not work.
 # Starting, and how the game ended
-Choose the folder of the game.
-There is no game in that folder.
 The game didn't end properly last time.
 Start once with default settings?
 The game was ended from outside.

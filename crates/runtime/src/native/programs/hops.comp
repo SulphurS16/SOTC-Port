@@ -4,7 +4,15 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_shader_image_load_formatted : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_scalar_block_layout : require
 layout(local_size_x = 8, local_size_y = 8) in;
+// While the mouse turns the view: the lens (how many points of this picture one unit across or up makes, one unit off; 0: it doesn't), and a blur's length of the camera's way, how far it turned
+// (about its own right, up and ahead) and went (along them): as the engine has it, and as it is to be.
+struct Way { vec2 lens; vec3 had, went, turn, way; };
+// For the frame itself, and for the picture between it and the next one that is being made (`between`: 1).
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Turns { uint between; Way of[2]; };
 layout(set = 0, binding = 0) uniform texture2D images[];
 layout(set = 0, binding = 1) uniform writeonly image2D stores[];
 layout(set = 0, binding = 1, r32ui) uniform uimage2D whole[];
@@ -17,11 +25,7 @@ layout(push_constant) uniform Constants {
     // This frame against a sixtieth; how much its speed counts; the part of a blur's length that a frame is worth; nothing was kept (2: and nothing is, frames are as long as the console's).
     float part, ease, gone;
     uint fresh;
-    // While the mouse turns the view: the lens (how many points of this picture one unit across or up makes, one unit off; 0: it doesn't), and a blur's length of the camera's way, how far it
-    // turned (about its own right, up and ahead) and went (along them): as the engine has it in this frame, and as it is to be.
-    float lens_x, lens_y;
-    float had_x, had_y, had_z, went_x, went_y, went_z;
-    float turn_x, turn_y, turn_z, way_x, way_y, way_z;
+    uvec2 turns;
 };
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -29,15 +33,17 @@ void main() {
     uint w = imageLoad(whole[way], p).x;
     float fast = float(w >> 24) * (32.0 / 255.0);
     vec2 to = (vec2(w >> 8 & 255u, w & 255u) / 255.0 - 0.5) * 64.0;
-    bool more = lens_x > 0.0;
+    Turns t = Turns(turns);
+    Way v = t.of[min(t.between, 1u)];
+    bool more = v.lens.x > 0.0;
     if (more) {
         // Where what lies here comes from by the camera's way, and how far that is in the picture. (The depth: 24 bits of ten kilometres. The picture's way is told one point short, and 32 at most:
         // of what is as long as that nothing is left but the camera's part, for how far a thing went by itself can't be told any more.)
         float deep = max(float(imageLoad(whole[depth], p).x & 0xFFFFFFu) * (10000.0 / 16777215.0), 0.1);
-        vec2 at = vec2(float(p.x) + 0.5 - 0.5 * float(size.x), 0.5 * float(size.y) - float(p.y) - 0.5) / vec2(lens_x, lens_y);
-        vec3 h = cross(vec3(had_x, had_y, had_z), vec3(at, 1.0)) + vec3(went_x, went_y, went_z) / deep;
-        vec3 d = cross(vec3(turn_x, turn_y, turn_z), vec3(at, 1.0)) + vec3(way_x, way_y, way_z) / deep;
-        vec2 lens = vec2(lens_x, -lens_y);
+        vec2 at = vec2(float(p.x) + 0.5 - 0.5 * float(size.x), 0.5 * float(size.y) - float(p.y) - 0.5) / v.lens;
+        vec3 h = cross(v.had, vec3(at, 1.0)) + v.went / deep;
+        vec3 d = cross(v.turn, vec3(at, 1.0)) + v.way / deep;
+        vec2 lens = vec2(v.lens.x, -v.lens.y);
         float had = length(to);
         vec2 own = (had > 0.25 ? to * ((had + 1.0) / had) : vec2(0.0)) - (at * h.z - h.xy) * lens;
         vec2 all = own * (1.0 - smoothstep(22.0, 30.0, had)) + (at * d.z - d.xy) * lens;

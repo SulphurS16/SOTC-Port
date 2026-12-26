@@ -1146,14 +1146,14 @@ const GAME_MUTEX: &str = "Local\\sotc-runtime";
 /// The game's folder chosen by the player (a first start finding none): the folder with the game in it or below it; remembered in settings.txt `game_dir`. None: cancelled.
 fn choose_game_folder() -> Option<PathBuf> {
     for _ in 0..3 {
-        let dir = pcmenu::saves::pick_folder(0, "Choose the folder of the game.", None)?;
+        let dir = pcmenu::saves::pick_folder(0, "Choose the folder that holds the game and its update.", None)?;
         match sotc_config::game::base(&sotc_config::game::find(&dir)).map(Path::to_path_buf) {
             Some(d) => {
                 info!("game folder chosen: {}", d.display());
                 config::persist("game_dir", &d.display().to_string());
                 return Some(d);
             }
-            None => config::user_error("There is no game in that folder.", &dir.display().to_string()),
+            None => config::user_error("The game isn't in this folder.", &dir.display().to_string()),
         }
     }
     None
@@ -1417,9 +1417,9 @@ fn main() {
     let driver_cache = driver_cache(&cfg.paths);
     let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
     if cfg.prepare {
-        // (Somebody plays: whatever it needs is made there.)
+        // (Somebody plays, or prepares already: whoever asked looks again later. Any other end without `ready` would count as prepared.)
         if !single_instance(GAME_MUTEX) || !single_instance(native::prepare::HELD) {
-            std::process::exit(0);
+            std::process::exit(exit::RUNNING as i32);
         }
         native::prepare::ON.store(true, std::sync::atomic::Ordering::Relaxed);
     } else {
@@ -1575,7 +1575,7 @@ fn main() {
         Err(e) => startup_failure(exit::GRAPHICS, &format!("the renderer: {e}")),
     }
     if cfg.prepare {
-        native::prepare::listen(|| shutdown(0));
+        native::prepare::listen(|| shutdown(exit::RUNNING as i32));
         // (Nobody sees its pictures.)
         config::set_frame_limit(config::FrameLimit::Fps(20));
     }
@@ -1649,7 +1649,9 @@ fn main() {
     }
     let eboot = loader::load(&eboot_path, true).unwrap_or_else(|e| {
         if loader::ANOTHER.load(std::sync::atomic::Ordering::Relaxed) {
-            startup_failure(exit::GAME_VERSION, &format!("{e} (its fingerprint: {})", sotc_config::game::fingerprint(&eboot_path).unwrap_or_default()));
+            // (The release this port was made for in an older version; or another release's program, laid out otherwise.)
+            let ours = app_dirs.first().is_some_and(|d| sotc_config::game::title(d).id == sotc_config::game::TITLE_ID);
+            startup_failure(if ours { exit::GAME_VERSION } else { exit::OTHER_PROGRAM }, &format!("{e} (its fingerprint: {})", sotc_config::game::fingerprint(&eboot_path).unwrap_or_default()));
         }
         startup_failure(exit::GAME_UNUSABLE, &format!("{}: {e}", eboot_path.display()));
     });

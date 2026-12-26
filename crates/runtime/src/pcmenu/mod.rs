@@ -624,8 +624,32 @@ pub fn apply(i: u32, v: u32) {
     }
 }
 
-/// For test runs (control `set <setting> <value>`): as if the player chose it in the menu.
+/// For test runs (control `set <setting> <value>`): as if the player chose it in the menu, and on the game's thread that would do it (`orders`): some of it goes through the game's own console, which
+/// crashes on any other.
 pub fn set(id: &str, setting: &str) -> Result<(), String> {
+    if menu().is_none() || table::def(id).is_none() {
+        return Err(format!("the menus aren't there yet, or no setting is called {id}"));
+    }
+    ORDERS.lock().push((id.to_string(), setting.to_string()));
+    ORDERED.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+static ORDERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static ORDERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Called in every frame where the game steps its objects or a menu.
+pub fn orders() {
+    use std::sync::atomic::Ordering;
+    if !ORDERED.load(Ordering::Acquire) || crate::log::thread_name() != "Shadow Game Update" {
+        return;
+    }
+    ORDERED.store(false, Ordering::Release);
+    for (id, setting) in std::mem::take(&mut *ORDERS.lock()) {
+        if let Err(e) = ordered(&id, &setting) {
+            crate::warn!("PC menu: {id} = {setting}: {e}");
+        }
+    }
+}
+fn ordered(id: &str, setting: &str) -> Result<(), String> {
     let m = menu().ok_or("the menus aren't there yet")?;
     let d = table::def(id).ok_or(format!("no setting is called {id}"))?;
     if d.input {

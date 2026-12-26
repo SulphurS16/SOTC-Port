@@ -469,6 +469,7 @@ extern "sysv64" fn show(grid: u64, row: u64, at_once: u8, middle: u8) {
 
 /// In front of a grid's own step: the item the pointer came to is selected at once, or the one its scroll bar is drawn to.
 extern "sysv64" fn grid_input(grid: u64, ctx: u64) -> i32 {
+    super::orders();
     let Some(own) = own::grid_input() else { return 0 };
     let drawn = drawn_to(grid);
     let want = drawn.or_else(|| TARGET.lock().as_ref().filter(|t| t.grid == grid && !t.waited()).map(|t| t.index));

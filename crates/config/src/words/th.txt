@@ -333,7 +333,6 @@ Silver	เงิน
 Bronze	ทองแดง
 # What the port says over the game
 Quit Game	ออกจากเกม
-Preparing the game for this PC, {} %	กำลังเตรียมเกมสำหรับ PC นี้ {} %
 This is needed once after an update.	ต้องทำเพียงครั้งเดียวหลังการอัปเดต
 {} can't be used here.	ใช้ {} บนเครื่องนี้ไม่ได้
 The game's own filter takes its place.	จะใช้ฟิลเตอร์ของเกมแทน
@@ -342,8 +341,6 @@ The keys can't be saved now.	ตอนนี้บันทึกคีย์ไ
 This is another version of the game.	นี่คือเกมเวอร์ชันอื่น
 Some PC settings may not work.	การตั้งค่าบางอย่างของเวอร์ชัน PC อาจใช้ไม่ได้
 # Starting, and how the game ended
-Choose the folder of the game.	เลือกโฟลเดอร์ของเกม
-There is no game in that folder.	ไม่พบเกมในโฟลเดอร์นั้น
 The game didn't end properly last time.	ครั้งก่อนเกมปิดไม่สมบูรณ์
 Start once with default settings?	ต้องการเปิดเกมด้วยการตั้งค่าเริ่มต้นหนึ่งครั้งหรือไม่
 The game was ended from outside.	เกมถูกปิดจากภายนอก

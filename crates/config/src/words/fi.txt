@@ -333,7 +333,6 @@ Silver	Hopea
 Bronze	Pronssi
 # What the port says over the game
 Quit Game	Lopeta peli
-Preparing the game for this PC, {} %	Valmistellaan peliä koneelle, {} %
 This is needed once after an update.	Tämä on tarpeen vain kerran päivityksen jälkeen.
 {} can't be used here.	{} ei ole käytettävissä tällä koneella.
 The game's own filter takes its place.	Sen sijaan käytetään pelin omaa suodatinta.
@@ -342,8 +341,6 @@ The keys can't be saved now.	Näppäimiä ei voi nyt tallentaa.
 This is another version of the game.	Tämä on eri versio pelistä.
 Some PC settings may not work.	Jotkin PC-asetukset eivät ehkä toimi.
 # Starting, and how the game ended
-Choose the folder of the game.	Valitse pelikansio.
-There is no game in that folder.	Siinä kansiossa ei ole peliä.
 The game didn't end properly last time.	Peli ei sulkeutunut viimeksi kunnolla.
 Start once with default settings?	Käynnistetäänkö kerran oletusasetuksilla?
 The game was ended from outside.	Peli suljettiin ulkopuolelta.

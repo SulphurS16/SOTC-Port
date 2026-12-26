@@ -333,7 +333,6 @@ Silver	Argento
 Bronze	Bronzo
 # What the port says over the game
 Quit Game	Chiudi il gioco
-Preparing the game for this PC, {} %	Preparazione per questo PC, {} %
 This is needed once after an update.	Serve una volta sola dopo un aggiornamento.
 {} can't be used here.	{} non si può usare qui.
 The game's own filter takes its place.	Al suo posto c'è il filtro del gioco.
@@ -342,8 +341,6 @@ The keys can't be saved now.	I tasti ora non si possono salvare.
 This is another version of the game.	Questa è un'altra versione del gioco.
 Some PC settings may not work.	Alcune impostazioni PC potrebbero non funzionare.
 # Starting, and how the game ended
-Choose the folder of the game.	Scegli la cartella del gioco.
-There is no game in that folder.	Nessun gioco in quella cartella.
 The game didn't end properly last time.	L'ultima volta il gioco si è chiuso male.
 Start once with default settings?	Avviare una volta con le impostazioni predefinite?
 The game was ended from outside.	Il gioco è stato chiuso dall'esterno.

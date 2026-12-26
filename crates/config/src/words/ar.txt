@@ -333,7 +333,6 @@ Silver	فضية
 Bronze	برونزية
 # What the port says over the game
 Quit Game	إنهاء اللعبة
-Preparing the game for this PC, {} %	جار تجهيز اللعبة لهذا الجهاز، {} %
 This is needed once after an update.	يلزم ذلك مرة واحدة بعد كل تحديث.
 {} can't be used here.	لا يمكن استخدام {} هنا.
 The game's own filter takes its place.	سيتم استخدام تنعيم اللعبة الأصلي بدلا من ذلك.
@@ -342,8 +341,6 @@ The keys can't be saved now.	يتعذر حفظ المفاتيح الآن.
 This is another version of the game.	هذا إصدار آخر من اللعبة.
 Some PC settings may not work.	قد لا تعمل بعض إعدادات نسخة الكمبيوتر.
 # Starting, and how the game ended
-Choose the folder of the game.	اختر مجلد اللعبة.
-There is no game in that folder.	لا توجد لعبة في ذلك المجلد.
 The game didn't end properly last time.	لم تنته اللعبة بشكل صحيح في المرة السابقة.
 Start once with default settings?	هل تريد التشغيل مرة واحدة بالإعدادات الافتراضية؟
 The game was ended from outside.	تم إنهاء اللعبة من خارجها.

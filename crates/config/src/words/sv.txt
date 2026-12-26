@@ -333,7 +333,6 @@ Silver	Silver
 Bronze	Brons
 # What the port says over the game
 Quit Game	Avsluta spelet
-Preparing the game for this PC, {} %	Förbereder spelet för datorn, {} %
 This is needed once after an update.	Det behövs bara en gång efter en uppdatering.
 {} can't be used here.	{} kan inte användas här.
 The game's own filter takes its place.	Spelets eget filter används i stället.
@@ -342,8 +341,6 @@ The keys can't be saved now.	Tangenterna kan inte sparas just nu.
 This is another version of the game.	Det här är en annan version av spelet.
 Some PC settings may not work.	Vissa PC-inställningar kanske inte fungerar.
 # Starting, and how the game ended
-Choose the folder of the game.	Välj spelmappen.
-There is no game in that folder.	Det finns inget spel i den mappen.
 The game didn't end properly last time.	Spelet avslutades inte rätt förra gången.
 Start once with default settings?	Starta en gång med standardinställningar?
 The game was ended from outside.	Spelet avslutades utifrån.

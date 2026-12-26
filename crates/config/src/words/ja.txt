@@ -333,7 +333,6 @@ Silver	シルバー
 Bronze	ブロンズ
 # What the port says over the game
 Quit Game	ゲームの終了
-Preparing the game for this PC, {} %	このPC向けにゲームを準備中、{} %
 This is needed once after an update.	更新後に一度だけ必要な処理です。
 {} can't be used here.	このPCでは{}を使えません。
 The game's own filter takes its place.	代わりにゲーム標準フィルターを使います。
@@ -342,8 +341,6 @@ The keys can't be saved now.	今はキーの設定を保存できません。
 This is another version of the game.	ゲームのバージョンが異なります。
 Some PC settings may not work.	一部のPC設定が機能しないことがあります。
 # Starting, and how the game ended
-Choose the folder of the game.	ゲームのフォルダーを選んでください。
-There is no game in that folder.	そのフォルダーにゲームはありません。
 The game didn't end properly last time.	前回ゲームが正常に終了しませんでした。
 Start once with default settings?	標準の設定で一度だけ起動しますか？
 The game was ended from outside.	ゲームが外部から強制終了されました。

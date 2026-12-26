@@ -333,7 +333,6 @@ Silver	Zilver
 Bronze	Brons
 # What the port says over the game
 Quit Game	Game afsluiten
-Preparing the game for this PC, {} %	Game klaarmaken voor deze pc, {} %
 This is needed once after an update.	Dit is na een update één keer nodig.
 {} can't be used here.	{} kan hier niet worden gebruikt.
 The game's own filter takes its place.	Het filter van de game komt ervoor in de plaats.
@@ -342,8 +341,6 @@ The keys can't be saved now.	De toetsen kunnen nu niet worden opgeslagen.
 This is another version of the game.	Dit is een andere versie van de game.
 Some PC settings may not work.	Sommige pc-instellingen werken misschien niet.
 # Starting, and how the game ended
-Choose the folder of the game.	Kies de map van de game.
-There is no game in that folder.	Er staat geen game in die map.
 The game didn't end properly last time.	De game sloot de vorige keer niet goed af.
 Start once with default settings?	Eén keer met standaardinstellingen starten?
 The game was ended from outside.	De game is van buitenaf beëindigd.
