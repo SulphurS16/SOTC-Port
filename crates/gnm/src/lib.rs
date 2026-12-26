@@ -14,6 +14,7 @@ pub mod kinds;
 pub mod moves;
 pub mod order;
 pub mod programs;
+pub mod rules;
 pub mod sharp;
 pub mod space;
 pub mod tape;

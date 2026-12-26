@@ -345,7 +345,8 @@ extern "sysv64" fn programs(object: u64, stream: u64) {
             return;
         }
         let clock = std::time::Instant::now();
-        let l = super::loading::programs_ahead(file, bytes).unwrap_or_else(|| core().programs.load("a program", std::slice::from_raw_parts(file as *const u8, bytes as usize)));
+        let l = super::loading::programs_ahead(file, bytes)
+            .unwrap_or_else(|| core().programs.load(&super::loading::programs_file(file).unwrap_or_default(), std::slice::from_raw_parts(file as *const u8, bytes as usize)));
         super::loading::ours(2, clock);
         let (begin, end) = (rd::<u64>(object + 0x60), rd::<u64>(object + 0x68));
         for (i, s) in (begin..end).step_by(0x20).enumerate() {

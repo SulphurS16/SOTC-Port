@@ -1,29 +1,23 @@
-//! What a first start makes ready, by rules alone: every program the player's own files hold, each in the forms the engine draws with.
+//! In which form a program will be drawn that nobody has seen drawn yet, by rules: so that what the port's list doesn't know (`Programs::know`) is prepared as it will be wanted.
 //!
-//! Nothing made from the game comes with the port (the owner, 2026-12-26). Until then it carried a list of what its test runs had met, 7,217 pipelines and 3,457 compute programs. What stood in it
-//! can be told without it, held against it that day: no pixel program lacks what its vertex program hands over, so a program alone is enough and no pairs have to be known; in which form one is
-//! drawn goes by its kind (`Family`); the formats of its buffers go by the place where the engine keeps them (`formats`, right for 2,086 of 2,210), and so does what an image is that the
-//! instructions reading it don't tell (`images`).
+//! The list has what test runs met, 7,217 pipelines and 3,457 compute programs of 16,753. The others were made ready in their plainest form until 2026-12-26, which most of them are never drawn
+//! in: a first visit to a rare place waited for them all the same. Held against the list that day: no pixel program lacks what its vertex program hands over, so a program alone is enough and no
+//! pairs have to be known; in which form one is drawn goes by its kind (`Family`); the formats of its buffers go by the place where the engine keeps them (`formats`, right for 2,086 of 2,210),
+//! and so does what an image is that the instructions reading it don't tell (`images`).
 
 use shaders::{Class, Shape, Stage};
 
 /// What a program is for, by the name of its file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Family {
-    /// One of the engine's own, which every frame needs.
-    pub own: bool,
-    /// It reads none of the files' textures: it isn't asked which of their levels it would like (`Variant::unasked`), which cost those that read a lot several times their time.
-    pub unasked: bool,
-    /// Drawn with the static world, whose draws hand it a pointer: in that form first, in the other one too.
+    /// Drawn with the static world, whose draws hand it a pointer.
     pub world: bool,
     /// For depth alone: another program may stand in for it (`Programs::depth_alone`).
     pub depth: bool,
-    /// For what moves, of which only the few that move draw it: after all others.
-    pub moving: bool,
+    /// What it is for: the folder of one of the engine's own programs, `particles`, or the kind of a material's (`Image`'s first).
+    pub what: &'static str,
 }
 
-/// The engine's own that do read files' textures: fur takes its colours from the body's, plants stand by maps of the ground, particles, and some that aren't sure.
-const ASKED: [&str; 9] = ["fur", "virtualgeometry", "particle", "cp3particles", "wetitem", "instanceshader", "default", "fragmentshader", "clusterdisplacers"];
 /// Materials' programs the static world is drawn with, the first five for depth alone.
 const WORLD: [&str; 7] = ["depth", "depthfadeout", "depthfadeoutinvlodfade", "shadow", "shadowfadeout", "gbufferbakedambient", "gbufferdynamicambient"];
 
@@ -39,12 +33,12 @@ fn what(path: &str) -> &str {
     }
 }
 
-/// What a program of that file is.
+/// What a program of that file is. (Of what moves, `_motion`, there are programs of their own for the same kinds, drawn without a pointer.)
 pub fn family(path: &str) -> Family {
     let (what, own) = (what(path), path.contains("enginesupport/shaders/"));
-    let moving = !own && path.rsplit('/').next().is_some_and(|f| f.contains("_motion"));
+    let moving = path.rsplit('/').next().is_some_and(|f| f.contains("_motion"));
     let world = if own || moving { None } else { WORLD.iter().position(|w| *w == what) };
-    Family { own, unasked: own && !ASKED.iter().any(|a| what.starts_with(a)), world: world.is_some(), depth: world.is_some_and(|w| w < 5), moving }
+    Family { world: world.is_some(), depth: world.is_some_and(|w| w < 5), what: IMAGES.iter().map(|i| i.0).find(|w| *w == what).unwrap_or("") }
 }
 
 /// Where the engine keeps the descriptions of a vertex's parts (which table, where in it) and the format that stands there; at one place there are two kinds.
@@ -141,12 +135,8 @@ const IMAGES: [Image; 41] = [
     ("runtimepbrlighting", Stage::Pixel, (24, 112), (Shape::Cube, F), (Shape::CubeArray, F)),
 ];
 /// Which images of a program may be of another kind than its instructions suggest: each by its number and that kind. `sources`: where their descriptions come from (`shaders::Shader`).
-pub fn images(path: &str, stage: Stage, sources: &[shaders::Source]) -> Vec<crate::programs::Kind> {
-    let what = what(path);
-    let l: Vec<&Image> = IMAGES.iter().filter(|i| i.0 == what && i.1 == stage).collect();
-    if l.is_empty() {
-        return vec![];
-    }
+pub fn images(f: Family, stage: Stage, sources: &[shaders::Source]) -> Vec<crate::programs::Kind> {
+    let l: Vec<&Image> = IMAGES.iter().filter(|i| i.0 == f.what && i.1 == stage).collect();
     let one = |s: &shaders::Source| l.iter().find(|i| s.place() == Some(i.2) && (s.image.shape, s.image.class) == i.3).map(|i| (s.image.resource, i.4.0, i.4.1));
     sources.iter().filter_map(one).collect()
 }
@@ -158,12 +148,12 @@ mod tests {
     #[test]
     fn programs_by_their_files() {
         let own = family("coredata/enginesupport/shaders/_ps4/fogapply/ps_main_01234567_shipping.csdr");
-        assert_eq!((own.own, own.unasked, own.world, own.moving), (true, true, false, false));
-        assert!(!family("$/coredata/enginesupport/shaders/_ps4/furplacement/csfurplacement_d18e6f5e_shipping.csdr").unasked);
+        assert_eq!((own.what, own.world), ("fogapply", false));
+        assert_eq!(family("$/coredata/enginesupport/shaders/_ps4/furplacement/csfurplacement_d18e6f5e_shipping.csdr"), Family::default());
         let m = |f: &str| family(&format!("materials/!cookedshaders/version57/pbr/590afab1/_ps4/{f}_3715135946_shipping.csdr"));
-        assert_eq!((m("gbufferbakedambient").world, m("gbufferbakedambient").depth, m("gbufferbakedambient_motion").world, m("gbufferbakedambient_motion").moving), (true, false, false, true));
-        assert!(m("depthfadeoutinvlodfade").depth && m("shadow").depth && !m("alpha").world && !m("decal").own);
-        assert_eq!(family("particles/shadow/levels/arena_13/_ps4/desert_cloud/emitter_0_spawn_shipping.csdr"), Family::default());
+        assert_eq!((m("gbufferbakedambient").world, m("gbufferbakedambient").depth, m("gbufferbakedambient_motion").world), (true, false, false));
+        assert!(m("depthfadeoutinvlodfade").depth && m("shadow").depth && !m("alpha").world);
+        assert_eq!(family("particles/shadow/levels/arena_13/_ps4/desert_cloud/emitter_0_spawn_shipping.csdr").what, "particles");
         assert_eq!(what("coredata/enginesupport/particles/_ps4/default/emitter_0_emit_shipping.csdr"), "particles");
     }
 

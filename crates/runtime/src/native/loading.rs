@@ -401,9 +401,19 @@ extern "sysv64" fn create(factory: u64, loader: u64) {
         LIES_AT.lock().get_or_insert_default().insert(raw, a.clone());
     }
     let name = by_kind().then(|| unsafe { crate::hle::cstr(rd::<u64>(rd::<u64>(loader) + 0x78) as *const u8) }.rsplit('.').next().unwrap_or("?").to_string());
+    if a.is_none() {
+        // SAFETY: as above.
+        let n = unsafe { crate::hle::cstr(rd::<u64>(rd::<u64>(loader) + 0x78) as *const u8) };
+        if n.ends_with(".csdr") {
+            NAMED.lock().get_or_insert_default().insert(raw, n.to_string());
+        }
+    }
     let t = Instant::now();
     if let Some(f) = own::create() {
         f(factory, loader);
+    }
+    if a.is_none() {
+        NAMED.lock().get_or_insert_default().remove(&raw);
     }
     if let Some(a) = a {
         LIES_AT.lock().get_or_insert_default().retain(|_, x| !Arc::ptr_eq(x, &a));
@@ -421,8 +431,13 @@ static LIES_AT: Mutex<Option<HashMap<u64, Arc<files::Ahead>>>> = Mutex::new(None
 type Programs = (usize, Vec<Option<&'static gnm::programs::Program>>);
 /// While a file is read ahead: one of programs is taken apart then, and its programs are known (and their translation begins).
 fn made_ahead(path: &str, d: &[u8]) -> Option<files::Made> {
-    path.ends_with(".csdr").then(|| Box::new((d.len(), super::core().programs.load("a program", d))) as files::Made)
+    path.ends_with(".csdr").then(|| Box::new((d.len(), super::core().programs.load(path, d))) as files::Made)
 }
+/// The name of the file of programs that is being made into an object, by where it lies: of one that wasn't read ahead.
+pub fn programs_file(at: u64) -> Option<String> {
+    NAMED.lock().as_mut()?.remove(&at)
+}
+static NAMED: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 /// The programs of the file that is being made into an object, by where it lies and how long it is, if they were read ahead.
 pub fn programs_ahead(at: u64, n: u64) -> Option<Vec<Option<&'static gnm::programs::Program>>> {
     let a = LIES_AT.lock().as_mut()?.remove(&at)?;

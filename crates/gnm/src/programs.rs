@@ -40,6 +40,8 @@ pub struct Program {
     /// The hash of its code alone, which its name shows.
     pub code: u64,
     pub name: String,
+    /// What it is for, by its file's name.
+    family: crate::rules::Family,
     pub source: shaders::Program,
     shader: OnceLock<Option<Shader>>,
     /// How many words its translation has (`shader` has none of them).
@@ -309,9 +311,9 @@ impl Planned {
         }
         // (Its vertex program for just these formats is still being made, by a helper, who was told at the first draw: until then the draw takes the
         // one that reads them while running, if that is there. A set nobody knew before would otherwise hold a frame up.)
-        if self.key.formats != 0 && !p.front_there(&self.key) {
+        if self.key.formats != 0 && !p.front_there(&self.key) && !p.front_kept(&self.key) {
             let plain = Key { formats: 0, ..self.key };
-            if p.front_there(&plain) {
+            if p.front_there(&plain) || p.front_kept(&plain) {
                 p.plain.fetch_add(1, Relaxed);
                 return p.plan(&plain, false).get(p);
             }
@@ -602,9 +604,10 @@ impl Programs {
         p
     }
 
-    /// The programs of a file the game loads, in order.
-    pub fn load(&self, name: &str, file: &[u8]) -> Vec<Option<&'static Program>> {
+    /// The programs of a file the game loads, in order. (`path`: the file's name, as far as it is known.)
+    pub fn load(&self, path: &str, file: &[u8]) -> Vec<Option<&'static Program>> {
         FIRST.get_or_init(std::time::Instant::now);
+        let (name, family) = ("a program", crate::rules::family(path));
         shaders::Program::all(file)
             .into_iter()
             .map(|p| {
@@ -630,6 +633,7 @@ impl Programs {
                     hash: h,
                     code,
                     name: format!("{name} {code:016x}"),
+                    family,
                     instance_register: source.instance_register(),
                     registers: source.user_registers().min(16) as u32,
                     source,
@@ -1096,6 +1100,11 @@ impl Programs {
         m.is_some_and(|m| self.parts.read().contains_key(&(m as *const Module as usize, if k.lines { LINES_PART } else { FRONT_PART }, k.formats)))
     }
 
+    /// Whether it is on the disk: made in a moment.
+    fn front_kept(&self, k: &Key) -> bool {
+        self.described(k).is_ok_and(|d| d.vertex.is_some_and(|m| self.g.part_kept(&self.part_of(m, if d.wireframe { LINES_PART } else { FRONT_PART }, k.formats), false)))
+    }
+
     /// Reads the pipelines earlier runs made from a file, to make each again as soon as its programs are there; new ones go there.
     pub fn keep_pipelines(&self, file: std::path::PathBuf) {
         self.pipelines_from(&std::fs::read_to_string(&file).unwrap_or_default());
@@ -1358,21 +1367,56 @@ impl Programs {
     }
 
     /// A program nothing is known to use: compiled once and put by, and not held: whoever wants it later has it from the disk in a millisecond or two. (All 16,000 programs held ready
-    /// took 1 to 2 GB of the PC's memory until 2026-12-24.) True: it is there.
+    /// took 1 to 2 GB of the PC's memory until 2026-12-24.) True: it is there. In the form it will most likely be drawn in (`rules`); where its images may be of another kind than its
+    /// instructions suggest, for that kind too.
     fn put_by(&self, p: &'static Program, edition: u8) -> bool {
-        let Some(m) = self.module(p, edition) else { return false };
+        let done = self.put_by_as(p, edition);
+        if edition == 0 && let Some(s) = self.shader(p) {
+            let k = crate::rules::images(p.family, p.source.stage, &s.sources);
+            if !k.is_empty() && let Some(e) = p.edition_with(&k, false) {
+                self.put_by_as(p, e);
+            }
+        }
+        done
+    }
+    /// The sets of formats a vertex program's buffers are known to have, or will have by where they lie; none: nobody knows.
+    fn likely_sets(&self, p: &'static Program) -> Vec<u16> {
+        let l = p.known_sets();
+        if !l.is_empty() || p.source.stage != Stage::Vertex || !FORMATS.load(Relaxed) {
+            return l;
+        }
+        let sets = self.shader(p).and_then(|s| s.formats.places().map(crate::rules::formats)).unwrap_or_default();
+        sets.iter().map(|w| self.set(&p.sets, 0, w)).filter(|n| *n != 0).collect()
+    }
+    fn put_by_as(&self, p: &'static Program, edition: u8) -> bool {
+        // (The static world's draws hand a program their pointer where it takes the caller's few words, `ahead`.)
+        let pointer = p.source.usage.iter().find(|u| u.kind == shaders::program::usage::TABLE_OF_RESOURCES && u.register < 15).filter(|_| p.family.world);
+        let m = match pointer {
+            Some(u) => self.variant(p, edition, 0, 0, u.register),
+            None => self.module(p, edition),
+        };
+        let Some(m) = m else { return false };
         let done = if p.source.stage == Stage::Compute {
             let Some(s) = self.shader(p) else { return false };
             let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
             self.g.compute_kept(m, lanes) || self.g.compute(m, lanes).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).is_ok()
         } else {
             let pixel = p.source.stage == Stage::Pixel;
-            let l = p.known_sets();
-            let one = |f: u16| {
+            let l = self.likely_sets(p);
+            let one = |m: &Module, f: u16| {
                 let d = self.part_of(m, if pixel { PIXEL_PART } else { FRONT_PART }, f);
                 self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok()
             };
-            if l.is_empty() { one(0) } else { l.iter().all(|f| one(*f)) }
+            // (Where nothing but the depth counts one program stands in for all that place their vertices alike.)
+            if p.family.depth && !pixel && edition == 0 && let (Some(s), Some(u)) = (self.depth_alone(p, None), pointer) {
+                let k = s.sets.iter().map(|x| x.load(Acquire)).take_while(|x| *x != 0).map(|x| x as u16).collect::<Vec<_>>();
+                let k = if k.is_empty() { s.formats.places().map(crate::rules::formats).unwrap_or_default().iter().map(|w| self.set(&s.sets, 0, w)).collect() } else { k };
+                if let Some(m) = self.variant(s.program, 0, POSITION, 0, u.register) {
+                    k.iter().for_each(|f| _ = one(m, *f));
+                    m.let_go();
+                }
+            }
+            if l.is_empty() { one(m, 0) } else { l.iter().all(|f| one(m, *f)) }
         };
         m.let_go();
         done

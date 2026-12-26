@@ -93,6 +93,14 @@ fn followed_to(p: &Ptr) -> bool {
 }
 
 impl Source {
+    /// Where its description lies, if that is in a table the first registers' table names: where in this one the other's address is, where in that one the description.
+    pub fn place(&self) -> Option<(u32, u32)> {
+        match &self.words[0] {
+            // (The description's second word.)
+            Prov::Mem(Ptr::Mem(p, table), at) if matches!(**p, Ptr::User(0)) => Some((*table, at.checked_sub(4)?)),
+            _ => None,
+        }
+    }
     /// What the image is with a draw's registers.
     pub fn look(&self, user: &[u32], read: Read) -> Look {
         let (Some(w1), Some(w3)) = (value(&self.words[0], user, read), value(&self.words[1], user, read)) else {

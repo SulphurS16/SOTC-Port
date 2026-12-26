@@ -45,7 +45,7 @@ fn one(p: &mut crate::patch::Patcher, r: &Replace) -> Result<(), String> {
         }
         _ => 5,
     };
-    let mut hop = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    let mut hop = HANDS_OVER.to_vec();
     hop.extend_from_slice(&(r.ours as u64).to_le_bytes());
     let hop = p.emit_trampoline(&hop).ok_or("no room near the game's code")?;
     let rel = i32::try_from(hop as i64 - (ip as i64 + 5)).map_err(|_| "out of reach")?;
@@ -57,6 +57,12 @@ fn one(p: &mut crate::patch::Patcher, r: &Replace) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the game's code goes over to ours: `vzeroupper`, then `jmp [rip]`, the address behind it. The game uses the wide registers in many functions and empties their upper halves in none: the
+/// console's processor doesn't mind, nor does any other of AMD's. On Intel's every plain vector instruction behind such a function waits for the one before it, or costs some 70 steps at each
+/// change from the one kind of code to the other: Windows' own code and the graphics driver's. Nobody hands anything on in those halves. (Found by another port, 514353c; this way of
+/// it Another port's, 9c78d1e. 2026-12-26.)
+const HANDS_OVER: [u8; 9] = [0xC5, 0xF8, 0x77, 0xFF, 0x25, 0, 0, 0, 0];
+
 /// The call at `at` of the game's module, of its function `of`, goes to ours.
 pub fn call(p: &mut crate::patch::Patcher, at: u32, of: u32, ours: u64) -> Result<(), String> {
     let o = at as usize;
@@ -64,7 +70,7 @@ pub fn call(p: &mut crate::patch::Patcher, at: u32, of: u32, ours: u64) -> Resul
     if !there {
         return Err(format!("no call of +{of:#x} at +{at:#x}"));
     }
-    let mut hop = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    let mut hop = HANDS_OVER.to_vec();
     hop.extend_from_slice(&ours.to_le_bytes());
     let hop = p.emit_trampoline(&hop).ok_or("no room near the game's code")?;
     let rel = i32::try_from(hop as i64 - (p.base as i64 + at as i64 + 5)).map_err(|_| "out of reach")?;

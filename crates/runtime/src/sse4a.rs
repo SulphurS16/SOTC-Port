@@ -33,9 +33,10 @@ pub enum Op {
     InsertqReg { dst: u8, src: u8 },
 }
 
+/// (`SOTC_NO_SSE4A=1`: as on a processor without it, to run the game the way Intel's do.)
 pub fn host_has_sse4a() -> bool {
-    let r = std::arch::x86_64::__cpuid(0x8000_0001);
-    r.ecx & (1 << 6) != 0
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 6) != 0 && !std::env::var("SOTC_NO_SSE4A").is_ok_and(|v| v == "1"))
 }
 
 fn xmm_no(ins: &Instruction, op: u32) -> Option<u8> {
