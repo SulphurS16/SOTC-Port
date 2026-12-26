@@ -56,6 +56,8 @@ struct Mixer {
     /// The device thread is playing.
     playing: bool,
     started: bool,
+    /// The volume as it is heard, on its way to what it is set to.
+    gain: f32,
     /// The output limiter's peak envelope (`mix`).
     limit_env: f32,
     /// With 5.1 or 7.1: each channel's sum of squares and the frames since the
@@ -64,7 +66,7 @@ struct Mixer {
     level_frames: u64,
 }
 
-static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, started: false, limit_env: 0.0, levels: [0.0; 8], level_frames: 0 });
+static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, started: false, gain: 0.0, limit_env: 0.0, levels: [0.0; 8], level_frames: 0 });
 /// What the PC menu set, over settings.txt's: the device (None: settings.txt's),
 /// the channels, the volume; and counts the changes.
 static LIVE: Mutex<(Option<String>, Option<AudioChannels>)> = Mutex::new((None, None));
@@ -296,18 +298,22 @@ fn mix(out: &mut [f32], ch: usize) {
     // gain reduction - a peak envelope that jumps to each new peak and
     // decays in 100 ms - instead of clipping; the clamp only as a safety.
     // The same over every channel in 7.1.)
+    // (Another volume, or silence in the background, comes within `FADE` frames too: from one to the next it clicked.)
     let mut env = m.limit_env;
+    let mut now = m.gain;
     let mut levels = [0f64; 8];
     for frame in out.chunks_exact_mut(ch) {
-        let peak = frame.iter().fold(0f32, |a, v| a.max((v * gain).abs()));
+        now += (gain - now).clamp(-1.0 / FADE as f32, 1.0 / FADE as f32);
+        let peak = frame.iter().fold(0f32, |a, v| a.max((v * now).abs()));
         env = peak.max(env * LIMIT_DECAY);
         let g = if env > LIMIT { LIMIT / env } else { 1.0 };
         for (c, v) in frame.iter_mut().enumerate() {
-            *v = (*v * gain * g).clamp(-1.0, 1.0);
+            *v = (*v * now * g).clamp(-1.0, 1.0);
             levels[c] += (*v as f64) * (*v as f64);
         }
     }
     m.limit_env = if env < 1e-20 { 0.0 } else { env };
+    m.gain = now;
     if ch >= 6 {
         for (a, l) in m.levels.iter_mut().zip(levels) {
             *a += l;

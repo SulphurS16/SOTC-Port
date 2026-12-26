@@ -1,7 +1,7 @@
 //! One choice for how fine the picture is: what each step sets of the settings that say so. (Their names are the settings' in settings.txt.)
 
 /// Its names in settings terms and for the player.
-pub const NAMES: [(&str, &str); 4] = [("low", "Low"), ("ps4", "PS4"), ("high", "High"), ("ultra", "Ultra")];
+pub const NAMES: [(&str, &str); 4] = [("low", "Low"), ("ps4", "PS4"), ("high", "High"), ("ultra", "Max")];
 
 /// A setting, and what it is at each step.
 pub const ROWS: [(&str, [&str; 4]); 5] = [

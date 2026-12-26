@@ -66,16 +66,18 @@ pub fn is_port_folder(dir: &Path) -> bool {
     PROGRAMS.iter().any(|p| dir.join(format!("{p}{}", std::env::consts::EXE_SUFFIX)).is_file())
 }
 
-/// What was taken over from an earlier version: whether all of it, and the log's line about it.
+/// What was taken over from an earlier version: from which folder, whether all of it and else why not, and the log's line about it.
 #[derive(Clone, Debug)]
 pub struct Taken {
+    pub from: PathBuf,
     pub whole: bool,
+    pub why: String,
     pub about: String,
 }
 impl Taken {
     /// What the player is told.
-    pub fn said(&self) -> &'static str {
-        if self.whole { "The settings and saves of the earlier version are here." } else { "Not all of the earlier version could be taken over. It is still there." }
+    pub fn said(&self) -> String {
+        if self.whole { format!("Settings and saves came along from {}.", self.from.display()) } else { format!("Settings and saves didn't all come along. {}", self.why) }
     }
 }
 
@@ -84,8 +86,11 @@ pub fn take_over(paths: &Paths) -> (Paths, Option<Taken>) {
     let Some(e) = is_empty(paths).then(|| find_earlier(paths)).flatten() else { return (paths.clone(), None) };
     match carry_over(paths, &e) {
         Ok((p, what)) if what.is_empty() => (p, None),
-        Ok((p, what)) => (p, Some(Taken { whole: true, about: format!("taken over from the version in {}: {}", e.dir.display(), what.join(", ")) })),
-        Err(x) => (Paths::for_exe(&paths.exe_dir.join(PROGRAMS[0])), Some(Taken { whole: false, about: format!("the version in {} couldn't be taken over whole ({x})", e.dir.display()) })),
+        Ok((p, what)) => (p, Some(Taken { about: format!("taken over from the version in {}: {}", e.dir.display(), what.join(", ")), from: e.dir, whole: true, why: String::new() })),
+        Err(x) => {
+            let about = format!("the version in {} couldn't be taken over whole ({x})", e.dir.display());
+            (Paths::for_exe(&paths.exe_dir.join(PROGRAMS[0])), Some(Taken { from: e.dir, whole: false, why: x.to_string(), about }))
+        }
     }
 }
 

@@ -17,7 +17,7 @@ pub fn there(folders: &[PathBuf]) -> bool {
 
 /// Fetches it into a folder. `far`: how far it is, 0 to 1.
 pub fn fetch(dir: &Path, far: impl Fn(f32)) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("The folder can't be written to. {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("The disk can't take the update. {e}"))?;
     let part = dir.join(format!("{FILE}.part"));
     let long = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     if long(&part) > SIZE {
@@ -30,5 +30,5 @@ pub fn fetch(dir: &Path, far: impl Fn(f32)) -> Result<(), String> {
         let _ = std::fs::remove_file(&part);
         return Err("The download isn't right. Nothing was changed.".into());
     }
-    std::fs::rename(&part, dir.join(FILE)).map_err(|e| format!("The folder can't be written to. {e}"))
+    std::fs::rename(&part, dir.join(FILE)).map_err(|e| format!("The disk can't take the update. {e}"))
 }

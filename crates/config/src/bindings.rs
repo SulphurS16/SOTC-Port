@@ -90,8 +90,8 @@ pub const PAD_INPUTS: &[(PadInput, &str, &str, &str)] = &[
     (PadInput::RB, "RB", "RB", "R1"),
     (PadInput::LT, "LT", "LT", "L2"),
     (PadInput::RT, "RT", "RT", "R2"),
-    (PadInput::LS, "LS", "Left Stick Click", "L3"),
-    (PadInput::RS, "RS", "Right Stick Click", "R3"),
+    (PadInput::LS, "LS", "LS", "L3"),
+    (PadInput::RS, "RS", "RS", "R3"),
     (PadInput::Start, "Start", "Menu", "Options"),
     (PadInput::Back, "Back", "View", "Create"),
     (PadInput::Up, "DpadUp", "D-pad Up", "D-pad Up"),
@@ -163,8 +163,8 @@ pub const CONTROLS: &[ControlInfo] = &[
     ci("circle", Control::Button(BTN_CIRCLE), "Roll, Back"),
     ci("l1", Control::Button(BTN_L1), "Focus Camera"),
     ci("l2", Control::Button(BTN_L2), "Look at Colossus"),
-    ci("r3", Control::Button(BTN_R3), "R3"),
-    ci("l3", Control::Button(BTN_L3), "L3"),
+    ci("r3", Control::Button(BTN_R3), "Right Stick (Press)"),
+    ci("l3", Control::Button(BTN_L3), "Left Stick (Press)"),
     ci("up", Control::Button(BTN_UP), "Put Weapon Away"),
     ci("down", Control::Button(BTN_DOWN), "D-pad Down"),
     ci("left", Control::Button(BTN_LEFT), "Bow"),
@@ -174,7 +174,7 @@ pub const CONTROLS: &[ControlInfo] = &[
     ci("rs_left", Control::Stick(Stick::RLeft), "Camera Left"),
     ci("rs_right", Control::Stick(Stick::RRight), "Camera Right"),
     ci("pause_back", Control::PauseBack, "Pause, Back"),
-    ci("options", Control::Button(BTN_OPTIONS), "Pause"),
+    ci("options", Control::Button(BTN_OPTIONS), "Pause Menu"),
     ci("touchpad", Control::Button(BTN_TOUCHPAD), "World Map"),
     ci("photo_mode", Control::PhotoMode, "Photo Mode"),
     ci("free_camera", Control::FreeCamera, "Free Camera"),
@@ -229,7 +229,8 @@ screenshot = F12
 # The mouse turns the camera as it moves, without acceleration or smoothing
 mouse_look = on
 mouse_sensitivity_x = 1.0
-mouse_sensitivity_y = 1.0
+# Up and down, same or a number of its own
+mouse_sensitivity_y = same
 mouse_invert_x = off
 mouse_invert_y = off
 # Lets the mouse out of the window
@@ -450,6 +451,9 @@ pub fn input_label(i: Input) -> String {
         return format!("Numpad {d}");
     }
     let fixed = [
+        ("Escape", "Esc"),
+        ("ScrollLock", "Scroll Lock"),
+        ("Menu", "Menu Key"),
         ("LShift", "Left Shift"),
         ("RShift", "Right Shift"),
         ("LCtrl", "Left Ctrl"),
@@ -497,7 +501,9 @@ pub struct Bindings {
     pub dead_zone: u8,
     pub mouse_look: bool,
     pub sensitivity_x: f32,
+    /// (As the other one while `same`.)
     pub sensitivity_y: f32,
+    pub same: bool,
     pub invert_x: bool,
     pub invert_y: bool,
     pub release_key: u8,
@@ -537,6 +543,7 @@ impl Bindings {
                 mouse_look: true,
                 sensitivity_x: 1.0,
                 sensitivity_y: 1.0,
+                same: true,
                 invert_x: false,
                 invert_y: false,
                 release_key: 0x70,
@@ -559,16 +566,14 @@ impl Bindings {
                     },
                     None => errs.push(format!("input.txt: '{line}': want on or off")),
                 },
+                "mouse_sensitivity_y" if v.eq_ignore_ascii_case("same") => b.same = true,
                 // (The single setting of earlier versions sets both axes.)
                 "mouse_sensitivity" | "mouse_sensitivity_x" | "mouse_sensitivity_y" => match sens(v) {
-                    Some(x) => {
-                        if k != "mouse_sensitivity_y" {
-                            b.sensitivity_x = x;
-                        }
-                        if k != "mouse_sensitivity_x" {
-                            b.sensitivity_y = x;
-                        }
-                    }
+                    Some(x) => match k.as_str() {
+                        "mouse_sensitivity_x" => b.sensitivity_x = x,
+                        "mouse_sensitivity_y" => (b.sensitivity_y, b.same) = (x, false),
+                        _ => (b.sensitivity_x, b.same) = (x, true),
+                    },
                     None => errs.push(format!("input.txt: '{line}': want a number above 0 (up to 100)")),
                 },
                 "vibration" | "stick_dead_zone" => match v.trim_end_matches('%').trim().parse::<u8>().ok().filter(|x| *x <= if k == "vibration" { 100 } else { 50 }) {
@@ -621,6 +626,9 @@ impl Bindings {
                     }
                 }
             }
+        }
+        if b.same {
+            b.sensitivity_y = b.sensitivity_x;
         }
         (b, errs)
     }
@@ -723,7 +731,7 @@ impl Bindings {
         f.set("mouse_look", on_off(self.mouse_look));
         f.remove("mouse_sensitivity");
         f.set("mouse_sensitivity_x", &format!("{}", self.sensitivity_x));
-        f.set("mouse_sensitivity_y", &format!("{}", self.sensitivity_y));
+        f.set("mouse_sensitivity_y", &if self.same { "same".to_string() } else { format!("{}", self.sensitivity_y) });
         f.set("mouse_invert_x", on_off(self.invert_x));
         f.set("mouse_invert_y", on_off(self.invert_y));
         f.set("release_mouse", &key_name(self.release_key));
@@ -749,7 +757,7 @@ mod tests {
     #[test]
     fn defaults_parse_cleanly() {
         assert!(DEFAULTS.lines().filter(|l| l.starts_with('#')).all(|l| !l.contains([':', ';'])));
-        assert!(CONTROLS.iter().all(|c| !c.label.contains([':', ';']) && c.label.len() <= 18));
+        assert!(CONTROLS.iter().all(|c| !c.label.contains([':', ';']) && c.label.len() <= 19));
         let (b, errs) = Bindings::parse(DEFAULTS, None);
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(b.map.len(), CONTROLS.len());
@@ -796,8 +804,12 @@ mod tests {
         assert!(b.inputs(Control::Button(BTN_CIRCLE)).is_empty());
         // (A bad line keeps the control's previous inputs.)
         assert_eq!(b.inputs(Control::Button(BTN_CROSS)), d.inputs(Control::Button(BTN_CROSS)));
-        assert_eq!((b.sensitivity_x, b.sensitivity_y), (2.5, 0.5));
+        assert_eq!((b.sensitivity_x, b.sensitivity_y, b.same), (2.5, 0.5, false));
         assert!(b.invert_y && !b.invert_x);
+        // (Up and down as fast as sideways, until it has a number of its own; also when only the other one changes.)
+        let of = |text: &str, base: &Bindings| Bindings::parse(text, Some(base)).0;
+        assert_eq!((of("mouse_sensitivity_x = 3", &d).sensitivity_y, of("mouse_sensitivity = 3", &b).sensitivity_y, of("mouse_sensitivity_x = 3", &b).sensitivity_y), (3.0, 3.0, 0.5));
+        assert_eq!(of("mouse_sensitivity_y = same", &b).sensitivity_y, 2.5);
         let c = b.conflicts();
         assert_eq!(
             c,
@@ -822,7 +834,7 @@ mod tests {
         assert_eq!(b.bound_to(Input::Key(0x5B)), vec![jump]);
         b.set_slot(jump, 0, None);
         assert_eq!(b.inputs(jump), &[Input::WheelUp]);
-        b.sensitivity_x = 1.75;
+        (b.sensitivity_x, b.sensitivity_y) = (1.75, 1.75);
         b.release_key = 0x7A;
         let mut f = KvFile::parse("# mine\nmouse_sensitivity = 3\ncircle = E\n");
         b.store(&mut f);
@@ -873,7 +885,7 @@ mod tests {
         for i in [Input::Mouse(0), Input::Mouse(4), Input::WheelUp, Input::WheelDown, Input::Key(0x20)] {
             assert_eq!(parse_input(&input_name(i)), Some(i));
         }
-        assert_eq!(input_label(Input::Key(0xA0)), "Left Shift");
+        assert_eq!((input_label(Input::Key(0xA0)), input_label(Input::Key(0x1B))), ("Left Shift".into(), "Esc".into()));
     }
 
     #[test]

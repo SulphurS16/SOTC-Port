@@ -98,17 +98,17 @@ fn rows(user: i32, title: *const u8, dirs: &[[u8; 32]]) -> Vec<crate::ask::Row> 
 /// What the console says for its own messages, by their numbers: the text, and whether it is a question. (Its own words aren't in the game: ours, in the game's language.)
 fn system_message(t: u32, saving: bool, save: &str) -> (String, bool) {
     let (text, question) = match t {
-        1 => ("There is no saved data.", false),
+        1 => ("There is no save.", false),
         2 => (if saving { "Save the game?" } else { "Load this save?" }, true),
-        3 => ("Overwrite this save?", true),
-        4 | 8 => ("There is no room on the disk for the save.", false),
-        6 => ("The save is damaged.", false),
+        3 => ("Write over this save?", true),
+        4 | 8 => ("The disk is too full to save.", false),
+        6 => ("This save is damaged.", false),
         7 => (if saving { "Saved." } else { "Loaded." }, false),
         10 => ("The damaged save was deleted.", false),
         11 => ("The save was damaged. A new one was made.", false),
         13 => ("The save is damaged. Restore its backup?", true),
         14 => ("There are too many saves.", false),
-        _ => ("The save can't be used.", false),
+        _ => ("Something is wrong with the saves.", false),
     };
     let what = if save.is_empty() || !matches!(t, 2 | 3 | 6) { String::new() } else { format!("\n{save}") };
     (sotc_config::words::t(text) + &what, question)

@@ -26,8 +26,10 @@ struct Now {
     tapped: u32,
     /// Whose they are.
     kinds: Vec<Kind>,
+    /// Buttons and triggers that were held as the game's window came back to the front.
+    stale: (u32, [bool; 2]),
 }
-static NOW: Mutex<Now> = Mutex::new(Now { state: None, tapped: 0, kinds: Vec::new() });
+static NOW: Mutex<Now> = Mutex::new(Now { state: None, tapped: 0, kinds: Vec::new(), stale: (0, [false; 2]) });
 /// The kind of the one used last: 0 none yet, 1 Xbox and others, 2 PlayStation.
 static LAST: AtomicU8 = AtomicU8::new(0);
 /// Counts what is done with them.
@@ -157,7 +159,8 @@ fn read() -> Result<(), String> {
         let now = state.unwrap_or_default();
         // (Whose buttons the game shows may be another's now.)
         let mut other = changed;
-        if now.used() && (now.buttons, now.sticks, now.triggers) != (before.buttons, before.sticks, before.triggers) {
+        let front = crate::focus::focused();
+        if front && now.used() && (now.buttons, now.sticks, now.triggers) != (before.buttons, before.sticks, before.triggers) {
             let last = if pads.last().is_some_and(|i| i.kind == Kind::PlayStation) { 2 } else { 1 };
             if LAST.swap(last, Relaxed) != last {
                 other = true;
@@ -180,7 +183,7 @@ fn read() -> Result<(), String> {
         if (std::mem::replace(&mut light, want) != want || changed) && want != 0 {
             pads.light((want >> 16) as u8, (want >> 8) as u8, want as u8);
         }
-        let want = SHAKE.load(Relaxed);
+        let want = if front { SHAKE.load(Relaxed) } else { 0 };
         if std::mem::replace(&mut shake, want) != want {
             pads.vibrate((want >> 16) as u16, want as u16);
         }
@@ -190,9 +193,29 @@ fn read() -> Result<(), String> {
 
 /// Them all as one, for the game: what was pressed since it last looked counts as pressed.
 pub fn state() -> Option<State> {
+    let away = !crate::focus::focused();
     let mut n = NOW.lock();
+    let n = &mut *n;
     let tapped = std::mem::take(&mut n.tapped);
-    n.state.map(|s| State { buttons: s.buttons | tapped, ..s })
+    n.state.map(|s| counts(s, tapped, away, &mut n.stale))
+}
+/// What of it is meant for the game. While another window is in front the controller is that one's: nothing of it counts, and what is still held on the way back does once it was let go. (Until
+/// 2026-12-26 whoever played something else with the game left open rode on here too. Found by another port.)
+fn counts(s: State, tapped: u32, away: bool, stale: &mut (u32, [bool; 2])) -> State {
+    const PULLED: i16 = 2000;
+    if away {
+        *stale = (s.buttons, s.triggers.map(|t| t > PULLED));
+        return State { motion: s.motion.map(|_| ([0.0, 9.80665, 0.0], [0.0; 3])), ..State::default() };
+    }
+    stale.0 &= s.buttons;
+    let mut out = State { buttons: (s.buttons | tapped) & !stale.0, ..s };
+    for (i, t) in out.triggers.iter_mut().enumerate() {
+        stale.1[i] &= *t > PULLED;
+        if stale.1[i] {
+            *t = 0;
+        }
+    }
+    out
 }
 
 /// Whether one is there, and whether it has PlayStation's buttons: the one used last, or the first.
@@ -339,6 +362,21 @@ pub fn command(args: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_pressed_for_another_window_never_counts() {
+        let (mut stale, a, b) = ((0, [false; 2]), 1 << 3, 1 << 5);
+        let with = |buttons: u32, pulled: i16| State { buttons, triggers: [pulled, 0], sticks: [9000, 0, 0, 0], ..State::default() };
+        // Away: nothing of it, not what was tapped either.
+        assert!(!counts(with(a, 30000), b, true, &mut stale).used());
+        // Back with both still held: the stick counts, they do once they were let go.
+        let s = counts(with(a, 30000), 0, false, &mut stale);
+        assert_eq!((s.buttons, s.triggers[0], s.sticks[0]), (0, 0, 9000));
+        assert_eq!(counts(with(a | b, 0), b, false, &mut stale).buttons, b);
+        counts(with(0, 0), 0, false, &mut stale);
+        let s = counts(with(a, 30000), a, false, &mut stale);
+        assert_eq!((s.buttons, s.triggers[0]), (a, 30000));
+    }
 
     #[test]
     fn inputs_by_name() {

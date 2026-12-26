@@ -774,6 +774,10 @@ fn command(line: &str) {
                 None => Err("achievement <id>".to_string()),
             }
         }
+        "set" => match (parts.next(), parts.next()) {
+            (Some(k), Some(v)) => pcmenu::set(k, v),
+            _ => Err("set <setting> <value>, as in settings.txt".to_string()),
+        },
         "upscaler" => {
             // `upscaler <game|fsr|dlss|xess>`: the anti-aliasing (as the PC
             // menu's row; `tune ups_jitter`, `ups_mv` for its conventions).

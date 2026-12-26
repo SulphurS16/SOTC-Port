@@ -1,30 +1,30 @@
 # The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
 # Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# What another port says too is worded as there, in every language it has (its crates/config/src/words).
 # Pages
+PC Settings	PC Ayarları
 Display	Ekran
 Graphics	Grafik
 Image	Görüntü
 Effects	Efektler
 Controls	Kontroller
-Keyboard and Mouse	Klavye ve Fare
 Controller	Kumanda
 Keys and Buttons	Tuşlar ve Düğmeler
 General	Genel
 Saves	Kayıtlar
-Achievements	Başarımlar
+Trophies	Kupalar
 Game	Oyun
 Frame rate, resolution, screen and window.	Kare hızı, çözünürlük, ekran ve pencere.
-Quality, detail, shadows and the camera.	Kalite, ayrıntı, gölgeler ve kamera.
-Anti-aliasing, upscaling, HDR, HUD and menus.	Kenar yumuşatma, yükseltme, HDR, göstergeler ve menüler.
+Quality, ray tracing and the camera.	Kalite, ışın izleme ve kamera.
+Anti-aliasing, upscaling, HUD and menus.	Kenar yumuşatma, ölçekleme, göstergeler ve menüler.
 Blur, glow and other effects.	Bulanıklık, parıltı ve diğer efektler.
-The mouse, and a key for each action.	Fare ve her eylem için bir tuş.
-Vibration, sticks, and a button for each action.	Titreşim, çubuklar ve her eylem için bir düğme.
-Sound, logos and the performance overlay.	Ses, logolar ve performans göstergesi.
-The save folder, backups and import.	Kayıt klasörü, yedekler ve içe aktarma.
-The trophies you have and those to come.	Kazandığın kupalar ve sırada bekleyenler.
+Mouse, button prompts, keys and buttons.	Fare, düğme ipuçları, tuşlar ve düğmeler.
+Sound, logos and more.	Ses, logolar ve daha fazlası.
+Save folder, backups and PS4 saves.	Kayıt klasörü, yedekler ve PS4 kayıtları.
+{} of {} trophies earned.	{} / {} kupa kazanıldı.
 # Settings and what they are for
 Frame Rate Limit	Kare Hızı Sınırı
-The most frames per second.	Saniyedeki en yüksek kare sayısı.
+The most frames per second.	Saniyede en fazla kare.
 V-Sync	Dikey Eşleştirme
 Stops tearing. Off has the least delay.	Yırtılmayı önler. Kapalıyken gecikme en azdır.
 Low Latency	Düşük Gecikme
@@ -37,36 +37,39 @@ Aspect Ratio	En Boy Oranı
 The shape of the picture.	Görüntünün genişlik ve yükseklik oranı.
 Window Mode	Pencere Modu
 Alt+Enter switches between a window and the whole screen.	Alt+Enter pencere ile tam ekran arasında geçiş yapar.
-Monitor	Monitör
-The screen the game is on.	Oyunun bulunduğu ekran.
-Refresh Rate	Yenileme Hızı
-The screen's rate in fullscreen.	Tam ekranda ekranın yenileme hızı.
 Window Size	Pencere Boyutu
 The size of the window.	Pencerenin boyutu.
 Image Fit	Görüntü Sığdırma
 How the picture fits a window of another shape.	Görüntünün farklı oranlı pencereye nasıl sığdığı.
+Monitor	Monitör
+The screen the game is on.	Oyunun bulunduğu ekran.
+Refresh Rate	Yenileme Hızı
+The screen's rate in fullscreen.	Tam ekranda ekranın yenileme hızı.
+Performance Overlay	Performans Göstergesi
+Shows the frame rate and more in the corner.	Kare hızını ve dahasını köşede gösterir.
 Quality Preset	Kalite Ön Ayarı
-Sets detail, shadows, foliage and filtering together.	Ayrıntı, gölge, bitki örtüsü ve filtrelemeyi birlikte ayarlar.
-Detail Distance	Ayrıntı Uzaklığı
-How far away models keep their detail.	Modellerin ayrıntıyı koruduğu uzaklık.
-Shadow Distance	Gölge Uzaklığı
-How far away the sun's shadows reach.	Güneş gölgelerinin ulaştığı uzaklık.
-Shadow Quality	Gölge Kalitesi
-How sharp the sun's shadows are.	Güneş gölgelerinin keskinliği.
-Ray-Traced Shadows	Işın İzlemeli Gölgeler
-Exact shadows of the sun, near and far. Needs a card with ray tracing.	Yakında ve uzakta kusursuz güneş gölgeleri. Işın izlemeli bir ekran kartı gerekir.
-Ray-Traced Occlusion	Işın İzlemeli Kapanma
-True shading where things meet. Needs a card with ray tracing.	Nesnelerin birleştiği yerde gerçek gölgeleme. Işın izlemeli bir ekran kartı gerekir.
-Foliage Distance	Bitki Örtüsü Uzaklığı
-How far away grass and small plants grow.	Çimenlerin ve küçük bitkilerin göründüğü uzaklık.
+Sets filtering, shadows and detail together.	Filtreleme, gölge ve ayrıntıyı birlikte ayarlar.
 Texture Filtering	Doku Filtreleme
 Keeps textures sharp at an angle.	Açılı görülen dokuları keskin tutar.
 Texture Memory	Doku Belleği
 How much video memory textures may use.	Dokuların en fazla ne kadar video belleği kullanabileceği.
+Shadow Quality	Gölge Kalitesi
+How sharp shadows are.	Gölgelerin keskinliği.
+Shadow Distance	Gölge Uzaklığı
+How far shadows reach.	Gölgelerin ne kadar uzağa ulaştığı.
+Detail Distance	Ayrıntı Uzaklığı
+How far away models keep their detail.	Modellerin ayrıntıyı koruduğu uzaklık.
+Foliage Distance	Bitki Örtüsü Uzaklığı
+How far away grass and small plants grow.	Çimenlerin ve küçük bitkilerin göründüğü uzaklık.
+Ray-Traced AO	Işın İzlemeli AO
+Truer shading in corners.	Köşelerde daha gerçekçi gölge.
+Ray-Traced Shadows	Işın İzlemeli Gölgeler
+Truer shadows of the sun.	Güneşin daha gerçekçi gölgeleri.
+This graphics card has no ray tracing.	Bu ekran kartında ışın izleme yok.
 Field of View	Görüş Alanı
 How much you see at once.	Bir bakışta ne kadar gördüğün.
 Camera Distance	Kamera Uzaklığı
-How far the camera stays behind Wander.	Kameranın Wander'ın ne kadar arkasında durduğu.
+How far the camera stays behind you.	Kameranın ne kadar arkanda kaldığı.
 Anti-Aliasing	Kenar Yumuşatma
 Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Kenarları yumuşatır. DLSS, FSR ve XeSS düşük render ölçeğinde yükseltme de yapar.
 Render Scale	Render Ölçeği
@@ -98,7 +101,7 @@ A glow around bright lights.	Parlak ışıkların çevresinde parıltı.
 Vignette	Kenar Karartma
 Darker corners of the picture.	Görüntünün koyu köşeleri.
 Film Grain	Film Greni
-Fine noise over the picture.	Görüntüde ince kumlanma.
+Fine noise over the picture.	Görüntünün üzerinde ince bir gren.
 Mouse Look	Fareyle Bakış
 The mouse turns the camera.	Fare kamerayı döndürür.
 Mouse Sensitivity	Fare Hassasiyeti
@@ -112,27 +115,32 @@ Moving the mouse forward looks down.	Fareyi ileri götürmek aşağı baktırır
 Mouse in Menus	Menülerde Fare
 Left click selects. Right click goes back.	Sol tık seçer. Sağ tık geri döner.
 Button Prompts	Düğme İpuçları
-The buttons the menus show. Automatic follows the last device used.	Menülerdeki düğmeler. Otomatik, son kullanılan aygıta uyar.
+The buttons the game shows. Automatic follows the last device used.	Oyunun gösterdiği tuşlar. Otomatik, son kullanılan cihazı izler.
 Vibration	Titreşim
 How strongly the controller vibrates.	Kumandanın titreşim gücü.
 Stick Dead Zone	Çubuk Ölü Bölgesi
 How far a worn stick may rest from its middle.	Yıpranmış bir çubuğun merkezden ne kadar sapabileceği.
+Rebind Keys	Tuşları Değiştir
+Choose an action, then press its new key or mouse button.	Bir eylem seç, sonra yeni tuşa veya fare düğmesine bas.
+Rebind Controller	Kumandayı Değiştir
+Choose an action, then press its new controller button.	Bir eylem seç, sonra kumandadaki yeni düğmeye bas.
+Reset Bindings	Atamaları Sıfırla
+Puts all keys and mouse buttons back to default.	Tüm klavye ve fare tuşlarını varsayılana döndürür.
+Puts all controller buttons back to default.	Tüm kumanda düğmelerini varsayılana döndürür.
 Speaker Setup	Hoparlör Düzeni
 Automatic follows the audio device.	Otomatik, ses aygıtına uyar.
 Audio Device	Ses Aygıtı
 The device that plays the sound.	Sesi çalan aygıt.
-Volume	Ses Seviyesi
-How loud the whole game is.	Oyunun genel ses seviyesi.
+Volume	Ses Düzeyi
+How loud the game is.	Oyunun ses düzeyi.
 Mute in Background	Arka Planda Sessiz
 Mutes the game while another window is in front.	Başka bir pencere öndeyken oyunun sesini kapatır.
 Pause in Background	Arka Planda Duraklat
 Pauses the game while another window is in front.	Başka bir pencere öndeyken oyunu duraklatır.
 Skip Intro Logos	Açılış Logolarını Atla
 Starts at the title screen.	Giriş ekranında başlar.
-Performance Overlay	Performans Göstergesi
-Shows the frame rate and more in the corner.	Kare hızını ve dahasını köşede gösterir.
 Save Backups	Kayıt Yedekleri
-Keeps copies of your saves.	Kayıtlarının kopyalarını saklar.
+How many backups to keep.	Kaç yedek saklansın.
 Hidden Trophies	Gizli Kupalar
 Shows the names of hidden trophies.	Gizli kupaların adlarını gösterir.
 # What they can be set to
@@ -141,11 +149,13 @@ Off	Kapalı
 Fast	Hızlı
 Low	Düşük
 High	Yüksek
-Ultra	Ultra
+Max	En Yüksek
+Same	Aynı
 Custom	Özel
 Custom...	Özel...
 {} (Custom)	{} (Özel)
 Automatic	Otomatik
+Automatic ({})	Otomatik ({})
 Unlimited	Sınırsız
 Display ({})	Ekranınki ({})
 Windowed	Pencereli
@@ -172,7 +182,6 @@ Stereo	Stereo
 {} Surround	{} Çevresel Ses
 Enter a number from 20 to 1000.	20 ile 1000 arasında bir sayı gir.
 # Actions, keys and buttons
-Action	Eylem
 Move Forward	İleri Git
 Move Back	Geri Git
 Move Left	Sola Git
@@ -186,6 +195,8 @@ Call and Ride Agro	Agro'yu Çağır ve Bin
 Roll, Back	Takla At, Geri
 Focus Camera	Kamera Odağı
 Look at Colossus	Devi Görüntüle
+Right Stick (Press)	Sağ Çubuk (Bas)
+Left Stick (Press)	Sol Çubuk (Bas)
 Put Weapon Away	Silahı Kaldır
 D-pad Up	Yön Düğmesi Yukarı
 D-pad Down	Yön Düğmesi Aşağı
@@ -198,18 +209,17 @@ Camera Down	Kamera Aşağı
 Camera Left	Kamera Sola
 Camera Right	Kamera Sağa
 Pause, Back	Duraklat, Geri
-Pause	Duraklat
+Pause Menu	Duraklama Menüsü
 World Map	Dünya Haritası
 Photo Mode	Fotoğraf Modu
 Free Camera	Serbest Kamera
 Screenshot	Ekran Görüntüsü
-None	Yok
-Press a key...	Bir tuşa bas...
-Press a button...	Bir düğmeye bas...
+Press a key	Bir tuşa bas
+Press a button	Bir düğmeye bas
 Left or right, then the new key. Escape keeps the old one.	Önce sola veya sağa, sonra yeni tuşa bas. Escape eskisini korur.
 Left or right, then the new button. Waiting keeps the old one.	Önce sola veya sağa, sonra yeni düğmeye bas. Beklersen eskisi kalır.
-Press the new key for {}. Escape keeps the old one.	{} için yeni tuşa bas. Escape eskisini korur.
-Press the new button for {}. Escape keeps the old one.	{} için yeni düğmeye bas. Escape eskisini korur.
+Press the new key for {}. Escape keeps {}.	{} için yeni tuşa bas. Escape ile {} kalır.
+Press the new button for {}. Escape keeps {}.	{} için yeni düğmeye bas. Escape ile {} kalır.
 All keys and buttons are back to default.	Tüm tuş ve düğmeler varsayılana döndü.
 Left Mouse Button	Sol Fare Düğmesi
 Right Mouse Button	Sağ Fare Düğmesi
@@ -231,6 +241,7 @@ Right Arrow	Sağ Ok
 Space	Boşluk
 Enter	Enter
 Backspace	Backspace
+Esc	Esc
 Insert	Insert
 Delete	Delete
 Home	Home
@@ -239,20 +250,20 @@ Page Up	Page Up
 Page Down	Page Down
 Caps Lock	Caps Lock
 Num Lock	Num Lock
+Scroll Lock	Scroll Lock
 Print Screen	Print Screen
+Menu Key	Menü Tuşu
 Numpad {}	Sayısal {}
-Left Stick Click	Sol Çubuğa Basma
-Right Stick Click	Sağ Çubuğa Basma
 Cross	Çarpı
-Circle	Yuvarlak
+Circle	Daire
 Square	Kare
 Triangle	Üçgen
 Touchpad	Dokunmatik Yüzey
 Microphone	Mikrofon
 Share	Paylaş
 # Saves
-Choose Save Folder	Kayıt Klasörü Seç
-The folder your saves are kept in.	Kayıtlarının tutulduğu klasör.
+Save Folder	Kayıt Klasörü
+Where saves are kept.	Kayıtların tutulduğu yer.
 Open Save Folder	Kayıt Klasörünü Aç
 Shows your saves.	Kayıtlarını gösterir.
 Open Backup Folder	Yedek Klasörünü Aç
@@ -270,24 +281,25 @@ The saves can't be copied there. {}	Kayıtlar oraya kopyalanamıyor. {}
 The saves can't be copied.	Kayıtlar kopyalanamıyor.
 One save is imported at the next start.	Bir kayıt sonraki açılışta içe aktarılacak.
 {} saves are imported at the next start.	{} kayıt sonraki açılışta içe aktarılacak.
-There is no save in that folder.	O klasörde kayıt yok.
+There is no PS4 save in that folder.	O klasörde PS4 kaydı yok.
 There are too many folders in there. Choose one nearer to the saves.	Orada çok fazla klasör var. Kayıtlara daha yakın bir klasör seç.
 {} holds a save of another game.	{} klasöründe başka bir oyunun kaydı var.
 {} is still encrypted. The port needs decrypted saves.	{} hâlâ şifreli. Port, şifresi çözülmüş kayıtlar ister.
-There is no saved data.	Kayıtlı veri yok.
+There is no save.	Kayıt yok.
 Save the game?	Oyun kaydedilsin mi?
 Load this save?	Bu kayıt yüklensin mi?
-Overwrite this save?	Bu kaydın üzerine yazılsın mı?
-There is no room on the disk for the save.	Diskte kayıt için yer yok.
-The save is damaged.	Kayıt bozuk.
+Write over this save?	Bu kaydın üzerine yazılsın mı?
+The disk is too full to save.	Disk kaydetmek için çok dolu.
+This save is damaged.	Bu kayıt hasarlı.
 Saved.	Kaydedildi.
 Loaded.	Yüklendi.
 The damaged save was deleted.	Bozuk kayıt silindi.
 The save was damaged. A new one was made.	Kayıt bozuktu. Yenisi oluşturuldu.
 The save is damaged. Restore its backup?	Kayıt bozuk. Yedeği geri yüklensin mi?
 There are too many saves.	Çok fazla kayıt var.
-The save can't be used.	Kayıt kullanılamıyor.
-# Achievements
+Something is wrong with the saves.	Kayıtlarda bir sorun var.
+Something went wrong, error {}.	Bir şeyler ters gitti, hata {}.
+# Trophies
 Trophy Key	Kupa Anahtarı
 Saved	Kaydedildi
 Clear	Temizle
@@ -329,9 +341,9 @@ Keys	Tuşlar
 The keys can't be saved now.	Tuşlar şu an kaydedilemiyor.
 This is another version of the game.	Bu, oyunun başka bir sürümü.
 Some PC settings may not work.	Bazı PC ayarları çalışmayabilir.
-Something went wrong, error {}.	Bir şeyler ters gitti, hata {}.
 # Starting, and how the game ended
 Choose the folder of the game.	Oyunun klasörünü seç.
+There is no game in that folder.	O klasörde oyun yok.
 The game didn't end properly last time.	Oyun geçen sefer düzgün kapanmadı.
 Start once with default settings?	Bir kez varsayılan ayarlarla başlatılsın mı?
 The game was ended from outside.	Oyun dışarıdan kapatıldı.
@@ -340,68 +352,78 @@ The graphics card stopped answering. A current driver may help.	Ekran kartı yan
 The game is already running.	Oyun zaten çalışıyor.
 The game's files weren't found.	Oyun dosyaları bulunamadı.
 The game's files aren't right.	Oyun dosyaları sorunlu.
-The port doesn't know this version's program. It needs the update 1.01.	Port bu sürümün programını tanımıyor. 1.01 güncellemesi gerekir.
-The game couldn't start. A current graphics driver may help.	Oyun başlayamadı. Güncel bir ekran kartı sürücüsü yardımcı olabilir.
+The port needs Shadow of the Colossus with update 1.01.	Port, Shadow of the Colossus ve 1.01 güncellemesini ister.
+The game needs Vulkan 1.3. A current graphics driver may help.	Oyun Vulkan 1.3 ister. Güncel bir ekran kartı sürücüsü yardımcı olabilir.
 The port can't write to its folder. The disk may be full.	Port kendi klasörüne yazamıyor. Disk dolu olabilir.
 Another program is in the way of the game. Close overlays and try again.	Başka bir program oyuna engel oluyor. Katmanları kapatıp tekrar dene.
 This PC's processor is too old for the game.	Bu PC'nin işlemcisi oyun için çok eski.
 The PC ran out of memory. Close other programs and try again.	PC'nin belleği doldu. Diğer programları kapatıp tekrar dene.
-The game couldn't start. The logs show why.	Oyun başlayamadı. Nedeni günlüklerde yazıyor.
-The game stopped because of a fault.	Oyun bir hata yüzünden durdu.
+The port doesn't know this release's program yet. Please report it.	Port bu sürümün programını henüz tanımıyor. Lütfen bildir.
+The game couldn't start. The logs show what happened.	Oyun başlayamadı. Günlükler ne olduğunu gösterir.
+The game stopped because of a fault. The logs show what happened.	Oyun bir hata yüzünden durdu. Günlükler ne olduğunu gösterir.
+The game crashed. The logs show what happened.	Oyun çöktü. Günlükler ne olduğunu gösterir.
 # The game's files
 The game's files are fine.	Oyun dosyaları sorunsuz.
-The game's files are complete and undamaged.	Oyun dosyaları eksiksiz ve sağlam.
-There is no game in that folder.	O klasörde oyun yok.
-This is version {}. The port needs 1.01.	Bu, {} sürümü. Port için 1.01 gerekir.
-The update 1.01 is missing. It goes beside the game, in a folder named {}.	1.01 güncellemesi eksik. Yeri oyunun yanında, {} adlı klasördür.
-This is {} ({}), another game.	Bu, {} ({}), başka bir oyun.
+Every file is undamaged.	Hiçbir dosya hasarlı değil.
+Choose the folder that holds the game and its update.	Oyunu ve güncellemesini içeren klasörü seç.
+The game isn't in this folder.	Oyun bu klasörde değil.
+The update {} is missing. It goes in a folder named {}.	{} güncellemesi eksik. {} adlı bir klasöre konmalı.
+The update is version {}. The port needs {}.	Güncelleme sürümü {}. Portun istediği {}.
+It holds {}. The port needs Shadow of the Colossus.	İçinde {} var. Port Shadow of the Colossus oyununu ister.
 {} is untested but should play.	{} denenmedi ama çalışması gerekir.
-The program of {} is new to the port and may not start.	{} programı port için yeni ve başlamayabilir.
 DLC found. {}	DLC bulundu. {}
 {} is missing.	{} eksik.
 {} is missing. Trophies have no pictures without it.	{} eksik. Bu dosya olmadan kupa resimleri görünmez.
-{} is damaged. Copy it again.	{} bozuk. Yeniden kopyala.
+{} is damaged.	{} hasarlı.
+{} files are missing.	{} dosya eksik.
+{} files are damaged.	{} dosya hasarlı.
+All of them are in the logs.	Hepsi günlüklerde.
 {} is still encrypted. The port needs decrypted files.	{} hâlâ şifreli. Port, şifresi çözülmüş dosyalar ister.
+{} was changed. The port needs the original file.	{} değiştirilmiş. Port özgün dosyayı ister.
 {} is from another version, or was changed.	{} başka bir sürümden geliyor ya da değiştirilmiş.
 # The launcher
 Play	Oyna
-Reset settings	Ayarları Sıfırla
-Open logs	Günlükleri Aç
+Reset Settings...	Ayarları Sıfırla...
+Open Logs	Günlükleri Aç
 Uninstall	Kaldır
+Uninstall...	Kaldır...
 Update	Güncelle
 Undo Update	Güncellemeyi Geri Al
 Join the Discord	Discord'a Katıl
 Game Folder	Oyun Klasörü
 Choose...	Seç...
 Open	Aç
-Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Sana ait, şifresi çözülmüş ve 1.01 güncellemeli oyun kopyasının klasörünü seç.
-Check Every File	Tüm Dosyaları Denetle
+Check Files	Dosyaları Denetle
+Stop	Durdur
 Checking the game's files, {} %	Oyun dosyaları denetleniyor, %{}
 The game is in the folder of an older version.	Oyun, portun eski bir sürümünün klasöründe.
 Move It Here	Buraya Taşı
 The game can't be moved. {}	Oyun taşınamıyor. {}
 Safe Mode	Güvenli Mod
-Starts once with default settings.	Oyunu bir kez varsayılan ayarlarla başlatır.
+Starts once in a window with default settings.	Bir kez pencerede varsayılan ayarlarla başlar.
 Check for Updates	Güncellemeleri Denetle
 Looks for a new version at every start.	Her açılışta yeni sürüm arar.
 Desktop Shortcut	Masaüstü Kısayolu
 Start Menu Shortcut	Başlat Menüsü Kısayolu
 Menu Entry	Menü Girdisi
-There is no place for it here.	Bu sistemde böyle bir kısayol için yer yok.
-Finding the settings that suit this PC...	Bu PC'ye uygun ayarlar belirleniyor...
-The settings suit this PC.	Ayarlar bu PC'ye uygun.
-The settings can't be read. {}	Ayarlar okunamıyor. {}
+The shortcut can't be changed. {}	Kısayol değiştirilemiyor. {}
+Choosing settings for this PC...	Bu bilgisayar için ayarlar seçiliyor...
+Settings are chosen for {}.	Ayarlar {} için seçildi.
+Preparing for your graphics card, {} %	Ekran kartın için hazırlanıyor, {} %
+Play now? The game may stutter until your graphics card is prepared.	Şimdi oynansın mı? Ekran kartın hazırlanana dek oyun takılabilir.
+Wait	Bekle
+Play Now	Şimdi Oyna
+The game starts when your graphics card is prepared, {} %	Oyun, ekran kartın hazırlanınca başlar, {} %
 The settings can't be read now.	Ayarlar şu an okunamıyor.
 The settings can't be written. {}	Ayarlar yazılamıyor. {}
-Put all settings and keys back to default?	Tüm ayarlar ve tuşlar varsayılana döndürülsün mü?
+Put all settings back to default?	Tüm ayarlar varsayılana dönsün mü?
 All settings are back to default.	Tüm ayarlar varsayılana döndü.
 Reset	Sıfırla
 Cancel	İptal
-Save Folder	Kayıt Klasörü
 Default	Varsayılan
-Backup	Yedek
+No Backup	Yedek Yok
+Backup of {}	{} yedeği
 Place	Yer
-There is no backup yet.	Henüz yedek yok.
 While Playing	Oynarken
 By Hand	Elle
 Before an Import	İçe Aktarmadan Önce
@@ -410,13 +432,13 @@ Restore	Geri Yükle
 Back Up Now	Şimdi Yedekle
 All saves are backed up.	Tüm kayıtlar yedeklendi.
 There are no saves yet.	Henüz kayıt yok.
-The backup is back. What it replaced was backed up.	Yedek geri yüklendi. Yerini aldığı kayıtlar da yedeklendi.
-The backup can't be put back. {}	Yedek geri yüklenemiyor. {}
+Restored the backup of {}.	{} yedeği geri yüklendi.
+The backup can't be put back. Nothing was changed. {}	Yedek geri yüklenemiyor. Hiçbir şey değişmedi. {}
 Import these saves? The ones they replace are backed up first.	Bu kayıtlar içe aktarılsın mı? Yerlerini alacakları kayıtlar önce yedeklenir.
 Import	İçe Aktar
-One save was imported.	Bir kayıt içe aktarıldı.
-{} saves were imported.	{} kayıt içe aktarıldı.
-Not all saves could be imported. {}	Bazı kayıtlar içe aktarılamadı. {}
+{} is imported.	{} aktarıldı.
+{} saves are imported.	{} kayıt içe aktarıldı.
+The save can't be imported. {}	Kayıt içe aktarılamıyor. {}
 The game is running.	Oyun çalışıyor.
 The launcher can't open its window. {}	Başlatıcı penceresi açılamıyor. {}
 The game didn't end properly last time. Safe Mode may help.	Oyun geçen sefer düzgün kapanmadı. Güvenli Mod yardımcı olabilir.
@@ -434,8 +456,8 @@ Remove the port from this PC? The game's files stay.	Port bu PC'den kaldırıls�
 Delete saves too	Kayıtları da sil
 The port is removed.	Port kaldırıldı.
 The port is removed. Delete what is left by hand. {}	Port kaldırıldı. Kalanı elle sil. {}
-The settings and saves of the earlier version are here.	Önceki sürümün ayarları ve kayıtları artık burada.
-Not all of the earlier version could be taken over. It is still there.	Önceki sürümden bazı şeyler aktarılamadı. O sürüm hâlâ yerinde duruyor.
+Settings and saves came along from {}.	Ayarlar ve kayıtlar {} klasöründen geldi.
+Settings and saves didn't all come along. {}	Ayarların ve kayıtların hepsi gelmedi. {}
 Version {} is out.	{} sürümü çıktı.
 Downloading version {}, {} %	{} sürümü indiriliyor, %{}
 Installing...	Kuruluyor...
@@ -445,8 +467,4 @@ The new version didn't start. The old one is back.	Yeni sürüm başlamadı. Esk
 Close the game first.	Önce oyunu kapat.
 The download stopped. {}	İndirme durdu. {}
 The download isn't right. Nothing was changed.	İndirilen dosya hatalı. Hiçbir şey değişmedi.
-The download is damaged. Nothing was changed.	İndirilen dosya bozuk. Hiçbir şey değişmedi.
-The download holds another version. Nothing was changed.	İndirilen dosyada başka bir sürüm var. Hiçbir şey değişmedi.
 The disk can't take the update. {}	Disk güncellemeyi alamıyor. {}
-The folder can't be written to. {}	Klasöre yazılamıyor. {}
-{} can't be replaced. {}	{} değiştirilemiyor. {}

@@ -36,7 +36,7 @@ pub fn has(w: Where) -> bool {
 }
 /// Makes the shortcut to `program`, or takes it away.
 pub fn set(w: Where, on: bool, program: &Path) -> Result<(), String> {
-    let p = place(w).ok_or("There is no place for it here.")?;
+    let Some(p) = place(w) else { return Ok(()) };
     if !on {
         return std::fs::remove_file(&p).map_err(|e| e.to_string());
     }
@@ -174,6 +174,15 @@ pub fn light_frame(_window: usize) {
         use ::windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
         let dark = 0i32;
         let _ = DwmSetWindowAttribute(HWND(_window as *mut _), DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const i32 as *const _, 4);
+    }
+}
+
+/// Lets another program put its window in front: one this launcher started while its own window was. (Windows alone asks for that; without it the new window comes up behind.)
+pub fn let_in_front(_process: u32) {
+    #[cfg(windows)]
+    // SAFETY: a number.
+    unsafe {
+        let _ = ::windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(_process);
     }
 }
 

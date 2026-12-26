@@ -4,10 +4,10 @@
 //! title's Settings machinery extended to the port's options (`hooks`).
 //! `SOTC_PCMENU=0` leaves the title's files and code as they are.
 //!
-//! The rows are the port's settings as `sotc_config::table` has them, for the launcher too: their names, help, values and pages. Each text goes into the
-//! title's string tables under a key of the menu's own, in the table's language (`sotc_config::words`); On and Off are the title's own. A change is saved
-//! at once and applied where the port can (the game's effects through its console, the display mode through the window); the rest at the next start, as
-//! the row's help says.
+//! The rows are the port's settings as `sotc_config::table` has them, for the launcher too: their names, help, values and pages, in the words and the order of
+//! another port. Each text goes into the title's string tables under a key of the menu's own, in the table's language (`sotc_config::words`);
+//! On and Off are the title's own. A change is saved at once and applied where the port can (the game's effects through its console, the display mode through
+//! the window); the rest at the next start, as the row's help says.
 
 pub mod fonts;
 pub mod hooks;
@@ -93,42 +93,49 @@ pub struct Menu {
     /// Hidden trophies' rows: (trophy, label key, tooltip key); each key's
     /// shown text under the same key + `_SHOWN`.
     hidden: Vec<(u32, String, String)>,
+    /// How many trophies there are: how many are earned is said under
+    /// `EARNED` + `_<number>` for each number.
+    trophies: usize,
 }
+
+/// The key of the text on the trophies' entry: "3 of 38 trophies earned."
+const EARNED: &str = "PC_T_TROPHIES";
 
 /// String keys the title's text lookup answers with another key's text
 /// (`hooks`: its entry compares the key hash with each pair's first and
-/// takes the second): a hidden trophy's label and tooltip, the hidden
-/// text's key while hidden, its shown text's once unlocked or with
-/// `hidden_trophies = show`. [count, (from, to)...]; the count is set once,
-/// after the pairs.
+/// takes the second): how many trophies are earned; a hidden trophy's label
+/// and tooltip, the hidden text's key while hidden, its shown text's once
+/// unlocked or with `hidden_trophies = show`. [count, (from, to)...]; the
+/// count is set once, after the pairs.
 pub static REDIRECTS: [std::sync::atomic::AtomicU32; 1 + 2 * MAX_REDIRECTS] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 + 2 * MAX_REDIRECTS];
 pub const MAX_REDIRECTS: usize = 128;
 
 /// `hidden_trophies` as the menu last set it.
 static SHOW_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The hidden rows' texts for the trophies unlocked now and the setting:
-/// after an unlock, a change of the setting, and once at the start.
+/// How many are earned, and the hidden rows' texts, for the trophies unlocked
+/// now and the setting: after an unlock, a change of the setting, and once at
+/// the start.
 pub fn trophies_changed() {
     use std::sync::atomic::Ordering;
     let Some(m) = menu() else { return };
     let unlocked = crate::hle::libs::online::trophies_unlocked();
     let show = SHOW_HIDDEN.load(Ordering::Relaxed);
-    let mut n = 0;
+    let mut l = vec![(EARNED.to_string(), format!("{EARNED}_{}", earned(&unlocked, m.trophies)))];
     for (id, label, tip) in &m.hidden {
         let open = show || unlocked.contains(&(*id as i32));
-        for key in [label, tip] {
-            if n >= MAX_REDIRECTS {
-                break;
-            }
-            let from = bpdata::ctxt::fnv1a(key);
-            let to = if open { bpdata::ctxt::fnv1a(&format!("{key}_SHOWN")) } else { from };
-            REDIRECTS[1 + 2 * n].store(from, Ordering::Relaxed);
-            REDIRECTS[2 + 2 * n].store(to, Ordering::Release);
-            n += 1;
-        }
+        l.extend([label, tip].map(|key| (key.clone(), if open { format!("{key}_SHOWN") } else { key.clone() })));
     }
-    REDIRECTS[0].store(n as u32, Ordering::Release);
+    l.truncate(MAX_REDIRECTS);
+    for (n, (from, to)) in l.iter().enumerate() {
+        REDIRECTS[1 + 2 * n].store(bpdata::ctxt::fnv1a(from), Ordering::Relaxed);
+        REDIRECTS[2 + 2 * n].store(bpdata::ctxt::fnv1a(to), Ordering::Release);
+    }
+    REDIRECTS[0].store(l.len() as u32, Ordering::Release);
+}
+/// How many of so many trophies are among those unlocked.
+fn earned(unlocked: &[i32], all: usize) -> usize {
+    crate::achievements::set().trophies.iter().filter(|t| unlocked.contains(&(t.id as i32))).count().min(all)
 }
 
 static MENU: OnceLock<Menu> = OnceLock::new();
@@ -183,9 +190,10 @@ impl Builder {
     fn setting(&mut self, key: &str, here: &table::Here) -> usize {
         let d = table::def(key).expect("a setting of the table");
         let now = table::now(key, |k| self.files[d.input as usize].get(k).map(str::to_string));
-        let v = table::values(key, here, &now);
+        // (The preset's row is named "Custom" as soon as one of its settings is changed alone: the name has to be there.)
+        let v = table::values(key, here, if key == table::PRESET { table::CUSTOM } else { &now });
         let at = table::index(&v, &now).unwrap_or(0) as u32;
-        self.choice(key, d.label, Some(d.help), &v, at, if d.input { Store::Input } else { Store::Settings })
+        self.choice(key, d.label, Some(table::help(d, here)), &v, at, if d.input { Store::Input } else { Store::Settings })
     }
 
     /// A row opening a page.
@@ -232,6 +240,7 @@ pub fn here() -> table::Here {
         anti_lag: crate::native::latency::has_anti_lag(),
         rtx: crate::upscale::rtx(),
         rays: crate::native::rays::can(),
+        known: true,
     }
 }
 
@@ -241,8 +250,15 @@ pub fn names() -> Vec<String> {
     menu().map(|m| m.strings.iter().filter(|s| rows.iter().any(|r| s.0.starts_with(r))).map(|s| s.1.clone()).collect()).unwrap_or_default()
 }
 
-/// The pages' names in the scene, in the order of `table::PAGES`.
-const NAMES: [&str; table::PAGES.len()] = ["PCDisplay", "PCGraphics", "PCImage", "PCEffects", "PCKeyboardMouse", "PCController", "PCGeneral"];
+/// The pages' names in the scene behind the first one, `PCSettings`: in the order of `table::PAGES`, then the saves and the trophies, and the two lists the page of the controls leads to.
+const NAMES: [&str; table::PAGES.len() + 4] = ["PCDisplay", "PCGraphics", "PCImage", "PCEffects", "PCControls", "PCGeneral", "PCSaves", "PCTrophies", "PCKeys", "PCButtons"];
+/// Where a page is among all of them.
+fn page_at(name: &str) -> usize {
+    1 + NAMES.iter().position(|n| *n == name).expect("one of the pages")
+}
+/// Buttons at the end of the two lists.
+const RESET_KEYS: &str = "reset_keys";
+const RESET_BUTTONS: &str = "reset_buttons";
 
 fn build() -> Menu {
     let s = crate::config::settings();
@@ -250,7 +266,7 @@ fn build() -> Menu {
     s.store(&mut files[0]);
     crate::input::bindings().store(&mut files[1]);
     let mut b = Builder { rows: Vec::new(), strings: Vec::new(), files, values: Vec::new() };
-    b.text(ENTRY_LABEL.into(), "PC");
+    b.text(ENTRY_LABEL.into(), "PC Settings");
     let here = here();
     if let Some(p) = crate::config::try_paths().filter(|_| !crate::testrun::behind()) {
         let _ = sotc_config::kv::write_atomic(&p.this_pc(), here.text().as_bytes());
@@ -262,29 +278,31 @@ fn build() -> Menu {
     for (k, p) in table::PAGES.iter().enumerate() {
         first.push(b.page_row(k + 1, &NAMES[k][2..].to_ascii_lowercase(), p.name, p.help));
     }
-    first.push(b.page_row(NAMES.len() + 1, "saves", "Saves", "The save folder, backups and import."));
-    first.push(b.page_row(NAMES.len() + 2, "achievements", "Achievements", "The trophies you have and those to come."));
-    let title = b.text("PC_TITLE".into(), "PC");
+    first.push(b.page_row(page_at("PCSaves"), "saves", "Saves", "Save folder, backups and PS4 saves."));
+    // (How many are earned changes while playing: a text for each number, `trophies_changed`.)
+    let trophies_there = crate::achievements::set().trophies.len();
+    let count = |n: usize| format!("{n} of {trophies_there} trophies earned.");
+    first.push(b.page_row(page_at("PCTrophies"), "trophies", "Trophies", &count(0)));
+    (0..=trophies_there).for_each(|n| drop(b.text(format!("{EARNED}_{n}"), &count(n))));
+    let title = b.text("PC_TITLE".into(), "PC Settings");
     let mut pages = vec![Page { name: "PCSettings".into(), title, rows: first }];
 
     b.text("PC_T_BIND".into(), "Left or right, then the new key. Escape keeps the old one.");
-    b.text("PC_V_CAPTURE".into(), "Press a key...");
+    b.text("PC_V_CAPTURE".into(), "Press a key");
     b.text("PC_T_PADBIND".into(), "Left or right, then the new button. Waiting keeps the old one.");
-    b.text("PC_V_PADCAPTURE".into(), "Press a button...");
-    let controls = 0..sotc_config::bindings::CONTROLS.len();
+    b.text("PC_V_PADCAPTURE".into(), "Press a button");
     for (k, p) in table::PAGES.iter().enumerate() {
-        // (A row there is nothing to choose in stays away: one monitor, a picture as wide as the HUD.)
+        // (A row there is nothing to choose in stays away: one monitor, a picture as wide as the HUD. What the card can't do is there and says why.)
         let shown = |key: &&&str| match **key {
             "monitor" => here.monitors.len() > 1,
             "hud_width" => wide,
-            k => table::there(k, &here, &table::now(k, |k| b.files[0].get(k).map(str::to_string))),
+            _ => true,
         };
         let keys: Vec<&str> = p.keys.iter().filter(shown).copied().collect();
         let mut rows: Vec<usize> = keys.iter().map(|key| b.setting(key, &here)).collect();
-        match k {
-            table::KEYBOARD => rows.extend(controls.clone().map(|c| b.binding(c, false))),
-            table::CONTROLLER => rows.extend(controls.clone().filter(|c| sotc_config::bindings::pad_control(sotc_config::bindings::CONTROLS[*c].control)).map(|c| b.binding(c, true))),
-            _ => {}
+        if k == table::CONTROLS {
+            rows.push(b.page_row(page_at("PCKeys"), "rebind_keys", "Rebind Keys", "Choose an action, then press its new key or mouse button."));
+            rows.push(b.page_row(page_at("PCButtons"), "rebind_buttons", "Rebind Controller", "Choose an action, then press its new controller button."));
         }
         let title = b.text(format!("PC_TITLE_{k}"), p.name);
         pages.push(Page { name: NAMES[k].into(), title, rows });
@@ -300,7 +318,7 @@ fn build() -> Menu {
         let key = b.text(format!("PC_KEY_{}", name.to_ascii_uppercase()), &input_label(i));
         input_keys.insert(name, key);
     }
-    input_keys.insert(String::new(), b.text("PC_KEY_NONE".into(), "None"));
+    input_keys.insert(String::new(), b.text("PC_KEY_NONE".into(), "-"));
     // (A controller's buttons by what they are called on it: Xbox's, PlayStation's.)
     for &(_, name, xbox, playstation) in PAD_INPUTS {
         for (kind, label) in [("X", xbox), ("P", playstation)] {
@@ -310,7 +328,7 @@ fn build() -> Menu {
     }
 
     let saves = vec![
-        b.action("save_folder", "Choose Save Folder", "The folder your saves are kept in."),
+        b.action("save_folder", "Save Folder", "Where saves are kept."),
         b.action("open_saves", "Open Save Folder", "Shows your saves."),
         b.setting("save_backups", &here),
         b.action("open_backups", "Open Backup Folder", "Shows the backups. Import one to go back to it."),
@@ -319,7 +337,7 @@ fn build() -> Menu {
     let title = b.text("PC_TITLE_SAVES".into(), "Saves");
     pages.push(Page { name: "PCSaves".into(), title, rows: saves });
 
-    // The achievements page: whether hidden trophies show, then a row per trophy, its state read live; a hidden one's name and details come through the text
+    // The trophies' page: whether hidden ones show, then a row per trophy, its state read live; a hidden one's name and details come through the text
     // lookup's redirects (`trophies_changed`) once it is unlocked or shown.
     // (Names come with the player's PS4 trophy key, entered in the launcher; without it, from files they decrypted themselves.)
     let mut trophies = vec![];
@@ -350,13 +368,24 @@ fn build() -> Menu {
             trophies.push(b.choice(&id, &name, Some(&tip), &state, 0, Store::Trophy(t.id)));
         }
     }
-    let title = b.text("PC_TITLE_ACHIEVEMENTS".into(), "Achievements");
-    pages.push(Page { name: "PCAchievements".into(), title, rows: trophies });
+    let title = b.text("PC_TITLE_TROPHIES".into(), "Trophies");
+    pages.push(Page { name: "PCTrophies".into(), title, rows: trophies });
+    // Every control with its key, and those a controller has a button for.
+    let controls = 0..sotc_config::bindings::CONTROLS.len();
+    let mut keys: Vec<usize> = controls.clone().map(|c| b.binding(c, false)).collect();
+    keys.push(b.action(RESET_KEYS, "Reset Bindings", "Puts all keys and mouse buttons back to default."));
+    let title = b.text("PC_TITLE_KEYS".into(), "Rebind Keys");
+    pages.push(Page { name: "PCKeys".into(), title, rows: keys });
+    let mut buttons: Vec<usize> = controls.filter(|c| sotc_config::bindings::pad_control(sotc_config::bindings::CONTROLS[*c].control)).map(|c| b.binding(c, true)).collect();
+    buttons.push(b.action(RESET_BUTTONS, "Reset Bindings", "Puts all controller buttons back to default."));
+    let title = b.text("PC_TITLE_BUTTONS".into(), "Rebind Controller");
+    pages.push(Page { name: "PCButtons".into(), title, rows: buttons });
+    debug_assert!(pages[1..].iter().map(|p| p.name.as_str()).eq(NAMES));
     // (In the main menu, not on a page.)
     b.action(QUIT, "Quit Game", "");
     SHOW_HIDDEN.store(s.hidden_trophies, std::sync::atomic::Ordering::Relaxed);
     let [now, _] = b.files;
-    Menu { now: Mutex::new(now), rows: b.rows, pages, strings: b.strings, values: Mutex::new(b.values), input_keys, hidden }
+    Menu { now: Mutex::new(now), rows: b.rows, pages, strings: b.strings, values: Mutex::new(b.values), input_keys, hidden, trophies: trophies_there }
 }
 
 /// A text of the menu's in a language, as the game's own texts have it (`words::for_game`): what stands together in one string is said piece by piece.
@@ -409,13 +438,18 @@ pub fn value(i: u32) -> u32 {
     m.values.lock().get(i as usize).copied().unwrap_or(0)
 }
 
-/// Rows showing a state the menu cannot change (a trophy's).
+/// Rows showing a state the menu cannot change: a trophy's, or a setting there is one value of on this PC.
 pub fn read_only(i: u32) -> bool {
-    menu().and_then(|m| m.rows.get(i as usize)).is_some_and(|r| matches!(r.store, Store::Trophy(_)))
+    menu().and_then(|m| m.rows.get(i as usize)).is_some_and(is_state)
+}
+fn is_state(r: &Row) -> bool {
+    matches!(r.store, Store::Trophy(_)) || matches!(&r.kind, Kind::Choice(v) if v.len() == 1)
 }
 
 pub fn count(i: u32) -> u32 {
     match menu().and_then(|m| m.rows.get(i as usize)).map(|r| &r.kind) {
+        // (The player's own mix of settings has a name where it is one, but is no step to go to.)
+        Some(Kind::Choice(v)) if v.last().is_some_and(|x| x.0 == table::CUSTOM) && value(i) as usize + 1 < v.len() => v.len() as u32 - 1,
         Some(Kind::Choice(v)) => v.len() as u32,
         _ => 0,
     }
@@ -522,9 +556,20 @@ pub fn event(ev: u32) -> u64 {
     }
     if let Some(r) = actions(m).nth(ev as usize - m.pages.len()) {
         crate::info!("PC menu: {}", r.id);
-        if r.id == QUIT { quit() } else { saves::action(&r.id) }
+        match r.id.as_str() {
+            QUIT => quit(),
+            RESET_KEYS | RESET_BUTTONS => reset(r.id == RESET_BUTTONS),
+            id => saves::action(id),
+        }
     }
     0
+}
+
+/// All keys, or all of a controller's buttons, as they come. (The rows read them from there.)
+fn reset(buttons: bool) {
+    let (mut b, d) = ((*crate::input::bindings()).clone(), sotc_config::bindings::Bindings::default());
+    if buttons { b.pad = d.pad } else { b.map = d.map }
+    crate::input::set_bindings(b);
 }
 
 /// A row's new value (the title's SetValue on its UI thread, or its apply on
@@ -577,6 +622,25 @@ pub fn apply(i: u32, v: u32) {
     for (key, value) in table::sets(&r.id, setting) {
         change(m, key, &value);
     }
+}
+
+/// For test runs (control `set <setting> <value>`): as if the player chose it in the menu.
+pub fn set(id: &str, setting: &str) -> Result<(), String> {
+    let m = menu().ok_or("the menus aren't there yet")?;
+    let d = table::def(id).ok_or(format!("no setting is called {id}"))?;
+    if d.input {
+        let (b, errs) = sotc_config::bindings::Bindings::parse(&format!("{id} = {setting}"), Some(&crate::input::bindings()));
+        if !errs.is_empty() {
+            return Err(format!("{errs:?}"));
+        }
+        crate::input::set_bindings(b);
+        return Ok(());
+    }
+    crate::info!("PC menu: {id} = {setting}");
+    for (key, value) in table::sets(id, setting) {
+        change(m, key, &value);
+    }
+    Ok(())
 }
 
 /// One setting of settings.txt gets another value: written, put into effect, and shown by every row it belongs to.
@@ -640,7 +704,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
             v => v.parse().ok().filter(|n| (20..=1000).contains(n)).map_or(crate::config::FrameLimit::Display, crate::config::FrameLimit::Fps),
         }),
         "perf_overlay" => crate::overlay::set(setting == "on"),
-        "in_between_frames" => crate::native::in_between(setting == "on"),
+        "in_between_frames" => crate::native::in_between(sotc_config::settings::Between::parse(setting).unwrap_or(sotc_config::settings::Between::Auto)),
         "vsync" => {
             crate::config::set_vsync(match setting {
                 "off" => VSync::Off,
@@ -656,7 +720,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
             "smooth" => Filter::Smooth,
             _ => Filter::Bicubic,
         }),
-        "save_backups" => crate::hle::libs::savedata::set_auto_backups(setting == "on"),
+        "save_backups" => crate::hle::libs::savedata::set_backups(setting.parse().unwrap_or(0)),
         "hidden_trophies" => {
             SHOW_HIDDEN.store(setting == "show", std::sync::atomic::Ordering::Relaxed);
             trophies_changed();
@@ -770,7 +834,7 @@ fn build_scene(orig: &[u8]) -> Result<Vec<u8>, String> {
                 .map(|&i| {
                     let r = &m.rows[i];
                     let (kind, hash) = match r.kind {
-                        Kind::Choice(_) if matches!(r.store, Store::Trophy(_)) => (scene::RowKind::Status, option_hash(&r.id)),
+                        Kind::Choice(_) if is_state(r) => (scene::RowKind::Status, option_hash(&r.id)),
                         Kind::Choice(_) => (scene::RowKind::Choice, option_hash(&r.id)),
                         Kind::Page(pg) => (scene::RowKind::Button, event_hash(&m.pages[pg].name)),
                         Kind::Action => (scene::RowKind::Button, action_hash(&r.id)),
@@ -848,9 +912,16 @@ pub fn init() {
     let m = MENU.get_or_init(build);
     trophies_changed();
     crate::info!("PC menu: {} rows on {} page(s), {} strings, {} hidden trophies", m.rows.len(), m.pages.len(), m.strings.len(), m.hidden.len());
-    // (For `tools/run/rows.py`, which goes through them: = a choice, * a key or button, > a page, ! a button.)
+    // (For `tools/run/rows.py`, which goes through them: = a choice, - one there is nothing to choose in, * a key or button, > a page, ! a button.)
     for p in &m.pages {
-        let l: Vec<String> = p.rows.iter().map(|&i| format!("{}{}", match m.rows[i].kind { _ if matches!(m.rows[i].store, Store::Binding(_) | Store::PadBinding(_)) => '*', Kind::Choice(_) => '=', Kind::Page(_) => '>', Kind::Action => '!' }, m.rows[i].id)).collect();
+        let sign = |r: &Row| match r.kind {
+            _ if matches!(r.store, Store::Binding(_) | Store::PadBinding(_)) => '*',
+            _ if is_state(r) => '-',
+            Kind::Choice(_) => '=',
+            Kind::Page(_) => '>',
+            Kind::Action => '!',
+        };
+        let l: Vec<String> = p.rows.iter().map(|&i| format!("{}{}", sign(&m.rows[i]), m.rows[i].id)).collect();
         crate::info!("PC menu: rows of {}: {}", p.name, l.join(" "));
     }
     for lang in LANGUAGES {

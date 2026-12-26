@@ -1,27 +1,27 @@
 # The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
 # Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# What another port says too is worded as there, in every language it has (its crates/config/src/words).
 # Pages
+PC Settings	Impostazioni PC
 Display	Schermo
 Graphics	Grafica
 Image	Immagine
 Effects	Effetti
 Controls	Comandi
-Keyboard and Mouse	Tastiera e mouse
 Controller	Controller
 Keys and Buttons	Tasti e pulsanti
 General	Generali
 Saves	Salvataggi
-Achievements	Obiettivi
+Trophies	Trofei
 Game	Gioco
 Frame rate, resolution, screen and window.	Fotogrammi, risoluzione, schermo e finestra.
-Quality, detail, shadows and the camera.	Qualità, dettagli, ombre e visuale.
-Anti-aliasing, upscaling, HDR, HUD and menus.	Anti-aliasing, upscaling, HDR, interfaccia e menu.
+Quality, ray tracing and the camera.	Qualità, ray tracing e visuale.
+Anti-aliasing, upscaling, HUD and menus.	Anti-aliasing, upscaling, HUD e menu.
 Blur, glow and other effects.	Sfocature, aloni e altri effetti.
-The mouse, and a key for each action.	Il mouse e un tasto per ogni azione.
-Vibration, sticks, and a button for each action.	Vibrazione, levette e un pulsante per ogni azione.
-Sound, logos and the performance overlay.	Audio, logo e riquadro prestazioni.
-The save folder, backups and import.	Cartella salvataggi, copie e importazione.
-The trophies you have and those to come.	I trofei ottenuti e quelli ancora da ottenere.
+Mouse, button prompts, keys and buttons.	Mouse, icone dei pulsanti, tasti e pulsanti.
+Sound, logos and more.	Audio, logo e altro.
+Save folder, backups and PS4 saves.	Cartella dei salvataggi, copie e salvataggi PS4.
+{} of {} trophies earned.	{} trofei ottenuti su {}.
 # Settings and what they are for
 Frame Rate Limit	Limite fotogrammi
 The most frames per second.	Massimo di fotogrammi al secondo.
@@ -32,41 +32,44 @@ Starts each frame as late as possible for faster response.	Inizia ogni fotogramm
 Frames In Between	Fotogrammi intermedi
 Draws more frames for smoother motion when the card has time.	Disegna più fotogrammi per un movimento più fluido se la scheda ha tempo.
 Resolution	Risoluzione
-The size of the picture.	La dimensione dell'immagine.
+The size of the picture.	Dimensione dell'immagine.
 Aspect Ratio	Rapporto d'aspetto
 The shape of the picture.	Le proporzioni dell'immagine.
 Window Mode	Modalità finestra
 Alt+Enter switches between a window and the whole screen.	Alt+Enter passa da finestra a schermo intero e viceversa.
-Monitor	Schermo
-The screen the game is on.	Lo schermo su cui sta il gioco.
-Refresh Rate	Frequenza di aggiornamento
-The screen's rate in fullscreen.	La frequenza dello schermo a schermo intero.
 Window Size	Dimensione finestra
 The size of the window.	La dimensione della finestra.
 Image Fit	Adattamento immagine
 How the picture fits a window of another shape.	Come l'immagine si adatta a una finestra di altra forma.
+Monitor	Schermo
+The screen the game is on.	Lo schermo su cui sta il gioco.
+Refresh Rate	Frequenza di aggiornamento
+The screen's rate in fullscreen.	La frequenza dello schermo a schermo intero.
+Performance Overlay	Riquadro prestazioni
+Shows the frame rate and more in the corner.	Mostra i fotogrammi al secondo e altro nell'angolo.
 Quality Preset	Preimpostazione qualità
-Sets detail, shadows, foliage and filtering together.	Regola insieme dettagli, ombre, vegetazione e filtro.
-Detail Distance	Distanza dei dettagli
-How far away models keep their detail.	Fino a che distanza i modelli restano dettagliati.
-Shadow Distance	Distanza delle ombre
-How far away the sun's shadows reach.	Fin dove arrivano le ombre del sole.
-Shadow Quality	Qualità delle ombre
-How sharp the sun's shadows are.	Quanto sono nitide le ombre del sole.
-Ray-Traced Shadows	Ombre in ray tracing
-Exact shadows of the sun, near and far. Needs a card with ray tracing.	Ombre del sole esatte, da vicino e da lontano. Richiede una scheda con ray tracing.
-Ray-Traced Occlusion	Occlusione in ray tracing
-True shading where things meet. Needs a card with ray tracing.	Ombreggiatura reale dove gli oggetti si toccano. Richiede una scheda con ray tracing.
-Foliage Distance	Distanza della vegetazione
-How far away grass and small plants grow.	Fino a che distanza crescono erba e piccole piante.
+Sets filtering, shadows and detail together.	Regola insieme filtro, ombre e dettagli.
 Texture Filtering	Filtro delle texture
 Keeps textures sharp at an angle.	Mantiene nitide le texture viste di sbieco.
 Texture Memory	Memoria delle texture
 How much video memory textures may use.	Quanta memoria video possono usare le texture.
+Shadow Quality	Qualità delle ombre
+How sharp shadows are.	Quanto sono nitide le ombre.
+Shadow Distance	Distanza delle ombre
+How far shadows reach.	Fin dove arrivano le ombre.
+Detail Distance	Distanza dei dettagli
+How far away models keep their detail.	Fino a che distanza i modelli restano dettagliati.
+Foliage Distance	Distanza della vegetazione
+How far away grass and small plants grow.	Fino a che distanza crescono erba e piccole piante.
+Ray-Traced AO	Occlusione ambientale RT
+Truer shading in corners.	Ombre più fedeli negli angoli.
+Ray-Traced Shadows	Ombre in ray tracing
+Truer shadows of the sun.	Ombre del sole più fedeli.
+This graphics card has no ray tracing.	Questa scheda grafica non ha il ray tracing.
 Field of View	Campo visivo
 How much you see at once.	Quanto si vede in una volta sola.
 Camera Distance	Distanza visuale
-How far the camera stays behind Wander.	A che distanza la visuale resta dietro Wander.
+How far the camera stays behind you.	Quanto la telecamera resta dietro di te.
 Anti-Aliasing	Anti-aliasing
 Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Leviga i bordi. DLSS, FSR e XeSS fanno anche upscaling con scala di rendering più bassa.
 Render Scale	Scala di rendering
@@ -98,7 +101,7 @@ A glow around bright lights.	Un alone attorno alle luci forti.
 Vignette	Vignettatura
 Darker corners of the picture.	Angoli dell'immagine più scuri.
 Film Grain	Grana pellicola
-Fine noise over the picture.	Una grana fine sull'immagine.
+Fine noise over the picture.	Un rumore fine sull'immagine.
 Mouse Look	Visuale col mouse
 The mouse turns the camera.	Il mouse ruota la visuale.
 Mouse Sensitivity	Sensibilità mouse
@@ -112,27 +115,32 @@ Moving the mouse forward looks down.	Muovendo il mouse in avanti si guarda in ba
 Mouse in Menus	Mouse nei menu
 Left click selects. Right click goes back.	Clic sinistro per scegliere. Clic destro per tornare indietro.
 Button Prompts	Icone dei pulsanti
-The buttons the menus show. Automatic follows the last device used.	I pulsanti mostrati nei menu. Automatico segue l'ultimo dispositivo usato.
+The buttons the game shows. Automatic follows the last device used.	I pulsanti mostrati dal gioco. Automatico segue l'ultimo dispositivo usato.
 Vibration	Vibrazione
 How strongly the controller vibrates.	Quanto forte vibra il controller.
 Stick Dead Zone	Zona morta delle levette
 How far a worn stick may rest from its middle.	Di quanto una levetta usurata può scostarsi dal centro a riposo.
+Rebind Keys	Riassegna tasti
+Choose an action, then press its new key or mouse button.	Scegli un'azione, poi premi il nuovo tasto o pulsante del mouse.
+Rebind Controller	Riassegna controller
+Choose an action, then press its new controller button.	Scegli un'azione, poi premi il nuovo pulsante del controller.
+Reset Bindings	Ripristina comandi
+Puts all keys and mouse buttons back to default.	Ripristina tutti i tasti e i pulsanti del mouse.
+Puts all controller buttons back to default.	Ripristina tutti i pulsanti del controller.
 Speaker Setup	Configurazione altoparlanti
 Automatic follows the audio device.	Automatico segue il dispositivo audio.
 Audio Device	Dispositivo audio
 The device that plays the sound.	Dispositivo che riproduce l'audio.
 Volume	Volume
-How loud the whole game is.	Il volume generale del gioco.
+How loud the game is.	Il volume del gioco.
 Mute in Background	Muto in secondo piano
 Mutes the game while another window is in front.	Silenzia il gioco quando un'altra finestra è in primo piano.
 Pause in Background	Pausa in secondo piano
 Pauses the game while another window is in front.	Mette in pausa il gioco quando un'altra finestra è in primo piano.
 Skip Intro Logos	Salta i logo iniziali
 Starts at the title screen.	Parte dalla schermata del titolo.
-Performance Overlay	Riquadro prestazioni
-Shows the frame rate and more in the corner.	Mostra i fotogrammi al secondo e altro nell'angolo.
 Save Backups	Copie dei salvataggi
-Keeps copies of your saves.	Conserva copie dei tuoi salvataggi.
+How many backups to keep.	Quante copie tenere.
 Hidden Trophies	Trofei nascosti
 Shows the names of hidden trophies.	Mostra i nomi dei trofei nascosti.
 # What they can be set to
@@ -141,11 +149,13 @@ Off	No
 Fast	Veloce
 Low	Basso
 High	Alto
-Ultra	Ultra
+Max	Max
+Same	Uguale
 Custom	Personalizzato
 Custom...	Personalizzato...
 {} (Custom)	{} (personalizzato)
 Automatic	Automatico
+Automatic ({})	Automatico ({})
 Unlimited	Illimitato
 Display ({})	Schermo ({})
 Windowed	In finestra
@@ -172,7 +182,6 @@ Stereo	Stereo
 {} Surround	Surround {}
 Enter a number from 20 to 1000.	Inserisci un numero da 20 a 1000.
 # Actions, keys and buttons
-Action	Azione
 Move Forward	Muovi avanti
 Move Back	Muovi indietro
 Move Left	Muovi a sinistra
@@ -186,6 +195,8 @@ Call and Ride Agro	Chiama e cavalca Agro
 Roll, Back	Rotola, indietro
 Focus Camera	Focus visuale
 Look at Colossus	Guarda il colosso
+Right Stick (Press)	Levetta destra (premi)
+Left Stick (Press)	Levetta sinistra (premi)
 Put Weapon Away	Riponi arma
 D-pad Up	Tasto direzionale su
 D-pad Down	Tasto direzionale giù
@@ -198,18 +209,17 @@ Camera Down	Visuale in basso
 Camera Left	Visuale a sinistra
 Camera Right	Visuale a destra
 Pause, Back	Pausa, indietro
-Pause	Pausa
+Pause Menu	Menu di pausa
 World Map	Mappa
 Photo Mode	Modalità Foto
 Free Camera	Visuale libera
 Screenshot	Cattura schermata
-None	Nessuno
-Press a key...	Premi un tasto...
-Press a button...	Premi un pulsante...
+Press a key	Premi un tasto
+Press a button	Premi un pulsante
 Left or right, then the new key. Escape keeps the old one.	Sinistra o destra, poi il nuovo tasto. Escape mantiene il vecchio.
 Left or right, then the new button. Waiting keeps the old one.	Sinistra o destra, poi il nuovo pulsante. Attendere mantiene il vecchio.
-Press the new key for {}. Escape keeps the old one.	Premi il nuovo tasto per {}. Escape mantiene il vecchio.
-Press the new button for {}. Escape keeps the old one.	Premi il nuovo pulsante per {}. Escape mantiene il vecchio.
+Press the new key for {}. Escape keeps {}.	Premi il nuovo tasto per {}. Esc mantiene {}.
+Press the new button for {}. Escape keeps {}.	Premi il nuovo pulsante per {}. Esc mantiene {}.
 All keys and buttons are back to default.	Tutti i tasti e i pulsanti sono tornati predefiniti.
 Left Mouse Button	Pulsante sinistro del mouse
 Right Mouse Button	Pulsante destro del mouse
@@ -231,6 +241,7 @@ Right Arrow	Freccia destra
 Space	Spazio
 Enter	Invio
 Backspace	Backspace
+Esc	Esc
 Insert	Ins
 Delete	Canc
 Home	Home
@@ -239,10 +250,10 @@ Page Up	Pag su
 Page Down	Pag giù
 Caps Lock	Bloc Maiusc
 Num Lock	Bloc Num
+Scroll Lock	Bloc Scorr
 Print Screen	Stamp
+Menu Key	Tasto Menu
 Numpad {}	Tast. num. {}
-Left Stick Click	Clic levetta sinistra
-Right Stick Click	Clic levetta destra
 Cross	Croce
 Circle	Cerchio
 Square	Quadrato
@@ -251,8 +262,8 @@ Touchpad	Touchpad
 Microphone	Microfono
 Share	Condividi
 # Saves
-Choose Save Folder	Scegli cartella salvataggi
-The folder your saves are kept in.	La cartella in cui si trovano i tuoi salvataggi.
+Save Folder	Cartella salvataggi
+Where saves are kept.	Dove si trovano i salvataggi.
 Open Save Folder	Apri cartella salvataggi
 Shows your saves.	Mostra i tuoi salvataggi.
 Open Backup Folder	Apri cartella copie
@@ -270,24 +281,25 @@ The saves can't be copied there. {}	Impossibile copiarli lì. {}
 The saves can't be copied.	Impossibile copiare i salvataggi.
 One save is imported at the next start.	Un salvataggio sarà importato al prossimo avvio.
 {} saves are imported at the next start.	{} salvataggi saranno importati al prossimo avvio.
-There is no save in that folder.	Nessun salvataggio in quella cartella.
+There is no PS4 save in that folder.	Nessun salvataggio PS4 in quella cartella.
 There are too many folders in there. Choose one nearer to the saves.	Ci sono troppe cartelle lì dentro. Scegline una più vicina ai salvataggi.
 {} holds a save of another game.	{} contiene un salvataggio di un altro gioco.
 {} is still encrypted. The port needs decrypted saves.	{} è ancora cifrato. Il port richiede salvataggi decifrati.
-There is no saved data.	Non ci sono dati salvati.
+There is no save.	Non ci sono salvataggi.
 Save the game?	Salvare la partita?
 Load this save?	Caricare questo salvataggio?
-Overwrite this save?	Sovrascrivere questo salvataggio?
-There is no room on the disk for the save.	Non c'è spazio sul disco per il salvataggio.
-The save is damaged.	Il salvataggio è danneggiato.
+Write over this save?	Sovrascrivere questo salvataggio?
+The disk is too full to save.	Il disco è troppo pieno per salvare.
+This save is damaged.	Questo salvataggio è danneggiato.
 Saved.	Partita salvata.
 Loaded.	Partita caricata.
 The damaged save was deleted.	Il salvataggio danneggiato è stato eliminato.
 The save was damaged. A new one was made.	Il salvataggio era danneggiato. Ne è stato creato uno nuovo.
 The save is damaged. Restore its backup?	Il salvataggio è danneggiato. Ripristinare la sua copia?
 There are too many saves.	Ci sono troppi salvataggi.
-The save can't be used.	Il salvataggio non è utilizzabile.
-# Achievements
+Something is wrong with the saves.	C'è un problema con i salvataggi.
+Something went wrong, error {}.	Qualcosa è andato storto, errore {}.
+# Trophies
 Trophy Key	Chiave dei trofei
 Saved	Salvata
 Clear	Cancella
@@ -329,9 +341,9 @@ Keys	Tasti
 The keys can't be saved now.	I tasti ora non si possono salvare.
 This is another version of the game.	Questa è un'altra versione del gioco.
 Some PC settings may not work.	Alcune impostazioni PC potrebbero non funzionare.
-Something went wrong, error {}.	Qualcosa è andato storto, errore {}.
 # Starting, and how the game ended
 Choose the folder of the game.	Scegli la cartella del gioco.
+There is no game in that folder.	Nessun gioco in quella cartella.
 The game didn't end properly last time.	L'ultima volta il gioco si è chiuso male.
 Start once with default settings?	Avviare una volta con le impostazioni predefinite?
 The game was ended from outside.	Il gioco è stato chiuso dall'esterno.
@@ -340,68 +352,78 @@ The graphics card stopped answering. A current driver may help.	La scheda grafic
 The game is already running.	Il gioco è già in esecuzione.
 The game's files weren't found.	I file del gioco non sono stati trovati.
 The game's files aren't right.	I file del gioco non vanno bene.
-The port doesn't know this version's program. It needs the update 1.01.	Il port non conosce il programma di questa versione. Richiede l'aggiornamento 1.01.
-The game couldn't start. A current graphics driver may help.	Il gioco non si è avviato. Un driver grafico recente può aiutare.
+The port needs Shadow of the Colossus with update 1.01.	Il port richiede Shadow of the Colossus con l'aggiornamento 1.01.
+The game needs Vulkan 1.3. A current graphics driver may help.	Il gioco richiede Vulkan 1.3. Un driver grafico aggiornato può aiutare.
 The port can't write to its folder. The disk may be full.	Il port non può scrivere nella sua cartella. Forse il disco è pieno.
 Another program is in the way of the game. Close overlays and try again.	Un altro programma ostacola il gioco. Chiudi gli overlay e riprova.
 This PC's processor is too old for the game.	Il processore di questo PC è troppo vecchio per il gioco.
 The PC ran out of memory. Close other programs and try again.	Il PC ha esaurito la memoria. Chiudi altri programmi e riprova.
-The game couldn't start. The logs show why.	Il gioco non si è avviato. I log mostrano il perché.
-The game stopped because of a fault.	Il gioco si è fermato per un errore.
+The port doesn't know this release's program yet. Please report it.	Il port non conosce ancora il programma di questa edizione. Segnalalo, per favore.
+The game couldn't start. The logs show what happened.	Il gioco non si è avviato. I registri mostrano cosa è successo.
+The game stopped because of a fault. The logs show what happened.	Il gioco si è fermato per un errore. I registri mostrano cosa è successo.
+The game crashed. The logs show what happened.	Il gioco si è bloccato. I registri mostrano cosa è successo.
 # The game's files
 The game's files are fine.	I file del gioco sono a posto.
-The game's files are complete and undamaged.	I file del gioco sono completi e integri.
-There is no game in that folder.	Nessun gioco in quella cartella.
-This is version {}. The port needs 1.01.	Questa è la versione {}. Il port richiede la 1.01.
-The update 1.01 is missing. It goes beside the game, in a folder named {}.	Manca l'aggiornamento 1.01. Va accanto al gioco, in una cartella chiamata {}.
-This is {} ({}), another game.	Questo è {} ({}), un altro gioco.
+Every file is undamaged.	Nessun file è danneggiato.
+Choose the folder that holds the game and its update.	Scegli la cartella che contiene il gioco e il suo aggiornamento.
+The game isn't in this folder.	Il gioco non è in questa cartella.
+The update {} is missing. It goes in a folder named {}.	Manca l'aggiornamento {}. Va in una cartella chiamata {}.
+The update is version {}. The port needs {}.	L'aggiornamento è la versione {}. Il port richiede la {}.
+It holds {}. The port needs Shadow of the Colossus.	Contiene {}. Il port richiede Shadow of the Colossus.
 {} is untested but should play.	{} non è stato provato ma dovrebbe funzionare.
-The program of {} is new to the port and may not start.	Il programma di {} è nuovo per il port e potrebbe non avviarsi.
 DLC found. {}	DLC trovati. {}
 {} is missing.	Manca {}.
 {} is missing. Trophies have no pictures without it.	Manca {}. Senza questo file i trofei non hanno immagini.
-{} is damaged. Copy it again.	{} è danneggiato. Copialo di nuovo.
+{} is damaged.	{} è danneggiato.
+{} files are missing.	Mancano {} file.
+{} files are damaged.	{} file sono danneggiati.
+All of them are in the logs.	Sono tutti nei registri.
 {} is still encrypted. The port needs decrypted files.	{} è ancora cifrato. Il port richiede file decifrati.
+{} was changed. The port needs the original file.	{} è stato modificato. Il port richiede il file originale.
 {} is from another version, or was changed.	{} viene da un'altra versione o è stato modificato.
 # The launcher
 Play	Gioca
-Reset settings	Ripristina impostazioni
-Open logs	Apri i log
+Reset Settings...	Ripristina impostazioni...
+Open Logs	Apri i log
 Uninstall	Disinstalla
+Uninstall...	Disinstalla...
 Update	Aggiorna
 Undo Update	Annulla aggiornamento
 Join the Discord	Entra nel Discord
 Game Folder	Cartella del gioco
 Choose...	Scegli...
 Open	Apri
-Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Scegli la cartella con la tua copia del gioco, decifrata, con l'aggiornamento 1.01.
-Check Every File	Controlla tutti i file
+Check Files	Controlla i file
+Stop	Ferma
 Checking the game's files, {} %	Controllo i file del gioco, {} %
 The game is in the folder of an older version.	Il gioco è nella cartella di una versione precedente del port.
 Move It Here	Spostalo qui
 The game can't be moved. {}	Impossibile spostare il gioco. {}
 Safe Mode	Modalità provvisoria
-Starts once with default settings.	Avvia una volta con le impostazioni predefinite.
+Starts once in a window with default settings.	Si avvia una volta in finestra con le impostazioni predefinite.
 Check for Updates	Cerca aggiornamenti
 Looks for a new version at every start.	Cerca una nuova versione a ogni avvio.
 Desktop Shortcut	Collegamento sul desktop
 Start Menu Shortcut	Collegamento nel menu Start
 Menu Entry	Voce di menu
-There is no place for it here.	Su questo sistema non c'è un posto dove metterlo.
-Finding the settings that suit this PC...	Cerco le impostazioni adatte...
-The settings suit this PC.	Le impostazioni sono adatte a questo PC.
-The settings can't be read. {}	Impostazioni illeggibili. {}
+The shortcut can't be changed. {}	Il collegamento non si può modificare. {}
+Choosing settings for this PC...	Scelta delle impostazioni per questo PC...
+Settings are chosen for {}.	Le impostazioni sono scelte per {}.
+Preparing for your graphics card, {} %	Preparazione per la tua scheda grafica, {} %
+Play now? The game may stutter until your graphics card is prepared.	Giocare ora? Il gioco può scattare finché la scheda grafica non è pronta.
+Wait	Attendi
+Play Now	Gioca ora
+The game starts when your graphics card is prepared, {} %	Il gioco si avvia quando la scheda grafica è pronta, {} %
 The settings can't be read now.	Le impostazioni ora non si possono leggere.
 The settings can't be written. {}	Impossibile salvare. {}
-Put all settings and keys back to default?	Riportare tutte le impostazioni e i tasti ai valori predefiniti?
+Put all settings back to default?	Ripristinare tutte le impostazioni?
 All settings are back to default.	Tutte le impostazioni sono predefinite.
 Reset	Ripristina
 Cancel	Annulla
-Save Folder	Cartella salvataggi
 Default	Predefinito
-Backup	Copia
+No Backup	Nessuna copia
+Backup of {}	Copia del {}
 Place	Luogo
-There is no backup yet.	Non c'è ancora nessuna copia.
 While Playing	Durante la partita
 By Hand	Manuale
 Before an Import	Prima di importare
@@ -410,13 +432,13 @@ Restore	Ripristina
 Back Up Now	Crea una copia
 All saves are backed up.	Tutti i salvataggi sono stati copiati.
 There are no saves yet.	Non ci sono ancora salvataggi.
-The backup is back. What it replaced was backed up.	La copia è stata ripristinata. Ciò che ha sostituito è stato copiato.
-The backup can't be put back. {}	Impossibile ripristinare. {}
+Restored the backup of {}.	Ripristinata la copia del {}.
+The backup can't be put back. Nothing was changed. {}	Impossibile ripristinare la copia. Nulla è cambiato. {}
 Import these saves? The ones they replace are backed up first.	Importare questi salvataggi? Quelli sostituiti verranno prima copiati.
 Import	Importa
-One save was imported.	Un salvataggio è stato importato.
-{} saves were imported.	{} salvataggi sono stati importati.
-Not all saves could be imported. {}	Non tutto è stato importato. {}
+{} is imported.	{} è importato.
+{} saves are imported.	{} salvataggi sono importati.
+The save can't be imported. {}	Il salvataggio non può essere importato. {}
 The game is running.	Il gioco è in esecuzione.
 The launcher can't open its window. {}	Impossibile aprire il launcher. {}
 The game didn't end properly last time. Safe Mode may help.	L'ultima volta il gioco si è chiuso male. La modalità provvisoria può aiutare.
@@ -434,8 +456,8 @@ Remove the port from this PC? The game's files stay.	Rimuovere il port da questo
 Delete saves too	Elimina anche i salvataggi
 The port is removed.	Il port è stato rimosso.
 The port is removed. Delete what is left by hand. {}	Port rimosso. Elimina a mano il resto. {}
-The settings and saves of the earlier version are here.	Impostazioni e salvataggi della versione precedente sono stati trasferiti.
-Not all of the earlier version could be taken over. It is still there.	Non è stato possibile trasferire tutto dalla versione precedente. È ancora al suo posto.
+Settings and saves came along from {}.	Impostazioni e salvataggi vengono da {}.
+Settings and saves didn't all come along. {}	Non tutte le impostazioni e i salvataggi sono stati trasferiti. {}
 Version {} is out.	È uscita la versione {}.
 Downloading version {}, {} %	Scarico versione {}, {} %
 Installing...	Installazione...
@@ -445,8 +467,4 @@ The new version didn't start. The old one is back.	La nuova versione non si è a
 Close the game first.	Chiudi prima il gioco.
 The download stopped. {}	Download interrotto. {}
 The download isn't right. Nothing was changed.	Il download non è corretto. Nulla è cambiato.
-The download is damaged. Nothing was changed.	Il download è danneggiato. Nulla è cambiato.
-The download holds another version. Nothing was changed.	Il download contiene un'altra versione. Nulla è cambiato.
 The disk can't take the update. {}	Il disco blocca l'update. {}
-The folder can't be written to. {}	Cartella non scrivibile. {}
-{} can't be replaced. {}	Impossibile sostituire {}. {}

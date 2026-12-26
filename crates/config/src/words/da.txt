@@ -1,27 +1,27 @@
 # The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
 # Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# What another port says too is worded as there, in every language it has (its crates/config/src/words).
 # Pages
+PC Settings	Pc-indstillinger
 Display	Visning
 Graphics	Grafik
 Image	Billede
 Effects	Effekter
 Controls	Styring
-Keyboard and Mouse	Tastatur og mus
 Controller	Controller
 Keys and Buttons	Taster og knapper
 General	Generelt
 Saves	Gemte data
-Achievements	Præstationer
+Trophies	Trofæer
 Game	Spil
 Frame rate, resolution, screen and window.	Billedhastighed, opløsning, skærm og vindue.
-Quality, detail, shadows and the camera.	Kvalitet, detaljer, skygger og kamera.
-Anti-aliasing, upscaling, HDR, HUD and menus.	Kantudjævning, opskalering, HDR, HUD og menuer.
+Quality, ray tracing and the camera.	Kvalitet, raytracing og kamera.
+Anti-aliasing, upscaling, HUD and menus.	Kantudjævning, opskalering, HUD og menuer.
 Blur, glow and other effects.	Sløring, glød og andre effekter.
-The mouse, and a key for each action.	Musen og en tast til hver handling.
-Vibration, sticks, and a button for each action.	Vibration, styrepinde og en knap til hver handling.
-Sound, logos and the performance overlay.	Lyd, logoer og ydelsesoverlay.
-The save folder, backups and import.	Sikkerhedskopier, import og mappen til gemte data.
-The trophies you have and those to come.	De trofæer, du har opnået, og dem, du mangler.
+Mouse, button prompts, keys and buttons.	Mus, knapsymboler, taster og knapper.
+Sound, logos and more.	Lyd, logoer og mere.
+Save folder, backups and PS4 saves.	Gemmemappe, sikkerhedskopier og PS4-gemmer.
+{} of {} trophies earned.	{} af {} trofæer opnået.
 # Settings and what they are for
 Frame Rate Limit	Grænse for billedhastighed
 The most frames per second.	Højeste antal billeder i sekundet.
@@ -37,36 +37,39 @@ Aspect Ratio	Billedformat
 The shape of the picture.	Billedets form.
 Window Mode	Vinduestilstand
 Alt+Enter switches between a window and the whole screen.	Alt+Enter skifter mellem vindue og fuld skærm.
-Monitor	Skærm
-The screen the game is on.	Skærmen, spillet vises på.
-Refresh Rate	Opdateringshastighed
-The screen's rate in fullscreen.	Skærmens frekvens i fuld skærm.
 Window Size	Vinduesstørrelse
 The size of the window.	Vinduets størrelse.
 Image Fit	Billedtilpasning
 How the picture fits a window of another shape.	Hvordan billedet passer i et vindue med anden form.
+Monitor	Skærm
+The screen the game is on.	Skærmen, spillet vises på.
+Refresh Rate	Opdateringshastighed
+The screen's rate in fullscreen.	Skærmens frekvens i fuld skærm.
+Performance Overlay	Ydelsesoverlay
+Shows the frame rate and more in the corner.	Viser billedhastighed med mere i hjørnet.
 Quality Preset	Kvalitetsforvalg
-Sets detail, shadows, foliage and filtering together.	Indstiller detaljer, skygger, vegetation og filtrering samlet.
-Detail Distance	Detaljeafstand
-How far away models keep their detail.	Hvor langt væk modeller beholder detaljer.
-Shadow Distance	Skyggeafstand
-How far away the sun's shadows reach.	Hvor langt solens skygger rækker.
-Shadow Quality	Skyggekvalitet
-How sharp the sun's shadows are.	Hvor skarpe solens skygger er.
-Ray-Traced Shadows	Raytracede skygger
-Exact shadows of the sun, near and far. Needs a card with ray tracing.	Nøjagtige skygger fra solen, nær og fjern. Kræver et kort med raytracing.
-Ray-Traced Occlusion	Raytracet okklusion
-True shading where things meet. Needs a card with ray tracing.	Ægte skygge, hvor ting mødes. Kræver et kort med raytracing.
-Foliage Distance	Vegetationsafstand
-How far away grass and small plants grow.	Hvor langt væk græs og små planter vises.
+Sets filtering, shadows and detail together.	Indstiller filtrering, skygger og detaljer samlet.
 Texture Filtering	Teksturfiltrering
 Keeps textures sharp at an angle.	Holder teksturer skarpe set skråt.
 Texture Memory	Teksturhukommelse
 How much video memory textures may use.	Hvor meget videohukommelse teksturer må bruge.
+Shadow Quality	Skyggekvalitet
+How sharp shadows are.	Hvor skarpe skygger er.
+Shadow Distance	Skyggeafstand
+How far shadows reach.	Hvor langt skygger rækker.
+Detail Distance	Detaljeafstand
+How far away models keep their detail.	Hvor langt væk modeller beholder detaljer.
+Foliage Distance	Vegetationsafstand
+How far away grass and small plants grow.	Hvor langt væk græs og små planter vises.
+Ray-Traced AO	Raytracet AO
+Truer shading in corners.	Mere ægte skygge i hjørner.
+Ray-Traced Shadows	Raytracede skygger
+Truer shadows of the sun.	Mere ægte skygger fra solen.
+This graphics card has no ray tracing.	Dette grafikkort har ikke raytracing.
 Field of View	Synsfelt
 How much you see at once.	Hvor meget du kan se på én gang.
 Camera Distance	Kameraafstand
-How far the camera stays behind Wander.	Hvor langt kameraet holder sig bag Wander.
+How far the camera stays behind you.	Hvor langt kameraet holder sig bag dig.
 Anti-Aliasing	Kantudjævning
 Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Glatter kanter. DLSS, FSR og XeSS opskalerer også ved lavere renderingsskala.
 Render Scale	Renderingsskala
@@ -98,7 +101,7 @@ A glow around bright lights.	En glød omkring stærke lys.
 Vignette	Vignettering
 Darker corners of the picture.	Mørkere hjørner i billedet.
 Film Grain	Filmkerne
-Fine noise over the picture.	Finkornet støj over billedet.
+Fine noise over the picture.	Fin støj over billedet.
 Mouse Look	Musestyret kamera
 The mouse turns the camera.	Musen drejer kameraet.
 Mouse Sensitivity	Musefølsomhed
@@ -112,27 +115,32 @@ Moving the mouse forward looks down.	Mus fremad kigger nedad.
 Mouse in Menus	Mus i menuer
 Left click selects. Right click goes back.	Venstreklik vælger. Højreklik går tilbage.
 Button Prompts	Knapsymboler
-The buttons the menus show. Automatic follows the last device used.	Knapperne i menuerne. Automatisk følger den senest brugte enhed.
+The buttons the game shows. Automatic follows the last device used.	Knapperne spillet viser. Automatisk følger den sidst brugte enhed.
 Vibration	Vibration
 How strongly the controller vibrates.	Hvor kraftigt controlleren vibrerer.
 Stick Dead Zone	Dødzone for styrepinde
 How far a worn stick may rest from its middle.	Hvor langt fra midten en slidt styrepind må hvile.
+Rebind Keys	Skift taster
+Choose an action, then press its new key or mouse button.	Vælg en handling, og tryk på ny tast eller museknap.
+Rebind Controller	Skift controllerknapper
+Choose an action, then press its new controller button.	Vælg en handling, og tryk på ny controllerknap.
+Reset Bindings	Nulstil tildelinger
+Puts all keys and mouse buttons back to default.	Sætter alle taster og museknapper tilbage til standard.
+Puts all controller buttons back to default.	Sætter alle controllerknapper tilbage til standard.
 Speaker Setup	Højttaleropsætning
 Automatic follows the audio device.	Automatisk følger lydenheden.
 Audio Device	Lydenhed
 The device that plays the sound.	Enheden, der afspiller lyden.
 Volume	Lydstyrke
-How loud the whole game is.	Spillets samlede lydstyrke.
+How loud the game is.	Hvor højt spillet lyder.
 Mute in Background	Lydløs i baggrunden
 Mutes the game while another window is in front.	Lydløs, når et andet vindue er forrest.
 Pause in Background	Pause i baggrunden
 Pauses the game while another window is in front.	Holder pause, når et andet vindue er forrest.
 Skip Intro Logos	Spring intrologoer over
 Starts at the title screen.	Starter ved titelskærmen.
-Performance Overlay	Ydelsesoverlay
-Shows the frame rate and more in the corner.	Viser billedhastighed med mere i hjørnet.
 Save Backups	Sikkerhedskopier af gemte data
-Keeps copies of your saves.	Opbevarer kopier af dine gemte data.
+How many backups to keep.	Hvor mange sikkerhedskopier der gemmes.
 Hidden Trophies	Skjulte trofæer
 Shows the names of hidden trophies.	Viser navnene på skjulte trofæer.
 # What they can be set to
@@ -141,11 +149,13 @@ Off	Fra
 Fast	Hurtig
 Low	Lav
 High	Høj
-Ultra	Ultra
+Max	Maks.
+Same	Samme
 Custom	Brugerdefineret
 Custom...	Brugerdefineret ...
 {} (Custom)	{} (brugerdefineret)
 Automatic	Automatisk
+Automatic ({})	Automatisk ({})
 Unlimited	Ubegrænset
 Display ({})	Skærmens ({})
 Windowed	I vindue
@@ -172,7 +182,6 @@ Stereo	Stereo
 {} Surround	{} surround
 Enter a number from 20 to 1000.	Indtast et tal fra 20 til 1000.
 # Actions, keys and buttons
-Action	Handling
 Move Forward	Gå frem
 Move Back	Gå tilbage
 Move Left	Gå til venstre
@@ -186,6 +195,8 @@ Call and Ride Agro	Kald på Agro og rid
 Roll, Back	Rul, tilbage
 Focus Camera	Kamerafokus
 Look at Colossus	Se på kolossen
+Right Stick (Press)	Højre pind (tryk)
+Left Stick (Press)	Venstre pind (tryk)
 Put Weapon Away	Læg våbnet væk
 D-pad Up	Retningsknap op
 D-pad Down	Retningsknap ned
@@ -198,18 +209,17 @@ Camera Down	Kamera ned
 Camera Left	Kamera til venstre
 Camera Right	Kamera til højre
 Pause, Back	Pause, tilbage
-Pause	Pause
+Pause Menu	Pausemenu
 World Map	Verdenskort
 Photo Mode	Fototilstand
 Free Camera	Frit kamera
 Screenshot	Skærmbillede
-None	Ingen
-Press a key...	Tryk på en tast ...
-Press a button...	Tryk på en knap ...
+Press a key	Tryk på en tast
+Press a button	Tryk på en knap
 Left or right, then the new key. Escape keeps the old one.	Tryk venstre eller højre og så den nye tast. Escape beholder den gamle.
 Left or right, then the new button. Waiting keeps the old one.	Tryk venstre eller højre og så den nye knap. Vent for at beholde den gamle.
-Press the new key for {}. Escape keeps the old one.	Tryk på den nye tast til {}. Escape beholder den gamle.
-Press the new button for {}. Escape keeps the old one.	Tryk på den nye knap til {}. Escape beholder den gamle.
+Press the new key for {}. Escape keeps {}.	Tryk på ny tast for {}. Escape beholder {}.
+Press the new button for {}. Escape keeps {}.	Tryk på ny knap for {}. Escape beholder {}.
 All keys and buttons are back to default.	Alle taster og knapper er sat til standard.
 Left Mouse Button	Venstre museknap
 Right Mouse Button	Højre museknap
@@ -231,6 +241,7 @@ Right Arrow	Pil højre
 Space	Mellemrum
 Enter	Enter
 Backspace	Backspace
+Esc	Esc
 Insert	Insert
 Delete	Delete
 Home	Home
@@ -239,10 +250,10 @@ Page Up	Page Up
 Page Down	Page Down
 Caps Lock	Caps Lock
 Num Lock	Num Lock
+Scroll Lock	Scroll Lock
 Print Screen	Print Screen
+Menu Key	Menutast
 Numpad {}	Numerisk {}
-Left Stick Click	Klik på venstre styrepind
-Right Stick Click	Klik på højre styrepind
 Cross	Kryds
 Circle	Cirkel
 Square	Firkant
@@ -251,8 +262,8 @@ Touchpad	Pegefelt
 Microphone	Mikrofon
 Share	Del
 # Saves
-Choose Save Folder	Vælg mappe til gemte data
-The folder your saves are kept in.	Mappen, dine gemte data ligger i.
+Save Folder	Mappe til gemte data
+Where saves are kept.	Hvor gemte spil ligger.
 Open Save Folder	Åbn mappe til gemte data
 Shows your saves.	Viser dine gemte data.
 Open Backup Folder	Åbn mappe til sikkerhedskopier
@@ -270,24 +281,25 @@ The saves can't be copied there. {}	Data kan ikke kopieres dertil. {}
 The saves can't be copied.	De gemte data kan ikke kopieres.
 One save is imported at the next start.	Ét gemt spil importeres ved næste start.
 {} saves are imported at the next start.	{} gemte spil importeres ved næste start.
-There is no save in that folder.	Der er ingen gemte data i den mappe.
+There is no PS4 save in that folder.	Der er ingen PS4-data i den mappe.
 There are too many folders in there. Choose one nearer to the saves.	Der er for mange mapper i den mappe. Vælg en, der er tættere på de gemte data.
 {} holds a save of another game.	{} indeholder gemte data fra et andet spil.
 {} is still encrypted. The port needs decrypted saves.	{} er stadig krypteret. Porten kræver dekrypterede gemte data.
-There is no saved data.	Der er ingen gemte data.
+There is no save.	Der er intet gemt spil.
 Save the game?	Gem spillet?
 Load this save?	Hent dette gemte spil?
-Overwrite this save?	Overskriv dette gemte spil?
-There is no room on the disk for the save.	Der er ikke plads på disken til at gemme spillet.
-The save is damaged.	Det gemte spil er beskadiget.
+Write over this save?	Overskriv dette gemte spil?
+The disk is too full to save.	Disken er for fuld til at gemme.
+This save is damaged.	Dette gemte spil er beskadiget.
 Saved.	Gemt.
 Loaded.	Hentet.
 The damaged save was deleted.	Det beskadigede gemte spil blev slettet.
 The save was damaged. A new one was made.	Det gemte spil var beskadiget. Et nyt blev oprettet.
 The save is damaged. Restore its backup?	Det gemte spil er beskadiget. Gendan sikkerhedskopien?
 There are too many saves.	Der er for mange gemte spil.
-The save can't be used.	Det gemte spil kan ikke bruges.
-# Achievements
+Something is wrong with the saves.	Der er noget galt med de gemte spil.
+Something went wrong, error {}.	Noget gik galt, fejl {}.
+# Trophies
 Trophy Key	Trofænøgle
 Saved	Gemt
 Clear	Ryd
@@ -329,9 +341,9 @@ Keys	Taster
 The keys can't be saved now.	Tasterne kan ikke gemmes lige nu.
 This is another version of the game.	Dette er en anden version af spillet.
 Some PC settings may not work.	Nogle pc-indstillinger virker måske ikke.
-Something went wrong, error {}.	Noget gik galt, fejl {}.
 # Starting, and how the game ended
 Choose the folder of the game.	Vælg spilmappen.
+There is no game in that folder.	Der er intet spil i den mappe.
 The game didn't end properly last time.	Spillet sluttede ikke rigtigt sidst.
 Start once with default settings?	Start én gang med standardindstillinger?
 The game was ended from outside.	Spillet blev afsluttet udefra.
@@ -340,68 +352,78 @@ The graphics card stopped answering. A current driver may help.	Grafikkortet hol
 The game is already running.	Spillet kører allerede.
 The game's files weren't found.	Spillets filer blev ikke fundet.
 The game's files aren't right.	Spillets filer er ikke rigtige.
-The port doesn't know this version's program. It needs the update 1.01.	Porten kender ikke denne versions program. Den kræver opdateringen 1.01.
-The game couldn't start. A current graphics driver may help.	Spillet kunne ikke starte. En ny grafikdriver kan hjælpe.
+The port needs Shadow of the Colossus with update 1.01.	Porten skal bruge Shadow of the Colossus med opdatering 1.01.
+The game needs Vulkan 1.3. A current graphics driver may help.	Spillet kræver Vulkan 1.3. En nyere grafikdriver kan hjælpe.
 The port can't write to its folder. The disk may be full.	Porten kan ikke skrive til sin mappe. Disken er måske fuld.
 Another program is in the way of the game. Close overlays and try again.	Et andet program står i vejen for spillet. Luk overlays og prøv igen.
 This PC's processor is too old for the game.	Pc'ens processor er for gammel til spillet.
 The PC ran out of memory. Close other programs and try again.	Pc'en løb tør for hukommelse. Luk andre programmer og prøv igen.
-The game couldn't start. The logs show why.	Spillet kunne ikke starte. Logfilerne viser hvorfor.
-The game stopped because of a fault.	Spillet stoppede på grund af en fejl.
+The port doesn't know this release's program yet. Please report it.	Porten kender ikke denne udgaves program endnu. Meld det gerne.
+The game couldn't start. The logs show what happened.	Spillet kunne ikke starte. Logfilerne viser, hvad der skete.
+The game stopped because of a fault. The logs show what happened.	Spillet stoppede på grund af en fejl. Logfilerne viser, hvad der skete.
+The game crashed. The logs show what happened.	Spillet gik ned. Logfilerne viser, hvad der skete.
 # The game's files
 The game's files are fine.	Spillets filer er i orden.
-The game's files are complete and undamaged.	Spillets filer er komplette og ubeskadigede.
-There is no game in that folder.	Der er intet spil i den mappe.
-This is version {}. The port needs 1.01.	Dette er version {}. Porten kræver 1.01.
-The update 1.01 is missing. It goes beside the game, in a folder named {}.	Opdateringen 1.01 mangler. Den skal ligge ved siden af spillet i en mappe med navnet {}.
-This is {} ({}), another game.	Dette er {} ({}), et andet spil.
+Every file is undamaged.	Ingen filer er beskadiget.
+Choose the folder that holds the game and its update.	Vælg mappen med spillet og dets opdatering.
+The game isn't in this folder.	Spillet er ikke i denne mappe.
+The update {} is missing. It goes in a folder named {}.	Opdateringen {} mangler. Den skal i en mappe med navnet {}.
+The update is version {}. The port needs {}.	Opdateringen er version {}. Porten kræver {}.
+It holds {}. The port needs Shadow of the Colossus.	Den indeholder {}. Porten skal bruge Shadow of the Colossus.
 {} is untested but should play.	{} er ikke afprøvet, men bør virke.
-The program of {} is new to the port and may not start.	Programmet i {} er nyt for porten og starter måske ikke.
 DLC found. {}	DLC fundet. {}
 {} is missing.	{} mangler.
 {} is missing. Trophies have no pictures without it.	{} mangler. Uden den har trofæer ingen billeder.
-{} is damaged. Copy it again.	{} er beskadiget. Kopiér den igen.
+{} is damaged.	{} er beskadiget.
+{} files are missing.	{} filer mangler.
+{} files are damaged.	{} filer er beskadiget.
+All of them are in the logs.	De står alle i logfilerne.
 {} is still encrypted. The port needs decrypted files.	{} er stadig krypteret. Porten kræver dekrypterede filer.
+{} was changed. The port needs the original file.	{} er blevet ændret. Porten skal bruge den originale fil.
 {} is from another version, or was changed.	{} er fra en anden version eller er blevet ændret.
 # The launcher
 Play	Spil
-Reset settings	Nulstil indstillinger
-Open logs	Åbn logfiler
+Reset Settings...	Nulstil indstillinger...
+Open Logs	Åbn logfiler
 Uninstall	Afinstallér
+Uninstall...	Afinstaller...
 Update	Opdatér
 Undo Update	Fortryd opdatering
 Join the Discord	Gå ind på Discord
 Game Folder	Spilmappe
 Choose...	Vælg ...
 Open	Åbn
-Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Vælg mappen med din egen kopi af spillet, dekrypteret, med opdateringen 1.01.
-Check Every File	Kontrollér alle filer
+Check Files	Tjek filer
+Stop	Stop
 Checking the game's files, {} %	Kontrollerer spillets filer, {} %
 The game is in the folder of an older version.	Spillet ligger i mappen til en ældre version af porten.
 Move It Here	Flyt det hertil
 The game can't be moved. {}	Spillet kan ikke flyttes. {}
 Safe Mode	Fejlsikret tilstand
-Starts once with default settings.	Starter én gang med standardindstillinger.
+Starts once in a window with default settings.	Starter én gang i et vindue med standardindstillinger.
 Check for Updates	Søg efter opdateringer
 Looks for a new version at every start.	Leder efter en ny version ved hver start.
 Desktop Shortcut	Genvej på skrivebordet
 Start Menu Shortcut	Genvej i menuen Start
 Menu Entry	Menupunkt
-There is no place for it here.	Her er der ikke noget sted til den.
-Finding the settings that suit this PC...	Finder de indstillinger, der passer til denne pc ...
-The settings suit this PC.	Indstillingerne passer til denne pc.
-The settings can't be read. {}	Indstillingerne kan ikke læses. {}
+The shortcut can't be changed. {}	Genvejen kan ikke ændres. {}
+Choosing settings for this PC...	Vælger indstillinger til denne pc...
+Settings are chosen for {}.	Indstillingerne er valgt til {}.
+Preparing for your graphics card, {} %	Forbereder dit grafikkort, {} %
+Play now? The game may stutter until your graphics card is prepared.	Spil nu? Spillet kan hakke, indtil dit grafikkort er forberedt.
+Wait	Vent
+Play Now	Spil nu
+The game starts when your graphics card is prepared, {} %	Spillet starter, når dit grafikkort er forberedt, {} %
 The settings can't be read now.	Indstillingerne kan ikke læses lige nu.
 The settings can't be written. {}	Indstillingerne blev ikke gemt. {}
-Put all settings and keys back to default?	Sæt alle indstillinger og taster til standard?
+Put all settings back to default?	Sæt alle indstillinger til standard?
 All settings are back to default.	Alle indstillinger er sat til standard.
 Reset	Nulstil
 Cancel	Annuller
-Save Folder	Mappe til gemte data
 Default	Standard
-Backup	Sikkerhedskopi
+No Backup	Ingen sikkerhedskopi
+Backup of {}	Sikkerhedskopi fra {}
 Place	Sted
-There is no backup yet.	Der er ingen sikkerhedskopi endnu.
 While Playing	Under spillet
 By Hand	Manuelt
 Before an Import	Før import
@@ -410,13 +432,13 @@ Restore	Gendan
 Back Up Now	Sikkerhedskopiér nu
 All saves are backed up.	Alle gemte data er sikkerhedskopieret.
 There are no saves yet.	Der er ingen gemte data endnu.
-The backup is back. What it replaced was backed up.	Sikkerhedskopien er gendannet. De data, den erstattede, er sikkerhedskopieret.
-The backup can't be put back. {}	Kopien kan ikke gendannes. {}
+Restored the backup of {}.	Sikkerhedskopien fra {} er gendannet.
+The backup can't be put back. Nothing was changed. {}	Sikkerhedskopien kan ikke gendannes. Intet blev ændret. {}
 Import these saves? The ones they replace are backed up first.	Importér disse gemte data? Data, der erstattes, sikkerhedskopieres først.
 Import	Importér
-One save was imported.	Ét gemt spil blev importeret.
-{} saves were imported.	{} gemte spil blev importeret.
-Not all saves could be imported. {}	Ikke alt kunne importeres. {}
+{} is imported.	{} er importeret.
+{} saves are imported.	{} gemte spil er importeret.
+The save can't be imported. {}	Det gemte spil kan ikke importeres. {}
 The game is running.	Spillet kører.
 The launcher can't open its window. {}	Kan ikke åbne launchervinduet. {}
 The game didn't end properly last time. Safe Mode may help.	Spillet sluttede ikke rigtigt sidst. Fejlsikret tilstand kan hjælpe.
@@ -430,12 +452,12 @@ Download	Hent
 License	Licens
 Downloading DLSS, {} %	Henter DLSS, {} %
 DLSS is ready.	DLSS er klar.
-Remove the port from this PC? The game's files stay.	Fjern porten fra denne pc? Spillets filer bliver liggende.
+Remove the port from this PC? The game's files stay.	Fjern porten fra denne pc? Spillets filer bliver.
 Delete saves too	Slet også gemte data
 The port is removed.	Porten er fjernet.
 The port is removed. Delete what is left by hand. {}	Porten er fjernet. Slet resten i hånden. {}
-The settings and saves of the earlier version are here.	Indstillinger og gemte data fra den tidligere version er overført.
-Not all of the earlier version could be taken over. It is still there.	Ikke alt fra den tidligere version kunne overføres. Den er der stadig.
+Settings and saves came along from {}.	Indstillinger og gemte data kommer fra {}.
+Settings and saves didn't all come along. {}	Ikke alle indstillinger og gemte spil kom med. {}
 Version {} is out.	Version {} er udkommet.
 Downloading version {}, {} %	Henter version {}, {} %
 Installing...	Installerer ...
@@ -445,8 +467,4 @@ The new version didn't start. The old one is back.	Den nye version startede ikke
 Close the game first.	Luk spillet først.
 The download stopped. {}	Download stoppede. {}
 The download isn't right. Nothing was changed.	Download er ikke rigtig. Intet blev ændret.
-The download is damaged. Nothing was changed.	Downloaden er beskadiget. Intet blev ændret.
-The download holds another version. Nothing was changed.	Downloaden indeholder en anden version. Intet blev ændret.
 The disk can't take the update. {}	Disken afviser opdateringen. {}
-The folder can't be written to. {}	Kan ikke skrive til mappen. {}
-{} can't be replaced. {}	{} kan ikke erstattes. {}

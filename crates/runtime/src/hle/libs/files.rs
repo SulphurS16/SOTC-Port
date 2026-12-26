@@ -238,10 +238,25 @@ fn noticed(path: &str) -> Option<Arc<Vec<u8>>> {
 /// The file the title gets, whichever way it asks for it: how long it is first, then what is in it. (Asked for its length it was told the archive's until 2026-12-24, and read our
 /// longer one cut short: black boxes for letters in Japanese, a crash in Chinese.)
 fn given(path: &str) -> Option<Found> {
+    if let Some(f) = finer(path).and_then(|p| find(&p)) {
+        return Some(f);
+    }
     match (find(path)?, noticed(path)) {
         (Found::Archived(a, ..) | Found::Ours(a, _), Some(v)) => Some(Found::Ours(a, v)),
         (f, None) => Some(f),
     }
+}
+
+/// The menus' pictures (the logos at the start, the title's name, the signs and frames) lie in the archives in two sizes, `x.ctxr` for the console's 1920x1080 and `x_4k.ctxr` for its 4K output,
+/// which the port doesn't run in: on a screen of more than 1080 lines the small ones looked soft. The large one takes the small one's place there; where it goes is laid out without asking for its size.
+/// (`SOTC_FINE_PICTURES=0`: as the title asks.)
+fn finer(path: &str) -> Option<String> {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    let name = path.strip_suffix(".ctxr").filter(|p| p.contains("/ui/") && !p.ends_with("_4k"))?;
+    if !*WANTED.get_or_init(|| std::env::var("SOTC_FINE_PICTURES").map_or(true, |v| v != "0")) || crate::window::output_size().1 <= 1080 {
+        return None;
+    }
+    Some(format!("{name}_4k.ctxr"))
 }
 
 static OPEN: Mutex<Option<HashMap<i32, Arc<Open>>>> = Mutex::new(None);
@@ -537,7 +552,7 @@ fn forget() {
 }
 /// A file of the title's that will be wanted: brought from the disk by a thread, so that the system has it when it is. True: it is one, and wasn't asked for yet.
 pub fn soon(path: &str) -> bool {
-    let Some(Found::Archived(a, at, n)) = find(path) else { return false };
+    let Some(Found::Archived(a, at, n)) = finer(path).and_then(|p| find(&p)).or_else(|| find(path)) else { return false };
     if n == 0 || a.whole.get().is_some() {
         return false;
     }

@@ -1,27 +1,27 @@
 # The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
 # Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# What another port says too is worded as there, in every language it has (its crates/config/src/words).
 # Pages
+PC Settings	PC-asetukset
 Display	Näyttö
 Graphics	Grafiikka
 Image	Kuva
 Effects	Tehosteet
 Controls	Ohjaus
-Keyboard and Mouse	Näppäimistö ja hiiri
 Controller	Ohjain
 Keys and Buttons	Näppäimet ja painikkeet
 General	Yleiset
 Saves	Tallennukset
-Achievements	Saavutukset
+Trophies	Pokaalit
 Game	Peli
 Frame rate, resolution, screen and window.	Kuvataajuus, resoluutio, näyttö ja ikkuna.
-Quality, detail, shadows and the camera.	Laatu, yksityiskohdat, varjot ja kamera.
-Anti-aliasing, upscaling, HDR, HUD and menus.	Reunanpehmennys, skaalaus, HDR, HUD ja valikot.
+Quality, ray tracing and the camera.	Laatu, säteenseuranta ja kamera.
+Anti-aliasing, upscaling, HUD and menus.	Reunanpehmennys, skaalaus, HUD ja valikot.
 Blur, glow and other effects.	Sumennus, hehku ja muut tehosteet.
-The mouse, and a key for each action.	Hiiri ja näppäin jokaiselle toiminnolle.
-Vibration, sticks, and a button for each action.	Värinä, sauvat ja painike jokaiselle toiminnolle.
-Sound, logos and the performance overlay.	Ääni, logot ja suorituskykynäyttö.
-The save folder, backups and import.	Tallennuskansio, varmuuskopiot ja tuonti.
-The trophies you have and those to come.	Ansaitut pokaalit ja ne, jotka vielä puuttuvat.
+Mouse, button prompts, keys and buttons.	Hiiri, painikemerkit, näppäimet ja painikkeet.
+Sound, logos and more.	Ääni, logot ja muuta.
+Save folder, backups and PS4 saves.	Tallennuskansio, varmuuskopiot ja PS4-tallennukset.
+{} of {} trophies earned.	{}/{} pokaalia ansaittu.
 # Settings and what they are for
 Frame Rate Limit	Kuvataajuuden rajoitus
 The most frames per second.	Kuvia sekunnissa enintään.
@@ -37,36 +37,39 @@ Aspect Ratio	Kuvasuhde
 The shape of the picture.	Kuvan leveys suhteessa korkeuteen.
 Window Mode	Ikkunatila
 Alt+Enter switches between a window and the whole screen.	Alt+Enter vaihtaa ikkunan ja koko näytön välillä.
-Monitor	Näyttö
-The screen the game is on.	Näyttö, jolla peli on.
-Refresh Rate	Virkistystaajuus
-The screen's rate in fullscreen.	Näytön virkistystaajuus koko näytön tilassa.
 Window Size	Ikkunan koko
 The size of the window.	Ikkunan koko.
 Image Fit	Kuvan sovitus
 How the picture fits a window of another shape.	Miten kuva sovitetaan erimuotoiseen ikkunaan.
+Monitor	Näyttö
+The screen the game is on.	Näyttö, jolla peli on.
+Refresh Rate	Virkistystaajuus
+The screen's rate in fullscreen.	Näytön virkistystaajuus koko näytön tilassa.
+Performance Overlay	Suorituskykynäyttö
+Shows the frame rate and more in the corner.	Näyttää kuvataajuuden ja muuta kulmassa.
 Quality Preset	Laatuasetus
-Sets detail, shadows, foliage and filtering together.	Asettaa yksityiskohdat, varjot, kasvillisuuden ja suodatuksen kerralla.
-Detail Distance	Yksityiskohtien etäisyys
-How far away models keep their detail.	Kuinka kaukana mallit pysyvät tarkkoina.
-Shadow Distance	Varjojen etäisyys
-How far away the sun's shadows reach.	Kuinka kauas auringon varjot ulottuvat.
-Shadow Quality	Varjojen laatu
-How sharp the sun's shadows are.	Kuinka teräviä auringon varjot ovat.
-Ray-Traced Shadows	Säteenseuratut varjot
-Exact shadows of the sun, near and far. Needs a card with ray tracing.	Auringon tarkat varjot läheltä ja kaukaa. Vaatii säteenseurantaa tukevan näytönohjaimen.
-Ray-Traced Occlusion	Säteenseurattu okkluusio
-True shading where things meet. Needs a card with ray tracing.	Aito varjostus esineiden kohdatessa. Vaatii säteenseurantaa tukevan näytönohjaimen.
-Foliage Distance	Kasvillisuuden etäisyys
-How far away grass and small plants grow.	Kuinka kauas ruoho ja pienet kasvit näkyvät.
+Sets filtering, shadows and detail together.	Asettaa suodatuksen, varjot ja yksityiskohdat kerralla.
 Texture Filtering	Tekstuurisuodatus
 Keeps textures sharp at an angle.	Pitää tekstuurit terävinä viistosti katsottuina.
 Texture Memory	Tekstuurimuisti
 How much video memory textures may use.	Kuinka paljon näyttömuistia tekstuurit saavat käyttää.
+Shadow Quality	Varjojen laatu
+How sharp shadows are.	Kuinka teräviä varjot ovat.
+Shadow Distance	Varjojen etäisyys
+How far shadows reach.	Kuinka kauas varjot ulottuvat.
+Detail Distance	Yksityiskohtien etäisyys
+How far away models keep their detail.	Kuinka kaukana mallit pysyvät tarkkoina.
+Foliage Distance	Kasvillisuuden etäisyys
+How far away grass and small plants grow.	Kuinka kauas ruoho ja pienet kasvit näkyvät.
+Ray-Traced AO	Säteenseurattu AO
+Truer shading in corners.	Aidompi varjostus kulmissa.
+Ray-Traced Shadows	Säteenseuratut varjot
+Truer shadows of the sun.	Aidommat auringon varjot.
+This graphics card has no ray tracing.	Tämä näytönohjain ei tue säteenseurantaa.
 Field of View	Näkökenttä
 How much you see at once.	Kuinka paljon näet kerralla.
 Camera Distance	Kameran etäisyys
-How far the camera stays behind Wander.	Kuinka kaukana Wanderin takana kamera pysyy.
+How far the camera stays behind you.	Kuinka kaukana takanasi kamera pysyy.
 Anti-Aliasing	Reunanpehmennys
 Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Pehmentää reunat. DLSS, FSR ja XeSS myös skaalaavat pienemmällä renderöintiskaalalla.
 Render Scale	Renderöintiskaala
@@ -98,7 +101,7 @@ A glow around bright lights.	Hehku kirkkaiden valojen ympärillä.
 Vignette	Vinjetointi
 Darker corners of the picture.	Kuvan kulmat tummempina.
 Film Grain	Rakeinen filmi
-Fine noise over the picture.	Hienorakeista kohinaa kuvan päällä.
+Fine noise over the picture.	Hienoa kohinaa kuvan päällä.
 Mouse Look	Hiiriohjattu kamera
 The mouse turns the camera.	Hiiri kääntää kameraa.
 Mouse Sensitivity	Hiiren herkkyys
@@ -112,27 +115,32 @@ Moving the mouse forward looks down.	Hiiri eteenpäin katsoo alas.
 Mouse in Menus	Hiiri valikoissa
 Left click selects. Right click goes back.	Vasen painike valitsee. Oikea palaa takaisin.
 Button Prompts	Painikkeiden merkit
-The buttons the menus show. Automatic follows the last device used.	Valikoiden painikkeet. Automaattinen seuraa viimeksi käytettyä laitetta.
+The buttons the game shows. Automatic follows the last device used.	Painikkeet, jotka peli näyttää. Automaattinen seuraa viimeksi käytettyä laitetta.
 Vibration	Värinä
 How strongly the controller vibrates.	Kuinka voimakkaasti ohjain värisee.
 Stick Dead Zone	Sauvojen kuollut alue
 How far a worn stick may rest from its middle.	Kuinka kauas kulunut sauva saa jäädä keskikohdastaan.
+Rebind Keys	Vaihda näppäimet
+Choose an action, then press its new key or mouse button.	Valitse toiminto ja paina sen uutta näppäintä tai hiiren painiketta.
+Rebind Controller	Vaihda ohjaimen painikkeet
+Choose an action, then press its new controller button.	Valitse toiminto ja paina ohjaimen uutta painiketta.
+Reset Bindings	Palauta näppäinasetukset
+Puts all keys and mouse buttons back to default.	Palauttaa kaikki näppäimet ja hiiren painikkeet oletuksiin.
+Puts all controller buttons back to default.	Palauttaa kaikki ohjaimen painikkeet oletuksiin.
 Speaker Setup	Kaiuttimien asettelu
 Automatic follows the audio device.	Automaattinen seuraa äänilaitetta.
 Audio Device	Äänilaite
 The device that plays the sound.	Ääntä toistava laite.
 Volume	Äänenvoimakkuus
-How loud the whole game is.	Koko pelin äänenvoimakkuus.
+How loud the game is.	Pelin äänenvoimakkuus.
 Mute in Background	Mykistä taustalla
 Mutes the game while another window is in front.	Mykistää pelin, kun toinen ikkuna on etualalla.
 Pause in Background	Tauko taustalla
 Pauses the game while another window is in front.	Pysäyttää pelin, kun toinen ikkuna on etualalla.
 Skip Intro Logos	Ohita alkulogot
 Starts at the title screen.	Aloittaa aloitusnäytöstä.
-Performance Overlay	Suorituskykynäyttö
-Shows the frame rate and more in the corner.	Näyttää kuvataajuuden ja muuta kulmassa.
 Save Backups	Varmuuskopiot
-Keeps copies of your saves.	Säilyttää kopioita tallennuksistasi.
+How many backups to keep.	Montako varmuuskopiota säilytetään.
 Hidden Trophies	Piilotetut pokaalit
 Shows the names of hidden trophies.	Näyttää piilotettujen pokaalien nimet.
 # What they can be set to
@@ -141,11 +149,13 @@ Off	Pois
 Fast	Nopea
 Low	Matala
 High	Korkea
-Ultra	Ultra
+Max	Suurin
+Same	Sama
 Custom	Mukautettu
 Custom...	Mukautettu...
 {} (Custom)	{} (mukautettu)
 Automatic	Automaattinen
+Automatic ({})	Automaattinen ({})
 Unlimited	Rajoittamaton
 Display ({})	Näytön ({})
 Windowed	Ikkunassa
@@ -170,9 +180,8 @@ Game's Filter	Pelin suodatin
 Keyboard & Mouse	Näppäimistö ja hiiri
 Stereo	Stereo
 {} Surround	{}-tilaääni
-Enter a number from 20 to 1000.	Anna luku väliltä 20–1000.
+Enter a number from 20 to 1000.	Anna luku väliltä 20-1000.
 # Actions, keys and buttons
-Action	Toiminto
 Move Forward	Liiku eteen
 Move Back	Liiku taakse
 Move Left	Liiku vasemmalle
@@ -186,6 +195,8 @@ Call and Ride Agro	Kutsu Agro ja ratsasta
 Roll, Back	Kierähdä, takaisin
 Focus Camera	Keskitä kamera
 Look at Colossus	Katso kolossia
+Right Stick (Press)	Oikea sauva (paina)
+Left Stick (Press)	Vasen sauva (paina)
 Put Weapon Away	Laita ase pois
 D-pad Up	Suuntapainike ylös
 D-pad Down	Suuntapainike alas
@@ -198,18 +209,17 @@ Camera Down	Kamera alas
 Camera Left	Kamera vasemmalle
 Camera Right	Kamera oikealle
 Pause, Back	Tauko, takaisin
-Pause	Tauko
+Pause Menu	Taukovalikko
 World Map	Maailmankartta
 Photo Mode	Valokuvatila
 Free Camera	Vapaa kamera
 Screenshot	Kuvakaappaus
-None	Ei mitään
-Press a key...	Paina näppäintä...
-Press a button...	Paina painiketta...
+Press a key	Paina näppäintä
+Press a button	Paina painiketta
 Left or right, then the new key. Escape keeps the old one.	Paina vasemmalle tai oikealle, sitten uutta näppäintä. Escape säilyttää vanhan.
 Left or right, then the new button. Waiting keeps the old one.	Paina vasemmalle tai oikealle, sitten uutta painiketta. Odottamalla vanha säilyy.
-Press the new key for {}. Escape keeps the old one.	Paina uutta näppäintä toiminnolle {}. Escape säilyttää vanhan.
-Press the new button for {}. Escape keeps the old one.	Paina uutta painiketta toiminnolle {}. Escape säilyttää vanhan.
+Press the new key for {}. Escape keeps {}.	Paina uusi näppäin toiminnolle {}. Escape säilyttää näppäimen {}.
+Press the new button for {}. Escape keeps {}.	Paina uusi painike toiminnolle {}. Escape säilyttää painikkeen {}.
 All keys and buttons are back to default.	Kaikki näppäimet ja painikkeet on palautettu oletuksiin.
 Left Mouse Button	Hiiren vasen painike
 Right Mouse Button	Hiiren oikea painike
@@ -231,6 +241,7 @@ Right Arrow	Nuoli oikealle
 Space	Välilyönti
 Enter	Enter
 Backspace	Askelpalautin
+Esc	Esc
 Insert	Insert
 Delete	Delete
 Home	Home
@@ -239,10 +250,10 @@ Page Up	Page Up
 Page Down	Page Down
 Caps Lock	Caps Lock
 Num Lock	Num Lock
+Scroll Lock	Scroll Lock
 Print Screen	Print Screen
+Menu Key	Valikkonäppäin
 Numpad {}	Numeronäppäin {}
-Left Stick Click	Vasemman sauvan painallus
-Right Stick Click	Oikean sauvan painallus
 Cross	Risti
 Circle	Ympyrä
 Square	Neliö
@@ -251,8 +262,8 @@ Touchpad	Kosketuslevy
 Microphone	Mikrofoni
 Share	Jaa
 # Saves
-Choose Save Folder	Valitse tallennuskansio
-The folder your saves are kept in.	Kansio, jossa tallennuksesi ovat.
+Save Folder	Tallennuskansio
+Where saves are kept.	Missä tallennukset ovat.
 Open Save Folder	Avaa tallennuskansio
 Shows your saves.	Näyttää tallennuksesi.
 Open Backup Folder	Avaa varmuuskopiokansio
@@ -270,24 +281,25 @@ The saves can't be copied there. {}	Kopiointi sinne ei onnistu. {}
 The saves can't be copied.	Tallennuksia ei voi kopioida.
 One save is imported at the next start.	Yksi tallennus tuodaan seuraavassa käynnistyksessä.
 {} saves are imported at the next start.	{} tallennusta tuodaan seuraavassa käynnistyksessä.
-There is no save in that folder.	Siinä kansiossa ei ole tallennuksia.
+There is no PS4 save in that folder.	Siinä kansiossa ei ole PS4-tallennusta.
 There are too many folders in there. Choose one nearer to the saves.	Siellä on liikaa kansioita. Valitse kansio lähempää tallennuksia.
 {} holds a save of another game.	{} sisältää toisen pelin tallennuksen.
 {} is still encrypted. The port needs decrypted saves.	{} on yhä salattu. Portti tarvitsee puretut tallennukset.
-There is no saved data.	Tallennustietoja ei ole.
+There is no save.	Tallennusta ei ole.
 Save the game?	Tallennetaanko peli?
 Load this save?	Ladataanko tämä tallennus?
-Overwrite this save?	Korvataanko tämä tallennus?
-There is no room on the disk for the save.	Levyllä ei ole tilaa tallennukselle.
-The save is damaged.	Tallennus on vioittunut.
+Write over this save?	Korvataanko tämä tallennus?
+The disk is too full to save.	Levy on liian täynnä tallentamiseen.
+This save is damaged.	Tämä tallennus on vioittunut.
 Saved.	Tallennettu.
 Loaded.	Ladattu.
 The damaged save was deleted.	Vioittunut tallennus poistettiin.
 The save was damaged. A new one was made.	Tallennus oli vioittunut. Sen tilalle luotiin uusi.
 The save is damaged. Restore its backup?	Tallennus on vioittunut. Palautetaanko sen varmuuskopio?
 There are too many saves.	Tallennuksia on liikaa.
-The save can't be used.	Tallennusta ei voi käyttää.
-# Achievements
+Something is wrong with the saves.	Tallennuksissa on jotain vikaa.
+Something went wrong, error {}.	Jokin meni vikaan, virhe {}.
+# Trophies
 Trophy Key	Pokaaliavain
 Saved	Tallennettu
 Clear	Tyhjennä
@@ -329,9 +341,9 @@ Keys	Näppäimet
 The keys can't be saved now.	Näppäimiä ei voi nyt tallentaa.
 This is another version of the game.	Tämä on eri versio pelistä.
 Some PC settings may not work.	Jotkin PC-asetukset eivät ehkä toimi.
-Something went wrong, error {}.	Jokin meni vikaan, virhe {}.
 # Starting, and how the game ended
 Choose the folder of the game.	Valitse pelikansio.
+There is no game in that folder.	Siinä kansiossa ei ole peliä.
 The game didn't end properly last time.	Peli ei sulkeutunut viimeksi kunnolla.
 Start once with default settings?	Käynnistetäänkö kerran oletusasetuksilla?
 The game was ended from outside.	Peli suljettiin ulkopuolelta.
@@ -340,68 +352,78 @@ The graphics card stopped answering. A current driver may help.	Näytönohjain l
 The game is already running.	Peli on jo käynnissä.
 The game's files weren't found.	Pelin tiedostoja ei löytynyt.
 The game's files aren't right.	Pelin tiedostot eivät ole kunnossa.
-The port doesn't know this version's program. It needs the update 1.01.	Portti ei tunne tämän version ohjelmaa. Se tarvitsee päivityksen 1.01.
-The game couldn't start. A current graphics driver may help.	Peli ei käynnistynyt. Ajantasainen näytönohjaimen ajuri voi auttaa.
+The port needs Shadow of the Colossus with update 1.01.	Portti tarvitsee pelin Shadow of the Colossus ja päivityksen 1.01.
+The game needs Vulkan 1.3. A current graphics driver may help.	Peli tarvitsee Vulkan-version 1.3. Uusi näytönohjaimen ajuri voi auttaa.
 The port can't write to its folder. The disk may be full.	Portti ei voi kirjoittaa kansioonsa. Levy voi olla täynnä.
 Another program is in the way of the game. Close overlays and try again.	Toinen ohjelma häiritsee peliä. Sulje peittokuvat ja yritä uudelleen.
 This PC's processor is too old for the game.	Tämän PC-koneen suoritin on liian vanha peliin.
 The PC ran out of memory. Close other programs and try again.	PC-koneelta loppui muisti. Sulje muita ohjelmia ja yritä uudelleen.
-The game couldn't start. The logs show why.	Peli ei käynnistynyt. Syy näkyy lokeista.
-The game stopped because of a fault.	Peli pysähtyi vian takia.
+The port doesn't know this release's program yet. Please report it.	Portti ei vielä tunne tämän julkaisun ohjelmaa. Ilmoita siitä.
+The game couldn't start. The logs show what happened.	Peli ei voinut käynnistyä. Lokit näyttävät, mitä tapahtui.
+The game stopped because of a fault. The logs show what happened.	Peli pysähtyi virheeseen. Lokit näyttävät, mitä tapahtui.
+The game crashed. The logs show what happened.	Peli kaatui. Lokit näyttävät, mitä tapahtui.
 # The game's files
 The game's files are fine.	Pelin tiedostot ovat kunnossa.
-The game's files are complete and undamaged.	Pelistä ei puutu tiedostoja, ja kaikki ovat ehjiä.
-There is no game in that folder.	Siinä kansiossa ei ole peliä.
-This is version {}. The port needs 1.01.	Tämä on versio {}. Portti tarvitsee version 1.01.
-The update 1.01 is missing. It goes beside the game, in a folder named {}.	Päivitys 1.01 puuttuu. Se kuuluu pelin viereen kansioon {}.
-This is {} ({}), another game.	Tämä on {} ({}), toinen peli.
+Every file is undamaged.	Yksikään tiedosto ei ole vioittunut.
+Choose the folder that holds the game and its update.	Valitse kansio, jossa ovat peli ja sen päivitys.
+The game isn't in this folder.	Peli ei ole tässä kansiossa.
+The update {} is missing. It goes in a folder named {}.	Päivitys {} puuttuu. Se kuuluu kansioon nimeltä {}.
+The update is version {}. The port needs {}.	Päivitys on versio {}. Portti vaatii version {}.
+It holds {}. The port needs Shadow of the Colossus.	Siinä on {}. Portti tarvitsee pelin Shadow of the Colossus.
 {} is untested but should play.	{} on testaamatta, mutta sen pitäisi toimia.
-The program of {} is new to the port and may not start.	Version {} ohjelma on portille uusi eikä ehkä käynnisty.
 DLC found. {}	Lisäsisältö löytyi. {}
 {} is missing.	{} puuttuu.
 {} is missing. Trophies have no pictures without it.	{} puuttuu. Ilman sitä pokaaleilla ei ole kuvia.
-{} is damaged. Copy it again.	{} on vioittunut. Kopioi se uudelleen.
+{} is damaged.	{} on vioittunut.
+{} files are missing.	{} tiedostoa puuttuu.
+{} files are damaged.	{} tiedostoa on vioittunut.
+All of them are in the logs.	Kaikki ovat lokeissa.
 {} is still encrypted. The port needs decrypted files.	{} on yhä salattu. Portti tarvitsee puretut tiedostot.
+{} was changed. The port needs the original file.	{} on muutettu. Portti tarvitsee alkuperäisen tiedoston.
 {} is from another version, or was changed.	{} on toisesta versiosta, tai sitä on muutettu.
 # The launcher
 Play	Pelaa
-Reset settings	Palauta asetukset
-Open logs	Avaa lokit
+Reset Settings...	Palauta asetukset...
+Open Logs	Avaa lokit
 Uninstall	Poista asennus
+Uninstall...	Poista asennus...
 Update	Päivitä
 Undo Update	Kumoa päivitys
 Join the Discord	Liity Discordiin
 Game Folder	Pelikansio
 Choose...	Valitse...
 Open	Avaa
-Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Valitse kansio, jossa on oma kopiosi pelistä purettuna ja päivitys 1.01.
-Check Every File	Tarkista kaikki tiedostot
+Check Files	Tarkista tiedostot
+Stop	Pysäytä
 Checking the game's files, {} %	Tarkistetaan pelitiedostoja, {} %
 The game is in the folder of an older version.	Peli on portin vanhemman version kansiossa.
 Move It Here	Siirrä se tänne
 The game can't be moved. {}	Peliä ei voi siirtää. {}
 Safe Mode	Vikasietotila
-Starts once with default settings.	Käynnistää pelin kerran oletusasetuksilla.
+Starts once in a window with default settings.	Käynnistyy kerran ikkunassa oletusasetuksilla.
 Check for Updates	Tarkista päivitykset
 Looks for a new version at every start.	Etsii uutta versiota joka käynnistyksessä.
 Desktop Shortcut	Työpöydän pikakuvake
 Start Menu Shortcut	Käynnistä-pikakuvake
 Menu Entry	Valikkomerkintä
-There is no place for it here.	Sille ei ole täällä paikkaa.
-Finding the settings that suit this PC...	Etsitään tälle PC-koneelle sopivia asetuksia...
-The settings suit this PC.	Asetukset sopivat tälle PC-koneelle.
-The settings can't be read. {}	Asetuksia ei voi lukea. {}
+The shortcut can't be changed. {}	Pikakuvaketta ei voi muuttaa. {}
+Choosing settings for this PC...	Valitaan asetuksia tälle tietokoneelle...
+Settings are chosen for {}.	Asetukset on valittu laitteelle {}.
+Preparing for your graphics card, {} %	Valmistellaan näytönohjaintasi, {} %
+Play now? The game may stutter until your graphics card is prepared.	Pelataanko nyt? Peli voi nykiä, kunnes näytönohjain on valmisteltu.
+Wait	Odota
+Play Now	Pelaa nyt
+The game starts when your graphics card is prepared, {} %	Peli käynnistyy, kun näytönohjain on valmisteltu, {} %
 The settings can't be read now.	Asetuksia ei voi nyt lukea.
 The settings can't be written. {}	Asetuksia ei voi kirjoittaa. {}
-Put all settings and keys back to default?	Palautetaanko kaikki asetukset ja näppäimet oletuksiin?
+Put all settings back to default?	Palautetaanko kaikki asetukset oletuksiin?
 All settings are back to default.	Kaikki asetukset on palautettu oletuksiin.
 Reset	Palauta
 Cancel	Peruuta
-Save Folder	Tallennuskansio
 Default	Oletus
-Backup	Varmuuskopio
+No Backup	Ei kopiota
+Backup of {}	Varmuuskopio {}
 Place	Paikka
-There is no backup yet.	Varmuuskopiota ei ole vielä.
 While Playing	Pelin aikana
 By Hand	Käsin
 Before an Import	Ennen tuontia
@@ -410,13 +432,13 @@ Restore	Palauta
 Back Up Now	Varmuuskopioi nyt
 All saves are backed up.	Kaikki tallennukset on varmuuskopioitu.
 There are no saves yet.	Tallennuksia ei ole vielä.
-The backup is back. What it replaced was backed up.	Varmuuskopio on palautettu. Sen korvaamat tallennukset varmuuskopioitiin.
-The backup can't be put back. {}	Kopiota ei voi palauttaa. {}
+Restored the backup of {}.	Varmuuskopio {} palautettiin.
+The backup can't be put back. Nothing was changed. {}	Varmuuskopiota ei voi palauttaa. Mitään ei muutettu. {}
 Import these saves? The ones they replace are backed up first.	Tuodaanko nämä tallennukset? Korvattavat tallennukset varmuuskopioidaan ensin.
 Import	Tuo
-One save was imported.	Yksi tallennus tuotiin.
-{} saves were imported.	{} tallennusta tuotiin.
-Not all saves could be imported. {}	Kaikkia ei voitu tuoda. {}
+{} is imported.	{} tuotiin.
+{} saves are imported.	{} tallennusta on tuotu.
+The save can't be imported. {}	Tallennusta ei voi tuoda. {}
 The game is running.	Peli on käynnissä.
 The launcher can't open its window. {}	Käynnistimen ikkuna ei avaudu. {}
 The game didn't end properly last time. Safe Mode may help.	Peli ei sulkeutunut viimeksi kunnolla. Vikasietotila voi auttaa.
@@ -434,8 +456,8 @@ Remove the port from this PC? The game's files stay.	Poistetaanko portti tältä
 Delete saves too	Poista myös tallennukset
 The port is removed.	Portti on poistettu.
 The port is removed. Delete what is left by hand. {}	Portti on poistettu. Poista loput käsin. {}
-The settings and saves of the earlier version are here.	Aiemman version asetukset ja tallennukset on tuotu tänne.
-Not all of the earlier version could be taken over. It is still there.	Kaikkea aiemmasta versiosta ei voitu tuoda. Se on yhä tallella.
+Settings and saves came along from {}.	Asetukset ja tallennukset tulivat kansiosta {}.
+Settings and saves didn't all come along. {}	Kaikki asetukset ja tallennukset eivät siirtyneet. {}
 Version {} is out.	Versio {} on julkaistu.
 Downloading version {}, {} %	Ladataan versiota {}, {} %
 Installing...	Asennetaan...
@@ -445,8 +467,4 @@ The new version didn't start. The old one is back.	Uusi versio ei käynnistynyt.
 Close the game first.	Sulje ensin peli.
 The download stopped. {}	Lataus pysähtyi. {}
 The download isn't right. Nothing was changed.	Lataus ei ole kunnollinen. Mitään ei muutettu.
-The download is damaged. Nothing was changed.	Lataus on vioittunut. Mitään ei muutettu.
-The download holds another version. Nothing was changed.	Lataus sisältää toisen version. Mitään ei muutettu.
 The disk can't take the update. {}	Levy ei ota päivitystä vastaan. {}
-The folder can't be written to. {}	Kansioon ei voi kirjoittaa. {}
-{} can't be replaced. {}	Tiedostoa {} ei voi korvata. {}

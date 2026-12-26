@@ -429,6 +429,34 @@ impl ButtonPrompts {
     }
 }
 
+/// Pictures between the game's own frames: none, as many as the card has time for, or always so many. (The choices of another port.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Between {
+    Off,
+    Auto,
+    Always(u32),
+}
+impl Between {
+    pub fn key(self) -> &'static str {
+        match self {
+            Between::Off => "off",
+            Between::Auto => "auto",
+            Between::Always(1) => "1",
+            Between::Always(2) => "2",
+            Between::Always(_) => "3",
+        }
+    }
+    /// ("on" is what it was called before there were numbers.)
+    pub fn parse(v: &str) -> Option<Between> {
+        Some(match v {
+            "off" | "no" | "0" => Between::Off,
+            "auto" | "on" | "yes" => Between::Auto,
+            "1" | "2" | "3" => Between::Always(v.parse().ok()?),
+            _ => return None,
+        })
+    }
+}
+
 /// Lower input lag: the game's next frame starts only as the GPU is ready
 /// for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,8 +567,8 @@ pub struct Settings {
     pub frame_limit: FrameLimit,
     /// The performance overlay in a corner of the picture: frame rate, 1 % low, frame time, load.
     pub perf_overlay: bool,
-    /// Pictures between the game's own frames where there is room for them.
-    pub in_between_frames: bool,
+    /// Pictures between the game's own frames.
+    pub in_between_frames: Between,
     pub low_latency: LowLatency,
     pub button_prompts: ButtonPrompts,
     pub audio_channels: AudioChannels,
@@ -598,8 +626,8 @@ pub struct Settings {
     pub hidden_trophies: bool,
     /// The logos at the start skipped (the title's `+skipSplash=1`).
     pub skip_logos: bool,
-    /// Timestamped copies of the saves the game writes.
-    pub save_backups: bool,
+    /// How many timestamped copies of the saves the game writes are kept (0: none are made).
+    pub save_backups: u32,
     /// Where `saves` and `save-backups` live; None: the user folder.
     pub save_dir: Option<PathBuf>,
     pub language: Language,
@@ -623,7 +651,7 @@ impl Default for Settings {
             filter: Filter::Bicubic,
             frame_limit: FrameLimit::Display,
             perf_overlay: false,
-            in_between_frames: true,
+            in_between_frames: Between::Auto,
             // (Skip: on a first play, waiting for each new effect's compile
             // made a walk at Valus present 42 frames in 75 s against 139 --
             // run 20261102-023511.)
@@ -665,7 +693,7 @@ impl Default for Settings {
             foliage: Quality::Ps4,
             hidden_trophies: false,
             skip_logos: false,
-            save_backups: true,
+            save_backups: crate::saves::KEEP,
             save_dir: None,
             language: Language::English,
             game_dir: None,
@@ -704,8 +732,8 @@ filter = bicubic
 frame_limit = display
 # Shows the frame rate in the corner
 perf_overlay = off
-# Draws more frames for smoother motion when the card has time
-in_between_frames = on
+# Draws more frames for smoother motion when the card has time, off, auto, 1, 2 or 3
+in_between_frames = auto
 # off, on, reflex, boost or antilag
 low_latency = on
 # The buttons the menus show, auto, keyboard, xbox or playstation
@@ -771,8 +799,8 @@ foliage = ps4
 hidden_trophies = hide
 # The logos at the start, show or skip
 intro_logos = show
-# Keeps copies of your saves
-save_backups = on
+# How many backups of your saves to keep, none or 1 to 200
+save_backups = 20
 # The folder for saves, empty is the port's own
 save_dir =
 # english, spanish, french, portuguese, german, italian, dutch, russian, polish, finnish, swedish, danish, norwegian,
@@ -881,10 +909,9 @@ impl Settings {
                     Some(n) => s.sharpening = n,
                     None => errs.push(bad("0-100")),
                 },
-                "in_between_frames" => match lv.as_str() {
-                    "on" | "yes" | "1" => s.in_between_frames = true,
-                    "off" | "no" | "0" => s.in_between_frames = false,
-                    _ => errs.push(bad("on or off")),
+                "in_between_frames" => match Between::parse(&lv) {
+                    Some(b) => s.in_between_frames = b,
+                    None => errs.push(bad("off, auto, 1, 2 or 3")),
                 },
                 "perf_overlay" => match lv.as_str() {
                     "on" | "yes" | "1" => s.perf_overlay = true,
@@ -986,9 +1013,13 @@ impl Settings {
                     None => errs.push(bad("native, ultra_quality, quality, balanced, performance or ultra_performance")),
                 },
                 "save_backups" => match lv.as_str() {
-                    "on" => s.save_backups = true,
-                    "off" => s.save_backups = false,
-                    _ => errs.push(bad("on or off")),
+                    "none" | "off" | "0" => s.save_backups = 0,
+                    // (What it was called before there were numbers.)
+                    "on" => s.save_backups = crate::saves::KEEP,
+                    v => match num(v).filter(|n| (1..=crate::saves::KEEP_MAX).contains(n)) {
+                        Some(n) => s.save_backups = n,
+                        None => errs.push(bad(&format!("none or 1-{}", crate::saves::KEEP_MAX))),
+                    },
                 },
                 "intro_logos" => match lv.as_str() {
                     "show" | "on" => s.skip_logos = false,
@@ -1084,7 +1115,7 @@ impl Settings {
         };
         f.set("frame_limit", &limit);
         f.set("perf_overlay", if self.perf_overlay { "on" } else { "off" });
-        f.set("in_between_frames", if self.in_between_frames { "on" } else { "off" });
+        f.set("in_between_frames", self.in_between_frames.key());
         f.set("low_latency", self.low_latency.key());
         f.set("button_prompts", self.button_prompts.key());
         f.set("audio_channels", self.audio_channels.key());
@@ -1122,7 +1153,7 @@ impl Settings {
         f.set("foliage", self.foliage.key());
         f.set("hidden_trophies", if self.hidden_trophies { "show" } else { "hide" });
         f.set("intro_logos", if self.skip_logos { "skip" } else { "show" });
-        f.set("save_backups", on_off(self.save_backups));
+        f.set("save_backups", &if self.save_backups == 0 { "none".to_string() } else { self.save_backups.to_string() });
         f.set("save_dir", &self.save_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("language", self.language.key());
         f.set("game_dir", &self.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
@@ -1169,6 +1200,19 @@ mod tests {
         // (Settings of earlier versions say nothing any more, and are no mistake.)
         let (_, errs) = Settings::parse("frame_cap = 60 # experimental\nnew_shaders = wait\nrecording_threads = 2\n");
         assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    /// Files from before backups and frames in between had numbers.
+    #[test]
+    fn older_values_still_hold() {
+        for (v, n) in [("on", crate::saves::KEEP), ("off", 0), ("none", 0), ("5", 5)] {
+            let (s, errs) = Settings::parse(&format!("save_backups = {v}\n"));
+            assert_eq!((s.save_backups, errs.len()), (n, 0), "{v}");
+        }
+        assert_eq!(Settings::parse("save_backups = 500\n").1.len(), 1);
+        for (v, b) in [("on", Between::Auto), ("off", Between::Off), ("2", Between::Always(2))] {
+            assert_eq!(Settings::parse(&format!("in_between_frames = {v}\n")).0.in_between_frames, b, "{v}");
+        }
     }
 
     #[test]
@@ -1269,7 +1313,7 @@ mod tests {
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             hidden_trophies: true,
             skip_logos: true,
-            save_backups: false,
+            save_backups: 50,
             low_latency: LowLatency::Boost,
             button_prompts: ButtonPrompts::Keyboard,
             audio_channels: AudioChannels::Surround,

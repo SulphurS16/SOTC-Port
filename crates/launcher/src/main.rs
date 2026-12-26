@@ -1,8 +1,10 @@
-//! The port's launcher: the game's folder and what may be wrong with it, every PC setting, saves and their backups, updates, links, and help when the game ended other than it
-//! should. A plain window drawn by the processor, so that it opens where the game itself can't; mouse, keyboard or controller each do for all of it. It goes while the game runs.
+//! The port's launcher: the game's folder and what may be wrong with it, every PC setting, keys and buttons, saves and their backups, updates, links, and help when the game ended other than
+//! it should. A plain window drawn by the processor, so that it opens where the game itself can't; mouse, keyboard or controller each do for all of it. It goes while the game runs.
 //!
 //!   sotc-launcher                  the window
-//!   sotc-launcher --updated        the same, after an update (the launcher before waits for its window)
+//!   sotc-launcher --ended CODE     the same, with what is to say about the game's end (for the game's program, when nobody else would tell)
+//!   sotc-launcher --play           prepares the game and then starts it (the game's program opens it so when it was started by itself and isn't prepared yet)
+//!   sotc-launcher --updated        the same as the first, after an update (the launcher before waits for its window)
 //!   sotc-launcher --script FILE    for tests, without a window: see `script`
 //!   sotc-launcher --icon N FILE    for the build: the programs' picture as a file, N points wide and high
 //!
@@ -20,7 +22,7 @@ mod ui;
 mod update;
 mod work;
 
-use app::{Act, App};
+use app::{Act, App, Opened};
 use canvas::Canvas;
 use letters::Words;
 use sdl::pads::{Pads, State, button};
@@ -41,17 +43,20 @@ fn main() {
     let own = std::env::current_exe().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut opened = Opened::ByThePlayer;
     match args[..] {
         ["--script", file] => return script(own, Path::new(file)),
+        ["--ended", code] => opened = code.parse().map_or(opened, Opened::Ended),
+        ["--play"] => opened = Opened::ToPlay,
         ["--icon", n, file] => {
             let px = icon::icon(n.parse().unwrap_or(256));
             return drop(std::fs::write(file, px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect::<Vec<u8>>()));
         }
         _ => {}
     }
-    if let Err(e) = window(&own, args == ["--updated"]) {
+    if let Err(e) = window(&own, opened, args == ["--updated"]) {
         // (No window at all: the system's own box if SDL is there, else a file beside the program.)
-        let text = format!("The launcher can't open its window. {e}");
+        let text = sotc_config::words::t(&format!("The launcher can't open its window. {e}"));
         if !sdl::get().is_some_and(|s| s.say(NAME, &text, true)) {
             let _ = std::fs::write(own.with_file_name("launcher-error.txt"), text);
         }
@@ -96,7 +101,7 @@ impl Catch {
     }
 }
 
-fn window(own: &Path, updated: bool) -> Result<(), String> {
+fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
     let paths = Paths::for_exe(own);
     let quiet = std::env::var_os("SOTC_LAUNCHER_QUIET").is_some();
     let beside = own.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -113,12 +118,15 @@ fn window(own: &Path, updated: bool) -> Result<(), String> {
     let most = s.displays().iter().find(|d| d.id == w.display()).map_or((1920, 1080), |d| d.size);
     k = k.min(most.0 as f32 * 0.95 / SIZE.0).min(most.1 as f32 * 0.88 / SIZE.1).max(0.7);
     w.resize((SIZE.0 * k) as u32, (SIZE.1 * k) as u32);
-    w.icon(&icon::icon(64), 64, 64);
+    // (On Windows the window has the program's own, which has each size drawn for itself.)
+    if cfg!(not(windows)) {
+        w.icon(&icon::icon(128), 128, 128);
+    }
     sys::light_frame(w.raw());
     let waker = w.waker();
     let mut work = Work::new(Arc::new(move || waker.wake()));
     work.test = quiet;
-    let mut app = App::new(paths, own.to_path_buf(), work);
+    let mut app = App::new(paths, own.to_path_buf(), opened, work);
     screens(s, &mut app);
     if !quiet {
         app.sound(s.sound_devices().into_iter().map(|d| d.name).collect());
@@ -131,25 +139,32 @@ fn window(own: &Path, updated: bool) -> Result<(), String> {
     let mut paper = Canvas::new(1, 1);
     let mut stay = Stay::default();
     let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
+    // Since when the window is to go: once the game's is in front. (Gone before that, another program's would be, and the game's comes up behind it.)
+    let mut leaves = None::<Instant>;
     let (mut catch, mut shift, mut ctrl) = (None::<Catch>, false, false);
     let mut before = State::default();
     // When a direction held on a controller goes on.
     let mut goes = Instant::now();
     let mut dirty = true;
     let ends = std::env::var("SOTC_LAUNCHER_ENDS").ok().and_then(|v| v.parse().ok()).map(|s| Instant::now() + Duration::from_secs_f32(s));
+    // (Gone from the screen at once: what still prepares the game may take a moment to end.)
+    let over = || {
+        w.hide();
+        Ok(())
+    };
     loop {
         if ends.is_some_and(|e| Instant::now() > e) {
-            return Ok(());
+            return over();
         }
         let mut inputs = Vec::new();
-        let mut next = w.next(if dirty { 0 } else if hidden { 500 } else if pads.as_ref().is_some_and(|p| p.each().next().is_some()) { 16 } else { 250 });
+        let mut next = w.next(if dirty { 0 } else if hidden { 500 } else if pads.as_ref().is_some_and(|p| p.each().next().is_some()) { 16 } else if app.busy() { 50 } else { 250 });
         while let Some(e) = next {
             dirty = true;
             let mut i = Input::default();
             match e {
                 Event::Close => {
                     if app.closing() {
-                        return Ok(());
+                        return over();
                     }
                 }
                 Event::Key { key, down, again } if catch.is_some() => {
@@ -214,7 +229,13 @@ fn window(own: &Path, updated: bool) -> Result<(), String> {
                     app.read_again();
                     sys::light_frame(w.raw());
                 }
-                Event::Focus(false) => (shift, ctrl) = (false, false),
+                Event::Focus(false) => {
+                    (shift, ctrl) = (false, false);
+                    if leaves.take().is_some() {
+                        hidden = true;
+                        w.hide();
+                    }
+                }
                 _ => {}
             }
             inputs.push(i);
@@ -268,6 +289,11 @@ fn window(own: &Path, updated: bool) -> Result<(), String> {
             app.told(t);
             dirty = true;
         }
+        dirty |= app.busy();
+        if leaves.is_some_and(|l| l.elapsed() > Duration::from_secs(10)) {
+            (leaves, hidden) = (None, true);
+            w.hide();
+        }
         if !dirty && !hidden {
             continue;
         }
@@ -306,11 +332,14 @@ fn window(own: &Path, updated: bool) -> Result<(), String> {
         }
         for a in std::mem::take(&mut app.acts) {
             match a {
-                Act::Close => return Ok(()),
-                Act::Hide => {
+                Act::Close => return over(),
+                // (A test's window is never in front.)
+                Act::Hide if quiet => {
                     hidden = true;
                     w.hide();
                 }
+                Act::Hide => leaves = Some(Instant::now()),
+                Act::Show if leaves.take().is_some() && !hidden => {}
                 Act::Show if hidden => {
                     (hidden, dirty) = (false, true);
                     if quiet {
@@ -347,9 +376,9 @@ fn picture(app: &mut App, paper: &mut Canvas, fonts: &dyn Words, (w, h): (u32, u
     again || turned
 }
 
-/// The same without a window, by a file's lines, for tests: `size W H SCALE`, `language NAME`, `at X Y`, `click X Y`, `wheel N`, `key NAME`, `text ...`, `page NAME`, `catch KEY`, `button NAME`
-/// (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came), `ended CODE`, `value KEY`, `said`,
-/// `files`, `shot FILE`. What it finds goes to `FILE.out`.
+/// The same without a window, by a file's lines, for tests: `opened play|CODE` (why it was opened), `size W H SCALE`, `language NAME`, `at X Y`, `click X Y`, `wheel N`, `key NAME`, `text ...`,
+/// `page NAME`, `catch KEY`, `button NAME` (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came,
+/// with a picture every twentieth of a second as long as something moves), `ended CODE`, `value KEY`, `said`, `files`, `shot FILE`. What it finds goes to `FILE.out`.
 fn script(own: PathBuf, file: &Path) {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let paths = Paths::for_exe(&own);
@@ -359,7 +388,12 @@ fn script(own: PathBuf, file: &Path) {
     let recovered = update::recover(&paths.exe_dir);
     let mut work = Work::new(Arc::new(|| {}));
     work.test = true;
-    let mut app = App::new(paths, own, work);
+    let opened = match text.lines().find_map(|l| l.strip_prefix("opened ")).map(str::trim) {
+        Some("play") => Opened::ToPlay,
+        Some(c) => c.parse().map_or(Opened::ByThePlayer, Opened::Ended),
+        None => Opened::ByThePlayer,
+    };
+    let mut app = App::new(paths, own, opened, work);
     app.screens(vec!["A Screen".into(), "Another".into()], vec![165, 144, 60], Some((2560, 1440)), Some(165));
     app.sound(vec!["Speakers".into(), "Headphones".into()]);
     if recovered {
@@ -374,7 +408,7 @@ fn script(own: PathBuf, file: &Path) {
         let n: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
         let mut i = Input::default();
         match what {
-            "language" => continue,
+            "language" | "opened" => continue,
             "size" if n.len() == 3 => (size, k) = (((n[0] * n[2]) as u32, (n[1] * n[2]) as u32), n[2]),
             "at" | "click" if n.len() == 2 => (pointer, i.moved, i.click) = (Some((n[0], n[1])), true, what == "click"),
             "wheel" => i.wheel = n.first().copied().unwrap_or(1.0),
@@ -393,9 +427,13 @@ fn script(own: PathBuf, file: &Path) {
             "wait" => {
                 let (ms, names) = rest.split_once(' ').unwrap_or((rest, "-"));
                 let end = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(1000));
-                while let Some(t) = app.work.wait(end.saturating_duration_since(Instant::now()).as_millis() as u64) {
+                while let left @ 1.. = end.saturating_duration_since(Instant::now()).as_millis() as u64 {
+                    if app.busy() {
+                        picture(&mut app, &mut paper, &*fonts, size, k, Input { pointer, ..Input::default() }, &mut stay);
+                    }
+                    let Some(t) = app.work.wait(left.min(50)) else { continue };
                     let said = format!("{t:?}");
-                    if !matches!(t, Told::Far(_) | Told::Reading(_)) {
+                    if !matches!(t, Told::Far(_) | Told::Reading(_) | Told::Preparing(..)) {
                         out += &format!("told: {}\n", said.chars().take(160).collect::<String>());
                     }
                     app.told(t);

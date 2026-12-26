@@ -1119,8 +1119,13 @@ pub fn restore_display() -> bool {
 /// Puts the window into `mode` (ui thread). (No lock is held across calls
 /// that send messages: the window procedure takes the same locks.)
 unsafe fn apply_mode(hwnd: HWND, mode: DisplayMode) {
-    // (A test run never covers the screen or changes its mode.)
-    let mode = if crate::testrun::behind() { DisplayMode::Windowed } else { mode };
+    // (A test run never covers the screen or changes its mode; borderless it lies behind every other window, where it is asked for: `SOTC_BEHIND=borderless`.)
+    let behind = crate::testrun::behind();
+    let mode = match mode {
+        DisplayMode::Borderless if behind && std::env::var("SOTC_BEHIND").is_ok_and(|v| v == "borderless") => mode,
+        _ if behind => DisplayMode::Windowed,
+        _ => mode,
+    };
     let (was, exclusive) = {
         let d = DISPLAY.lock();
         (d.mode, d.exclusive)
@@ -1163,7 +1168,8 @@ unsafe fn apply_mode(hwnd: HWND, mode: DisplayMode) {
                 }
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (FULL_STYLE | WS_VISIBLE) as isize);
                 let r = m.rect;
-                SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                let (over, still) = if behind { (HWND_BOTTOM, SWP_NOACTIVATE) } else { (HWND_TOP, 0) };
+                SetWindowPos(hwnd, over, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW | still);
             }
         }
     }

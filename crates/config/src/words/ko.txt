@@ -1,27 +1,27 @@
 # The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
 # Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# What another port says too is worded as there, in every language it has (its crates/config/src/words).
 # Pages
+PC Settings	PC 설정
 Display	표시
 Graphics	화질
 Image	영상
 Effects	효과
 Controls	조작
-Keyboard and Mouse	키보드와 마우스
 Controller	컨트롤러
 Keys and Buttons	키와 버튼
 General	일반
 Saves	저장
-Achievements	도전 과제
+Trophies	트로피
 Game	게임
 Frame rate, resolution, screen and window.	프레임, 해상도, 화면과 창.
-Quality, detail, shadows and the camera.	품질, 디테일, 그림자, 카메라.
-Anti-aliasing, upscaling, HDR, HUD and menus.	안티앨리어싱, 업스케일링, HDR, HUD, 메뉴.
+Quality, ray tracing and the camera.	화질, 레이 트레이싱, 카메라.
+Anti-aliasing, upscaling, HUD and menus.	안티앨리어싱, 업스케일링, HUD와 메뉴.
 Blur, glow and other effects.	블러, 빛 번짐 등의 효과.
-The mouse, and a key for each action.	마우스와 각 동작의 키.
-Vibration, sticks, and a button for each action.	진동, 스틱, 각 동작의 버튼.
-Sound, logos and the performance overlay.	소리, 로고, 성능 표시.
-The save folder, backups and import.	저장 폴더, 백업, 가져오기.
-The trophies you have and those to come.	획득한 트로피와 앞으로 획득할 트로피.
+Mouse, button prompts, keys and buttons.	마우스, 버튼 안내, 키와 버튼.
+Sound, logos and more.	사운드, 로고 등.
+Save folder, backups and PS4 saves.	저장 폴더, 백업, PS4 저장 데이터.
+{} of {} trophies earned.	트로피 {} / {} 획득.
 # Settings and what they are for
 Frame Rate Limit	프레임 제한
 The most frames per second.	초당 최대 프레임 수.
@@ -37,36 +37,39 @@ Aspect Ratio	화면 비율
 The shape of the picture.	화면의 가로세로 비율.
 Window Mode	창 모드
 Alt+Enter switches between a window and the whole screen.	Alt+Enter로 창과 전체 화면을 전환합니다.
-Monitor	모니터
-The screen the game is on.	게임을 표시할 화면.
-Refresh Rate	화면 주사율
-The screen's rate in fullscreen.	전체 화면에서의 화면 주사율.
 Window Size	창 크기
 The size of the window.	창의 크기.
 Image Fit	화면 맞춤
 How the picture fits a window of another shape.	모양이 다른 창에 화면을 맞추는 방식.
+Monitor	모니터
+The screen the game is on.	게임을 표시할 화면.
+Refresh Rate	화면 주사율
+The screen's rate in fullscreen.	전체 화면에서의 화면 주사율.
+Performance Overlay	성능 표시
+Shows the frame rate and more in the corner.	구석에 프레임 등을 표시합니다.
 Quality Preset	품질 프리셋
-Sets detail, shadows, foliage and filtering together.	디테일, 그림자, 초목, 필터링을 함께 설정합니다.
-Detail Distance	디테일 거리
-How far away models keep their detail.	모델이 디테일을 유지하는 거리.
-Shadow Distance	그림자 거리
-How far away the sun's shadows reach.	태양 그림자가 닿는 거리.
-Shadow Quality	그림자 품질
-How sharp the sun's shadows are.	태양 그림자의 선명도.
-Ray-Traced Shadows	레이 트레이싱 그림자
-Exact shadows of the sun, near and far. Needs a card with ray tracing.	가까운 곳부터 먼 곳까지 정확한 태양 그림자. 레이 트레이싱을 지원하는 카드가 필요합니다.
-Ray-Traced Occlusion	레이 트레이싱 차폐
-True shading where things meet. Needs a card with ray tracing.	물체가 맞닿는 곳의 자연스러운 음영. 레이 트레이싱을 지원하는 카드가 필요합니다.
-Foliage Distance	초목 거리
-How far away grass and small plants grow.	풀과 작은 식물이 보이는 거리.
+Sets filtering, shadows and detail together.	필터링, 그림자, 세부 묘사를 함께 설정합니다.
 Texture Filtering	텍스처 필터링
 Keeps textures sharp at an angle.	비스듬한 텍스처도 선명하게 유지.
 Texture Memory	텍스처 메모리
 How much video memory textures may use.	텍스처에 쓸 수 있는 비디오 메모리의 양.
+Shadow Quality	그림자 품질
+How sharp shadows are.	그림자의 선명도.
+Shadow Distance	그림자 거리
+How far shadows reach.	그림자가 닿는 거리.
+Detail Distance	디테일 거리
+How far away models keep their detail.	모델이 디테일을 유지하는 거리.
+Foliage Distance	초목 거리
+How far away grass and small plants grow.	풀과 작은 식물이 보이는 거리.
+Ray-Traced AO	레이 트레이싱 AO
+Truer shading in corners.	구석의 음영이 더 사실적입니다.
+Ray-Traced Shadows	레이 트레이싱 그림자
+Truer shadows of the sun.	태양의 그림자가 더 사실적입니다.
+This graphics card has no ray tracing.	이 그래픽 카드는 레이 트레이싱을 지원하지 않습니다.
 Field of View	시야각
 How much you see at once.	한 번에 보이는 범위.
 Camera Distance	카메라 거리
-How far the camera stays behind Wander.	카메라와 완다 사이의 거리.
+How far the camera stays behind you.	카메라가 뒤로 떨어지는 거리.
 Anti-Aliasing	안티앨리어싱
 Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	가장자리를 매끄럽게 합니다. DLSS, FSR, XeSS는 낮은 렌더 배율에서 업스케일링도 합니다.
 Render Scale	렌더 배율
@@ -112,27 +115,32 @@ Moving the mouse forward looks down.	마우스를 앞으로 움직이면 아래�
 Mouse in Menus	마우스로 메뉴 조작
 Left click selects. Right click goes back.	왼쪽 클릭은 선택, 오른쪽 클릭은 뒤로 가기입니다.
 Button Prompts	버튼 안내
-The buttons the menus show. Automatic follows the last device used.	메뉴에 표시할 버튼. 자동은 마지막으로 사용한 장치를 따릅니다.
+The buttons the game shows. Automatic follows the last device used.	게임에 표시되는 버튼입니다. 자동은 마지막으로 쓴 기기를 따릅니다.
 Vibration	진동
 How strongly the controller vibrates.	컨트롤러 진동의 세기.
 Stick Dead Zone	스틱 데드존
 How far a worn stick may rest from its middle.	닳은 스틱의 쏠림을 무시하는 범위.
+Rebind Keys	키 설정 변경
+Choose an action, then press its new key or mouse button.	조작을 고르고 새 키나 마우스 버튼을 누르십시오.
+Rebind Controller	컨트롤러 설정 변경
+Choose an action, then press its new controller button.	동작을 고른 뒤 새 컨트롤러 버튼을 누르세요.
+Reset Bindings	조작 설정 초기화
+Puts all keys and mouse buttons back to default.	모든 키와 마우스 버튼을 기본값으로 되돌립니다.
+Puts all controller buttons back to default.	모든 컨트롤러 버튼을 기본값으로 되돌립니다.
 Speaker Setup	스피커 구성
 Automatic follows the audio device.	자동은 오디오 장치를 따릅니다.
 Audio Device	오디오 장치
 The device that plays the sound.	소리를 출력할 장치.
 Volume	음량
-How loud the whole game is.	게임 전체 소리의 크기.
+How loud the game is.	게임의 음량.
 Mute in Background	비활성 시 음소거
 Mutes the game while another window is in front.	다른 창이 앞에 있는 동안 게임 소리를 끕니다.
 Pause in Background	비활성 시 일시정지
 Pauses the game while another window is in front.	다른 창이 앞에 있는 동안 게임을 일시정지합니다.
 Skip Intro Logos	시작 로고 건너뛰기
 Starts at the title screen.	타이틀 화면에서 시작합니다.
-Performance Overlay	성능 표시
-Shows the frame rate and more in the corner.	구석에 프레임 등을 표시합니다.
 Save Backups	저장 데이터 백업
-Keeps copies of your saves.	저장 데이터의 사본을 보관합니다.
+How many backups to keep.	보관할 백업의 수.
 Hidden Trophies	숨겨진 트로피 표시
 Shows the names of hidden trophies.	숨겨진 트로피의 이름을 표시합니다.
 # What they can be set to
@@ -141,11 +149,13 @@ Off	OFF
 Fast	빠름
 Low	낮음
 High	높음
-Ultra	최고
+Max	최고
+Same	좌우와 동일
 Custom	사용자 지정
 Custom...	직접 지정...
 {} (Custom)	{} (사용자 지정)
 Automatic	자동
+Automatic ({})	자동({})
 Unlimited	무제한
 Display ({})	화면 주사율 ({})
 Windowed	창 화면
@@ -172,7 +182,6 @@ Stereo	스테레오
 {} Surround	{}채널 서라운드
 Enter a number from 20 to 1000.	20에서 1000 사이의 수를 입력하십시오.
 # Actions, keys and buttons
-Action	동작
 Move Forward	앞으로 이동
 Move Back	뒤로 이동
 Move Left	왼쪽 이동
@@ -186,6 +195,8 @@ Call and Ride Agro	아그로 부르기, 타기
 Roll, Back	구르기, 뒤로
 Focus Camera	카메라 초기화
 Look at Colossus	거상 주시
+Right Stick (Press)	오른쪽 스틱(누르기)
+Left Stick (Press)	왼쪽 스틱(누르기)
 Put Weapon Away	무기 집어넣기
 D-pad Up	방향키 위
 D-pad Down	방향키 아래
@@ -198,18 +209,17 @@ Camera Down	카메라 아래
 Camera Left	카메라 왼쪽
 Camera Right	카메라 오른쪽
 Pause, Back	일시정지, 뒤로
-Pause	일시정지
+Pause Menu	일시 정지 메뉴
 World Map	세계 지도
 Photo Mode	포토 모드
 Free Camera	자유 카메라
 Screenshot	스크린샷
-None	없음
-Press a key...	키를 누르십시오...
-Press a button...	버튼을 누르십시오...
+Press a key	키를 누르세요
+Press a button	버튼을 누르세요
 Left or right, then the new key. Escape keeps the old one.	왼쪽이나 오른쪽을 누른 다음 새 키를 누르십시오. Escape를 누르면 기존 키를 그대로 둡니다.
 Left or right, then the new button. Waiting keeps the old one.	왼쪽이나 오른쪽을 누른 다음 새 버튼을 누르십시오. 누르지 않고 기다리면 기존 버튼을 그대로 둡니다.
-Press the new key for {}. Escape keeps the old one.	'{}'의 새 키를 누르십시오. Escape를 누르면 기존 키를 그대로 둡니다.
-Press the new button for {}. Escape keeps the old one.	'{}'의 새 버튼을 누르십시오. Escape를 누르면 기존 버튼을 그대로 둡니다.
+Press the new key for {}. Escape keeps {}.	{}의 새 키를 누르십시오. Esc를 누르면 {} 그대로 둡니다.
+Press the new button for {}. Escape keeps {}.	{}의 새 버튼을 누르십시오. Esc를 누르면 {} 그대로 둡니다.
 All keys and buttons are back to default.	모든 키와 버튼을 기본값으로 되돌렸습니다.
 Left Mouse Button	마우스 왼쪽 버튼
 Right Mouse Button	마우스 오른쪽 버튼
@@ -231,6 +241,7 @@ Right Arrow	오른쪽 화살표
 Space	스페이스바
 Enter	Enter
 Backspace	Backspace
+Esc	Esc
 Insert	Insert
 Delete	Delete
 Home	Home
@@ -239,10 +250,10 @@ Page Up	Page Up
 Page Down	Page Down
 Caps Lock	Caps Lock
 Num Lock	Num Lock
+Scroll Lock	Scroll Lock
 Print Screen	Print Screen
+Menu Key	메뉴 키
 Numpad {}	숫자패드 {}
-Left Stick Click	왼쪽 스틱 누르기
-Right Stick Click	오른쪽 스틱 누르기
 Cross	× 버튼
 Circle	○ 버튼
 Square	□ 버튼
@@ -251,8 +262,8 @@ Touchpad	터치패드
 Microphone	마이크 버튼
 Share	공유 버튼
 # Saves
-Choose Save Folder	저장 폴더 선택
-The folder your saves are kept in.	저장 데이터를 보관하는 폴더.
+Save Folder	저장 폴더
+Where saves are kept.	저장 데이터를 두는 곳.
 Open Save Folder	저장 폴더 열기
 Shows your saves.	저장 데이터를 보여 줍니다.
 Open Backup Folder	백업 폴더 열기
@@ -270,24 +281,25 @@ The saves can't be copied there. {}	폴더에 저장 데이터 복사 실패. {}
 The saves can't be copied.	저장 데이터를 복사할 수 없습니다.
 One save is imported at the next start.	다음 시작 때 저장 데이터 1개를 가져옵니다.
 {} saves are imported at the next start.	다음 시작 때 저장 데이터 {}개를 가져옵니다.
-There is no save in that folder.	그 폴더에 저장 데이터가 없습니다.
+There is no PS4 save in that folder.	그 폴더에 PS4 저장 데이터가 없습니다.
 There are too many folders in there. Choose one nearer to the saves.	그 안에 폴더가 너무 많습니다. 저장 데이터에 더 가까운 폴더를 고르십시오.
 {} holds a save of another game.	{}에는 다른 게임의 저장 데이터가 있습니다.
 {} is still encrypted. The port needs decrypted saves.	{} 파일이 아직 암호화되어 있습니다. 이식판에는 복호화된 저장 데이터가 필요합니다.
-There is no saved data.	저장 데이터가 없습니다.
+There is no save.	저장 데이터가 없습니다.
 Save the game?	저장하시겠습니까?
 Load this save?	이 저장 데이터를 불러오시겠습니까?
-Overwrite this save?	이 저장 데이터를 덮어쓰시겠습니까?
-There is no room on the disk for the save.	디스크에 저장할 공간이 없습니다.
-The save is damaged.	저장 데이터가 손상되었습니다.
+Write over this save?	이 저장 데이터를 덮어쓰시겠습니까?
+The disk is too full to save.	디스크 공간이 부족해 저장할 수 없습니다.
+This save is damaged.	이 저장 데이터는 손상되었습니다.
 Saved.	저장했습니다.
 Loaded.	불러왔습니다.
 The damaged save was deleted.	손상된 저장 데이터를 삭제했습니다.
 The save was damaged. A new one was made.	저장 데이터가 손상되어 새로 만들었습니다.
 The save is damaged. Restore its backup?	저장 데이터가 손상되었습니다. 백업을 복원하시겠습니까?
 There are too many saves.	저장 데이터가 너무 많습니다.
-The save can't be used.	이 저장 데이터는 사용할 수 없습니다.
-# Achievements
+Something is wrong with the saves.	저장 데이터에 문제가 있습니다.
+Something went wrong, error {}.	문제가 발생했습니다 (오류 {}).
+# Trophies
 Trophy Key	트로피 키
 Saved	저장됨
 Clear	지우기
@@ -329,9 +341,9 @@ Keys	키
 The keys can't be saved now.	지금은 키 설정을 저장할 수 없습니다.
 This is another version of the game.	다른 버전의 게임입니다.
 Some PC settings may not work.	일부 PC 설정이 작동하지 않을 수 있습니다.
-Something went wrong, error {}.	문제가 발생했습니다 (오류 {}).
 # Starting, and how the game ended
 Choose the folder of the game.	게임 폴더를 고르십시오.
+There is no game in that folder.	그 폴더에 게임이 없습니다.
 The game didn't end properly last time.	지난번에 게임이 비정상 종료되었습니다.
 Start once with default settings?	기본 설정으로 한 번 시작하시겠습니까?
 The game was ended from outside.	게임이 외부에서 강제 종료되었습니다.
@@ -340,68 +352,78 @@ The graphics card stopped answering. A current driver may help.	그래픽 카드
 The game is already running.	게임이 이미 실행 중입니다.
 The game's files weren't found.	게임 파일을 찾을 수 없습니다.
 The game's files aren't right.	게임 파일이 올바르지 않습니다.
-The port doesn't know this version's program. It needs the update 1.01.	이식판이 이 버전의 프로그램을 알지 못합니다. 업데이트 1.01이 필요합니다.
-The game couldn't start. A current graphics driver may help.	게임을 시작하지 못했습니다. 최신 그래픽 드라이버를 써 보십시오.
+The port needs Shadow of the Colossus with update 1.01.	Shadow of the Colossus와 업데이트 1.01이 필요합니다.
+The game needs Vulkan 1.3. A current graphics driver may help.	Vulkan 1.3이 필요합니다. 최신 그래픽 드라이버가 도움이 될 수 있습니다.
 The port can't write to its folder. The disk may be full.	이식판 폴더에 쓸 수 없습니다. 디스크가 가득 찼을 수 있습니다.
 Another program is in the way of the game. Close overlays and try again.	다른 프로그램이 게임을 방해합니다. 오버레이를 끄고 다시 시도하십시오.
 This PC's processor is too old for the game.	이 PC의 프로세서는 너무 오래되어 게임을 실행할 수 없습니다.
 The PC ran out of memory. Close other programs and try again.	PC의 메모리가 부족합니다. 다른 프로그램을 닫고 다시 시도하십시오.
-The game couldn't start. The logs show why.	게임을 시작하지 못했습니다. 로그에서 원인을 확인할 수 있습니다.
-The game stopped because of a fault.	오류로 게임이 중단되었습니다.
+The port doesn't know this release's program yet. Please report it.	이 버전의 프로그램은 아직 지원하지 않습니다. 알려 주세요.
+The game couldn't start. The logs show what happened.	게임을 시작하지 못했습니다. 로그에 원인이 있습니다.
+The game stopped because of a fault. The logs show what happened.	오류로 게임이 멈췄습니다. 로그에 원인이 있습니다.
+The game crashed. The logs show what happened.	게임이 충돌했습니다. 로그에 원인이 있습니다.
 # The game's files
 The game's files are fine.	게임 파일에 문제가 없습니다.
-The game's files are complete and undamaged.	게임 파일이 모두 있고 손상도 없습니다.
-There is no game in that folder.	그 폴더에 게임이 없습니다.
-This is version {}. The port needs 1.01.	이 게임은 버전 {}입니다. 이식판에는 1.01 버전이 필요합니다.
-The update 1.01 is missing. It goes beside the game, in a folder named {}.	업데이트 1.01이 없습니다. 게임 옆의 {} 폴더에 넣으십시오.
-This is {} ({}), another game.	이것은 다른 게임인 {}({})입니다.
+Every file is undamaged.	손상된 파일이 없습니다.
+Choose the folder that holds the game and its update.	게임과 업데이트가 들어 있는 폴더를 고르세요.
+The game isn't in this folder.	이 폴더에는 게임이 없습니다.
+The update {} is missing. It goes in a folder named {}.	업데이트 {}이(가) 없습니다. {} 폴더에 넣으세요.
+The update is version {}. The port needs {}.	업데이트 버전이 {}입니다. 이식판에는 {} 버전이 필요합니다.
+It holds {}. The port needs Shadow of the Colossus.	들어 있는 것은 {}입니다. Shadow of the Colossus가 필요합니다.
 {} is untested but should play.	{}은(는) 시험하지 않았지만 작동할 것입니다.
-The program of {} is new to the port and may not start.	{}의 프로그램은 이식판에 새로워 시작되지 않을 수 있습니다.
 DLC found. {}	DLC를 찾았습니다. {}
 {} is missing.	{} 파일이 없습니다.
 {} is missing. Trophies have no pictures without it.	{} 파일이 없습니다. 이대로는 트로피 이미지가 표시되지 않습니다.
-{} is damaged. Copy it again.	{} 파일이 손상되었습니다. 다시 복사하십시오.
+{} is damaged.	{} 파일이 손상되었습니다.
+{} files are missing.	파일 {}개가 없습니다.
+{} files are damaged.	파일 {}개가 손상되었습니다.
+All of them are in the logs.	모두 로그에 있습니다.
 {} is still encrypted. The port needs decrypted files.	{} 파일이 아직 암호화되어 있습니다. 이식판에는 복호화된 파일이 필요합니다.
+{} was changed. The port needs the original file.	{} 파일이 변경되었습니다. 원본 파일이 필요합니다.
 {} is from another version, or was changed.	{} 파일은 다른 버전의 것이거나 변경되었습니다.
 # The launcher
 Play	플레이
-Reset settings	설정 초기화
-Open logs	로그 열기
+Reset Settings...	설정 초기화...
+Open Logs	로그 열기
 Uninstall	제거
+Uninstall...	제거...
 Update	업데이트
 Undo Update	업데이트 취소
 Join the Discord	Discord 참가
 Game Folder	게임 폴더
 Choose...	선택...
 Open	열기
-Choose the folder with your own copy of the game, decrypted, with its update 1.01.	직접 소유한 게임(업데이트 1.01 포함)을 복호화한 폴더를 고르십시오.
-Check Every File	모든 파일 검사
+Check Files	파일 확인
+Stop	중지
 Checking the game's files, {} %	게임 파일 검사 중, {} %
 The game is in the folder of an older version.	게임이 이전 버전의 폴더에 있습니다.
 Move It Here	여기로 이동
 The game can't be moved. {}	게임을 이동할 수 없습니다. {}
 Safe Mode	안전 모드
-Starts once with default settings.	기본 설정으로 한 번 시작합니다.
+Starts once in a window with default settings.	기본 설정의 창 모드로 한 번 시작합니다.
 Check for Updates	업데이트 확인
 Looks for a new version at every start.	시작할 때마다 새 버전을 확인합니다.
 Desktop Shortcut	바탕 화면 바로 가기
 Start Menu Shortcut	시작 메뉴 바로 가기
 Menu Entry	메뉴 항목
-There is no place for it here.	이 시스템에는 바로 가기를 둘 곳이 없습니다.
-Finding the settings that suit this PC...	이 PC에 맞는 설정을 찾는 중...
-The settings suit this PC.	이 PC에 맞게 설정했습니다.
-The settings can't be read. {}	설정을 읽을 수 없습니다. {}
+The shortcut can't be changed. {}	바로 가기를 바꿀 수 없습니다. {}
+Choosing settings for this PC...	이 PC에 맞는 설정을 고르는 중...
+Settings are chosen for {}.	{}에 맞춘 설정입니다.
+Preparing for your graphics card, {} %	그래픽 카드에 맞게 준비 중, {} %
+Play now? The game may stutter until your graphics card is prepared.	지금 플레이하시겠습니까? 준비가 끝날 때까지 끊길 수 있습니다.
+Wait	대기
+Play Now	지금 플레이
+The game starts when your graphics card is prepared, {} %	그래픽 카드 준비가 끝나면 시작합니다, {} %
 The settings can't be read now.	지금은 설정을 읽을 수 없습니다.
 The settings can't be written. {}	설정을 저장할 수 없습니다. {}
-Put all settings and keys back to default?	모든 설정과 키를 기본값으로 되돌리시겠습니까?
+Put all settings back to default?	모든 설정을 기본값으로 되돌릴까요?
 All settings are back to default.	모든 설정을 기본값으로 되돌렸습니다.
 Reset	초기화
 Cancel	취소
-Save Folder	저장 폴더
 Default	기본
-Backup	백업
+No Backup	백업 없음
+Backup of {}	{}의 백업
 Place	장소
-There is no backup yet.	아직 백업이 없습니다.
 While Playing	플레이 중
 By Hand	수동
 Before an Import	가져오기 전
@@ -410,13 +432,13 @@ Restore	복원
 Back Up Now	지금 백업
 All saves are backed up.	모든 저장 데이터를 백업했습니다.
 There are no saves yet.	아직 저장 데이터가 없습니다.
-The backup is back. What it replaced was backed up.	백업을 복원했습니다. 대체된 저장 데이터도 백업했습니다.
-The backup can't be put back. {}	백업을 복원할 수 없습니다. {}
+Restored the backup of {}.	{}의 백업을 복원했습니다.
+The backup can't be put back. Nothing was changed. {}	백업을 복원할 수 없어 바꾸지 않았습니다. {}
 Import these saves? The ones they replace are backed up first.	이 저장 데이터를 가져오시겠습니까? 대체될 저장 데이터는 먼저 백업합니다.
 Import	가져오기
-One save was imported.	저장 데이터 1개를 가져왔습니다.
-{} saves were imported.	저장 데이터 {}개를 가져왔습니다.
-Not all saves could be imported. {}	일부 저장 데이터 가져오기 실패. {}
+{} is imported.	{}을(를) 가져왔습니다.
+{} saves are imported.	저장 데이터 {}개를 가져왔습니다.
+The save can't be imported. {}	저장 데이터를 가져올 수 없습니다. {}
 The game is running.	게임이 실행 중입니다.
 The launcher can't open its window. {}	런처 창을 열 수 없습니다. {}
 The game didn't end properly last time. Safe Mode may help.	지난번에 게임이 비정상 종료되었습니다. 안전 모드를 써 보십시오.
@@ -434,8 +456,8 @@ Remove the port from this PC? The game's files stay.	이 PC에서 이식판을 �
 Delete saves too	저장도 삭제
 The port is removed.	이식판을 제거했습니다.
 The port is removed. Delete what is left by hand. {}	이식판을 제거했습니다. 남은 것은 직접 지우십시오. {}
-The settings and saves of the earlier version are here.	이전 버전의 설정과 저장 데이터를 이어받았습니다.
-Not all of the earlier version could be taken over. It is still there.	이전 버전의 일부를 이어받지 못했습니다. 이전 버전은 그대로 남아 있습니다.
+Settings and saves came along from {}.	{}에서 설정과 저장 데이터를 옮겨 왔습니다.
+Settings and saves didn't all come along. {}	일부 설정과 저장 데이터를 옮기지 못했습니다. {}
 Version {} is out.	버전 {} 출시됨.
 Downloading version {}, {} %	버전 {} 다운로드 중, {} %
 Installing...	설치하는 중...
@@ -445,8 +467,4 @@ The new version didn't start. The old one is back.	새 버전이 시작되지 �
 Close the game first.	먼저 게임을 종료하십시오.
 The download stopped. {}	다운로드가 중단되었습니다. {}
 The download isn't right. Nothing was changed.	다운로드가 올바르지 않아 바꾸지 않았습니다.
-The download is damaged. Nothing was changed.	다운로드가 손상되어 바꾸지 않았습니다.
-The download holds another version. Nothing was changed.	다운로드에 다른 버전이 들어 있어 바꾸지 않았습니다.
 The disk can't take the update. {}	디스크에 업데이트 쓰기 실패. {}
-The folder can't be written to. {}	폴더에 쓸 수 없습니다. {}
-{} can't be replaced. {}	{} 파일을 교체할 수 없습니다. {}

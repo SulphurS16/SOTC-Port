@@ -1,27 +1,27 @@
 # The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
 # Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# What another port says too is worded as there, in every language it has (its crates/config/src/words).
 # Pages
+PC Settings	إعدادات الكمبيوتر
 Display	العرض
 Graphics	الرسومات
 Image	الصورة
 Effects	المؤثرات
 Controls	أدوات التحكم
-Keyboard and Mouse	لوحة المفاتيح والماوس
 Controller	وحدة التحكم
 Keys and Buttons	المفاتيح والأزرار
 General	عام
 Saves	ملفات الحفظ
-Achievements	الإنجازات
+Trophies	الجوائز
 Game	اللعبة
 Frame rate, resolution, screen and window.	سرعة الإطارات والدقة والشاشة والنافذة.
-Quality, detail, shadows and the camera.	الجودة والتفاصيل والظلال والكاميرا.
-Anti-aliasing, upscaling, HDR, HUD and menus.	تنعيم الحواف ورفع الدقة وHDR وشاشة العرض الرأسية والقوائم.
+Quality, ray tracing and the camera.	الجودة وتتبع الأشعة والكاميرا.
+Anti-aliasing, upscaling, HUD and menus.	تنعيم الحواف ورفع الدقة وشاشة العرض الرأسية والقوائم.
 Blur, glow and other effects.	التشتت والتوهج ومؤثرات أخرى.
-The mouse, and a key for each action.	الماوس، ومفتاح لكل إجراء.
-Vibration, sticks, and a button for each action.	الاهتزاز وعصي التحكم، وزر لكل إجراء.
-Sound, logos and the performance overlay.	الصوت والشعارات ومؤشرات الأداء.
-The save folder, backups and import.	مجلد الحفظ والنسخ الاحتياطية والاستيراد.
-The trophies you have and those to come.	الجوائز التي ربحتها والتي لم تربحها بعد.
+Mouse, button prompts, keys and buttons.	الماوس ورموز الأزرار والمفاتيح والأزرار.
+Sound, logos and more.	الصوت والشعارات والمزيد.
+Save folder, backups and PS4 saves.	مجلد الحفظ والنسخ الاحتياطية وملفات حفظ PS4.
+{} of {} trophies earned.	تم ربح {} من أصل {} جائزة.
 # Settings and what they are for
 Frame Rate Limit	حد سرعة الإطارات
 The most frames per second.	أقصى عدد للإطارات في الثانية.
@@ -37,36 +37,39 @@ Aspect Ratio	نسبة العرض إلى الارتفاع
 The shape of the picture.	شكل الصورة.
 Window Mode	وضع النافذة
 Alt+Enter switches between a window and the whole screen.	يبدل Alt+Enter بين النافذة وملء الشاشة.
-Monitor	الشاشة
-The screen the game is on.	الشاشة التي تظهر عليها اللعبة.
-Refresh Rate	معدل التحديث
-The screen's rate in fullscreen.	معدل تحديث الشاشة في وضع ملء الشاشة.
 Window Size	حجم النافذة
 The size of the window.	حجم نافذة اللعبة.
 Image Fit	ملاءمة الصورة
 How the picture fits a window of another shape.	كيف تظهر الصورة في نافذة ذات شكل مختلف.
+Monitor	الشاشة
+The screen the game is on.	الشاشة التي تظهر عليها اللعبة.
+Refresh Rate	معدل التحديث
+The screen's rate in fullscreen.	معدل تحديث الشاشة في وضع ملء الشاشة.
+Performance Overlay	مؤشرات الأداء
+Shows the frame rate and more in the corner.	تعرض سرعة الإطارات وغيرها في زاوية الشاشة.
 Quality Preset	إعداد الجودة المسبق
-Sets detail, shadows, foliage and filtering together.	يضبط التفاصيل والظلال والنباتات والتصفية معا.
-Detail Distance	مسافة التفاصيل
-How far away models keep their detail.	إلى أي مسافة تحتفظ المجسمات بتفاصيلها.
-Shadow Distance	مسافة الظلال
-How far away the sun's shadows reach.	إلى أي مسافة تصل ظلال الشمس.
-Shadow Quality	جودة الظلال
-How sharp the sun's shadows are.	مدى وضوح ظلال الشمس.
-Ray-Traced Shadows	ظلال بتتبع الأشعة
-Exact shadows of the sun, near and far. Needs a card with ray tracing.	ظلال دقيقة للشمس من قريب ومن بعيد. يتطلب بطاقة تدعم تتبع الأشعة.
-Ray-Traced Occlusion	تظليل محيطي بتتبع الأشعة
-True shading where things meet. Needs a card with ray tracing.	تظليل واقعي عند التقاء الأشياء. يتطلب بطاقة تدعم تتبع الأشعة.
-Foliage Distance	مسافة النباتات
-How far away grass and small plants grow.	إلى أي مسافة يظهر العشب والنباتات الصغيرة.
+Sets filtering, shadows and detail together.	يضبط التصفية والظلال والتفاصيل معا.
 Texture Filtering	تصفية الأنسجة
 Keeps textures sharp at an angle.	تحافظ على وضوح الأنسجة عند رؤيتها بزاوية مائلة.
 Texture Memory	ذاكرة الأنسجة
 How much video memory textures may use.	مقدار ذاكرة الفيديو الذي يمكن للأنسجة استخدامه.
+Shadow Quality	جودة الظلال
+How sharp shadows are.	مدى وضوح الظلال.
+Shadow Distance	مسافة الظلال
+How far shadows reach.	إلى أي مسافة تصل الظلال.
+Detail Distance	مسافة التفاصيل
+How far away models keep their detail.	إلى أي مسافة تحتفظ المجسمات بتفاصيلها.
+Foliage Distance	مسافة النباتات
+How far away grass and small plants grow.	إلى أي مسافة يظهر العشب والنباتات الصغيرة.
+Ray-Traced AO	تظليل محيطي بتتبع الأشعة
+Truer shading in corners.	تظليل أكثر واقعية في الزوايا.
+Ray-Traced Shadows	ظلال بتتبع الأشعة
+Truer shadows of the sun.	ظلال أكثر واقعية للشمس.
+This graphics card has no ray tracing.	لا تدعم بطاقة الرسومات هذه تتبع الأشعة.
 Field of View	مجال الرؤية
 How much you see at once.	مقدار ما تراه في آن واحد.
 Camera Distance	مسافة الكاميرا
-How far the camera stays behind Wander.	مدى ابتعاد الكاميرا خلف واندر.
+How far the camera stays behind you.	مدى ابتعاد الكاميرا خلفك.
 Anti-Aliasing	تنعيم الحواف
 Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	يجعل الحواف أكثر نعومة. كما ترفع DLSS وFSR وXeSS الدقة عند خفض مقياس دقة العرض.
 Render Scale	مقياس دقة العرض
@@ -112,27 +115,32 @@ Moving the mouse forward looks down.	تحريك الماوس إلى الأمام
 Mouse in Menus	الماوس في القوائم
 Left click selects. Right click goes back.	النقر بالزر الأيسر للاختيار. النقر بالزر الأيمن للعودة.
 Button Prompts	رموز الأزرار
-The buttons the menus show. Automatic follows the last device used.	الأزرار المعروضة في القوائم. الوضع التلقائي يتبع آخر جهاز مستخدم.
+The buttons the game shows. Automatic follows the last device used.	الأزرار التي تعرضها اللعبة. الوضع التلقائي يتبع آخر جهاز مستخدم.
 Vibration	الاهتزاز
 How strongly the controller vibrates.	شدة اهتزاز وحدة التحكم.
 Stick Dead Zone	المنطقة الميتة للعصا
 How far a worn stick may rest from its middle.	مقدار الانحراف المسموح به لعصا بالية عن منتصفها.
+Rebind Keys	تغيير المفاتيح
+Choose an action, then press its new key or mouse button.	اختر إجراء ثم اضغط على مفتاحه الجديد أو زر الماوس الجديد.
+Rebind Controller	تغيير أزرار وحدة التحكم
+Choose an action, then press its new controller button.	اختر إجراء ثم اضغط على زره الجديد في وحدة التحكم.
+Reset Bindings	إعادة ضبط التعيينات
+Puts all keys and mouse buttons back to default.	يعيد كل المفاتيح وأزرار الماوس إلى الوضع الافتراضي.
+Puts all controller buttons back to default.	يعيد كل أزرار وحدة التحكم إلى الوضع الافتراضي.
 Speaker Setup	إعداد مكبر الصوت
 Automatic follows the audio device.	الوضع التلقائي يتبع جهاز الصوت.
 Audio Device	جهاز الصوت
 The device that plays the sound.	الجهاز الذي يشغل الصوت.
 Volume	مستوى الصوت
-How loud the whole game is.	مستوى صوت اللعبة بأكملها.
+How loud the game is.	مستوى صوت اللعبة.
 Mute in Background	كتم الصوت في الخلفية
 Mutes the game while another window is in front.	يكتم صوت اللعبة عندما تكون نافذة أخرى في المقدمة.
 Pause in Background	الإيقاف المؤقت في الخلفية
 Pauses the game while another window is in front.	يوقف اللعبة مؤقتا عندما تكون نافذة أخرى في المقدمة.
 Skip Intro Logos	تخطي شعارات البداية
 Starts at the title screen.	تبدأ اللعبة من شاشة العنوان.
-Performance Overlay	مؤشرات الأداء
-Shows the frame rate and more in the corner.	تعرض سرعة الإطارات وغيرها في زاوية الشاشة.
 Save Backups	النسخ الاحتياطي لملفات الحفظ
-Keeps copies of your saves.	يحتفظ بنسخ من ملفات الحفظ.
+How many backups to keep.	عدد النسخ الاحتياطية التي يتم الاحتفاظ بها.
 Hidden Trophies	الجوائز المخفية
 Shows the names of hidden trophies.	عرض أسماء الجوائز المخفية.
 # What they can be set to
@@ -141,11 +149,13 @@ Off	إيقاف التشغيل
 Fast	سريعة
 Low	منخفضة
 High	عالية
-Ultra	فائقة
+Max	قصوى
+Same	مثل الأفقية
 Custom	مخصصة
 Custom...	قيمة مخصصة...
 {} (Custom)	{} (قيمة مخصصة)
 Automatic	تلقائي
+Automatic ({})	تلقائي ({})
 Unlimited	بلا حد
 Display ({})	الشاشة ({})
 Windowed	نافذة
@@ -172,7 +182,6 @@ Stereo	ستيريو
 {} Surround	صوت محيطي {}
 Enter a number from 20 to 1000.	أدخل رقما من 20 إلى 1000.
 # Actions, keys and buttons
-Action	الإجراء
 Move Forward	التحرك للأمام
 Move Back	التحرك للخلف
 Move Left	التحرك لليسار
@@ -186,6 +195,8 @@ Call and Ride Agro	نداء أجرو وركوبه
 Roll, Back	اللف، العودة
 Focus Camera	تركيز الكاميرا
 Look at Colossus	النظر إلى العملاق
+Right Stick (Press)	العصا اليمنى (ضغط)
+Left Stick (Press)	العصا اليسرى (ضغط)
 Put Weapon Away	إلغاء التسلح
 D-pad Up	زر الاتجاه لأعلى
 D-pad Down	زر الاتجاه لأسفل
@@ -198,18 +209,17 @@ Camera Down	الكاميرا لأسفل
 Camera Left	الكاميرا لليسار
 Camera Right	الكاميرا لليمين
 Pause, Back	الإيقاف المؤقت، العودة
-Pause	الإيقاف المؤقت
+Pause Menu	قائمة الإيقاف المؤقت
 World Map	خريطة العالم
 Photo Mode	وضع الصورة
 Free Camera	الكاميرا الحرة
 Screenshot	لقطة شاشة
-None	لا شيء
-Press a key...	اضغط على مفتاح...
-Press a button...	اضغط على زر...
+Press a key	اضغط على مفتاح
+Press a button	اضغط على زر
 Left or right, then the new key. Escape keeps the old one.	اختر اليسار أو اليمين ثم اضغط على المفتاح الجديد. يحتفظ Escape بالمفتاح القديم.
 Left or right, then the new button. Waiting keeps the old one.	اختر اليسار أو اليمين ثم اضغط على الزر الجديد. الانتظار يحتفظ بالزر القديم.
-Press the new key for {}. Escape keeps the old one.	اضغط على المفتاح الجديد للإجراء "{}". يحتفظ Escape بالمفتاح القديم.
-Press the new button for {}. Escape keeps the old one.	اضغط على الزر الجديد للإجراء "{}". يحتفظ Escape بالزر القديم.
+Press the new key for {}. Escape keeps {}.	اضغط على المفتاح الجديد للإجراء "{}". يبقي Escape على {}.
+Press the new button for {}. Escape keeps {}.	اضغط على الزر الجديد للإجراء "{}". يبقي Escape على {}.
 All keys and buttons are back to default.	تمت إعادة كل المفاتيح والأزرار إلى الوضع الافتراضي.
 Left Mouse Button	زر الماوس الأيسر
 Right Mouse Button	زر الماوس الأيمن
@@ -231,6 +241,7 @@ Right Arrow	السهم لليمين
 Space	مسافة
 Enter	Enter
 Backspace	Backspace
+Esc	Esc
 Insert	Insert
 Delete	Delete
 Home	Home
@@ -239,10 +250,10 @@ Page Up	Page Up
 Page Down	Page Down
 Caps Lock	Caps Lock
 Num Lock	Num Lock
+Scroll Lock	Scroll Lock
 Print Screen	Print Screen
+Menu Key	مفتاح القائمة
 Numpad {}	لوحة الأرقام {}
-Left Stick Click	ضغط العصا اليسرى
-Right Stick Click	ضغط العصا اليمنى
 Cross	زر أكس
 Circle	زر دائرة
 Square	زر مربع
@@ -251,8 +262,8 @@ Touchpad	لوحة اللمس
 Microphone	الميكروفون
 Share	مشاركة
 # Saves
-Choose Save Folder	اختيار مجلد الحفظ
-The folder your saves are kept in.	المجلد الذي توجد فيه ملفات الحفظ.
+Save Folder	مجلد الحفظ
+Where saves are kept.	المكان الذي توجد فيه ملفات الحفظ.
 Open Save Folder	فتح مجلد الحفظ
 Shows your saves.	يعرض ملفات الحفظ.
 Open Backup Folder	فتح مجلد النسخ الاحتياطية
@@ -270,24 +281,25 @@ The saves can't be copied there. {}	يتعذر نسخ ملفات الحفظ إل
 The saves can't be copied.	يتعذر نسخ ملفات الحفظ.
 One save is imported at the next start.	سيتم استيراد ملف حفظ واحد عند التشغيل التالي.
 {} saves are imported at the next start.	سيتم استيراد {} من ملفات الحفظ عند التشغيل التالي.
-There is no save in that folder.	لا يوجد ملف حفظ في ذلك المجلد.
+There is no PS4 save in that folder.	لا يوجد ملف حفظ PS4 في ذلك المجلد.
 There are too many folders in there. Choose one nearer to the saves.	يحتوي المجلد على عدد كبير جدا من المجلدات. اختر مجلدا أقرب إلى ملفات الحفظ.
 {} holds a save of another game.	يحتوي المجلد {} على ملف حفظ من لعبة أخرى.
 {} is still encrypted. The port needs decrypted saves.	لا يزال الملف {} مشفرا. تحتاج نسخة الكمبيوتر إلى ملفات حفظ مفكوكة التشفير.
-There is no saved data.	لا توجد بيانات محفوظة.
+There is no save.	لا يوجد ملف حفظ.
 Save the game?	هل تريد حفظ اللعبة؟
 Load this save?	هل تريد تحميل ملف الحفظ هذا؟
-Overwrite this save?	هل تريد الكتابة فوق ملف الحفظ هذا؟
-There is no room on the disk for the save.	لا توجد مساحة كافية على القرص لملف الحفظ.
-The save is damaged.	ملف الحفظ تالف.
+Write over this save?	هل تريد الكتابة فوق ملف الحفظ هذا؟
+The disk is too full to save.	القرص ممتلئ ولا يمكن الحفظ.
+This save is damaged.	ملف الحفظ هذا تالف.
 Saved.	تم الحفظ.
 Loaded.	تم التحميل.
 The damaged save was deleted.	تم حذف ملف الحفظ التالف.
 The save was damaged. A new one was made.	كان ملف الحفظ تالفا. تم إنشاء ملف جديد.
 The save is damaged. Restore its backup?	ملف الحفظ تالف. هل تريد استعادة نسخته الاحتياطية؟
 There are too many saves.	يوجد عدد كبير جدا من ملفات الحفظ.
-The save can't be used.	لا يمكن استخدام ملف الحفظ.
-# Achievements
+Something is wrong with the saves.	توجد مشكلة في ملفات الحفظ.
+Something went wrong, error {}.	حدث خطأ ما، رمزه {}.
+# Trophies
 Trophy Key	مفتاح الجوائز
 Saved	محفوظ
 Clear	مسح
@@ -329,9 +341,9 @@ Keys	المفاتيح
 The keys can't be saved now.	يتعذر حفظ المفاتيح الآن.
 This is another version of the game.	هذا إصدار آخر من اللعبة.
 Some PC settings may not work.	قد لا تعمل بعض إعدادات نسخة الكمبيوتر.
-Something went wrong, error {}.	حدث خطأ ما، رمزه {}.
 # Starting, and how the game ended
 Choose the folder of the game.	اختر مجلد اللعبة.
+There is no game in that folder.	لا توجد لعبة في ذلك المجلد.
 The game didn't end properly last time.	لم تنته اللعبة بشكل صحيح في المرة السابقة.
 Start once with default settings?	هل تريد التشغيل مرة واحدة بالإعدادات الافتراضية؟
 The game was ended from outside.	تم إنهاء اللعبة من خارجها.
@@ -340,68 +352,78 @@ The graphics card stopped answering. A current driver may help.	توقفت بط�
 The game is already running.	اللعبة قيد التشغيل بالفعل.
 The game's files weren't found.	لم يتم العثور على ملفات اللعبة.
 The game's files aren't right.	ملفات اللعبة غير صحيحة.
-The port doesn't know this version's program. It needs the update 1.01.	لا تعرف نسخة الكمبيوتر برنامج هذا الإصدار. تحتاج إلى التحديث 1.01.
-The game couldn't start. A current graphics driver may help.	تعذر بدء اللعبة. قد يفيد تحديث برنامج تشغيل الرسومات.
+The port needs Shadow of the Colossus with update 1.01.	تحتاج نسخة الكمبيوتر إلى لعبة Shadow of the Colossus مع التحديث 1.01.
+The game needs Vulkan 1.3. A current graphics driver may help.	تحتاج اللعبة إلى Vulkan 1.3. قد يفيد تحديث برنامج تشغيل الرسومات.
 The port can't write to its folder. The disk may be full.	لا تستطيع نسخة الكمبيوتر الكتابة في مجلدها. قد يكون القرص ممتلئا.
 Another program is in the way of the game. Close overlays and try again.	برنامج آخر يعيق اللعبة. أغلق البرامج التي تظهر فوق اللعبة وحاول مرة أخرى.
 This PC's processor is too old for the game.	معالج هذا الكمبيوتر قديم جدا بالنسبة إلى اللعبة.
 The PC ran out of memory. Close other programs and try again.	نفدت ذاكرة الكمبيوتر. أغلق البرامج الأخرى وحاول مرة أخرى.
-The game couldn't start. The logs show why.	تعذر بدء اللعبة. السجلات توضح السبب.
-The game stopped because of a fault.	توقفت اللعبة بسبب خطأ.
+The port doesn't know this release's program yet. Please report it.	لا تعرف نسخة الكمبيوتر برنامج هذا الإصدار بعد. يرجى الإبلاغ عنه.
+The game couldn't start. The logs show what happened.	تعذر بدء اللعبة. السجلات توضح ما حدث.
+The game stopped because of a fault. The logs show what happened.	توقفت اللعبة بسبب خطأ. السجلات توضح ما حدث.
+The game crashed. The logs show what happened.	تعطلت اللعبة. السجلات توضح ما حدث.
 # The game's files
 The game's files are fine.	ملفات اللعبة سليمة.
-The game's files are complete and undamaged.	ملفات اللعبة كاملة وسليمة.
-There is no game in that folder.	لا توجد لعبة في ذلك المجلد.
-This is version {}. The port needs 1.01.	هذا هو الإصدار {}. تحتاج نسخة الكمبيوتر إلى الإصدار 1.01.
-The update 1.01 is missing. It goes beside the game, in a folder named {}.	التحديث 1.01 مفقود. مكانه بجانب اللعبة في مجلد اسمه {}.
-This is {} ({}), another game.	هذه {} ({})، لعبة أخرى.
+Every file is undamaged.	كل الملفات سليمة.
+Choose the folder that holds the game and its update.	اختر المجلد الذي يحتوي على اللعبة وتحديثها.
+The game isn't in this folder.	اللعبة غير موجودة في هذا المجلد.
+The update {} is missing. It goes in a folder named {}.	التحديث {} مفقود. مكانه في مجلد اسمه {}.
+The update is version {}. The port needs {}.	إصدار التحديث هو {}. تحتاج نسخة الكمبيوتر إلى {}.
+It holds {}. The port needs Shadow of the Colossus.	يحتوي على {}. تحتاج نسخة الكمبيوتر إلى Shadow of the Colossus.
 {} is untested but should play.	لم يُختبر {} لكن يُفترض أن يعمل.
-The program of {} is new to the port and may not start.	برنامج {} جديد على نسخة الكمبيوتر وقد لا يعمل.
 DLC found. {}	تم العثور على محتوى إضافي. {}
 {} is missing.	الملف {} مفقود.
 {} is missing. Trophies have no pictures without it.	الملف {} مفقود. لن تظهر صور الجوائز بدونه.
-{} is damaged. Copy it again.	الملف {} تالف. انسخه مرة أخرى.
+{} is damaged.	الملف {} تالف.
+{} files are missing.	عدد الملفات المفقودة {}.
+{} files are damaged.	عدد الملفات التالفة {}.
+All of them are in the logs.	كلها مذكورة في السجلات.
 {} is still encrypted. The port needs decrypted files.	لا يزال الملف {} مشفرا. تحتاج نسخة الكمبيوتر إلى ملفات مفكوكة التشفير.
+{} was changed. The port needs the original file.	تم تغيير الملف {}. تحتاج نسخة الكمبيوتر إلى الملف الأصلي.
 {} is from another version, or was changed.	الملف {} من إصدار آخر أو تم تغييره.
 # The launcher
 Play	ابدأ اللعب
-Reset settings	إعادة ضبط الإعدادات
-Open logs	فتح السجلات
+Reset Settings...	إعادة ضبط الإعدادات...
+Open Logs	فتح السجلات
 Uninstall	إلغاء التثبيت
+Uninstall...	إلغاء التثبيت...
 Update	تحديث
 Undo Update	التراجع عن التحديث
 Join the Discord	انضم إلى Discord
 Game Folder	مجلد اللعبة
 Choose...	اختيار...
 Open	فتح
-Choose the folder with your own copy of the game, decrypted, with its update 1.01.	اختر المجلد الذي يحتوي على نسختك الخاصة من اللعبة، مفكوكة التشفير، مع التحديث 1.01.
-Check Every File	فحص كل الملفات
+Check Files	فحص الملفات
+Stop	إيقاف
 Checking the game's files, {} %	جار فحص ملفات اللعبة، {} %
 The game is in the folder of an older version.	اللعبة موجودة في مجلد إصدار أقدم.
 Move It Here	نقلها إلى هنا
 The game can't be moved. {}	يتعذر نقل اللعبة. {}
 Safe Mode	الوضع الآمن
-Starts once with default settings.	يشغل اللعبة مرة واحدة بالإعدادات الافتراضية.
+Starts once in a window with default settings.	يشغل اللعبة مرة واحدة في نافذة بالإعدادات الافتراضية.
 Check for Updates	التحقق من وجود تحديثات
 Looks for a new version at every start.	يبحث عن إصدار جديد عند كل تشغيل.
 Desktop Shortcut	اختصار على سطح المكتب
 Start Menu Shortcut	اختصار في قائمة ابدأ
 Menu Entry	اختصار في قائمة التطبيقات
-There is no place for it here.	لا يوجد مكان للاختصار هنا.
-Finding the settings that suit this PC...	جار البحث عن الإعدادات المناسبة لهذا الكمبيوتر...
-The settings suit this PC.	الإعدادات مناسبة لهذا الكمبيوتر.
-The settings can't be read. {}	تتعذر قراءة الإعدادات. {}
+The shortcut can't be changed. {}	يتعذر تغيير الاختصار. {}
+Choosing settings for this PC...	جار اختيار الإعدادات لهذا الكمبيوتر...
+Settings are chosen for {}.	تم اختيار الإعدادات لبطاقة {}.
+Preparing for your graphics card, {} %	جار التجهيز لبطاقة الرسومات، {} %
+Play now? The game may stutter until your graphics card is prepared.	هل تريد اللعب الآن؟ قد تتقطع اللعبة حتى يكتمل تجهيز بطاقة الرسومات.
+Wait	انتظار
+Play Now	ابدأ اللعب الآن
+The game starts when your graphics card is prepared, {} %	تبدأ اللعبة عند اكتمال تجهيز بطاقة الرسومات، {} %
 The settings can't be read now.	تتعذر قراءة الإعدادات الآن.
 The settings can't be written. {}	يتعذر حفظ الإعدادات. {}
-Put all settings and keys back to default?	هل تريد إعادة كل الإعدادات والمفاتيح إلى الوضع الافتراضي؟
+Put all settings back to default?	هل تريد إعادة كل الإعدادات إلى الوضع الافتراضي؟
 All settings are back to default.	تمت إعادة كل الإعدادات إلى الوضع الافتراضي.
 Reset	إعادة الضبط
 Cancel	إلغاء
-Save Folder	مجلد الحفظ
 Default	الافتراضي
-Backup	النسخة الاحتياطية
+No Backup	لا توجد نسخة احتياطية
+Backup of {}	نسخة احتياطية بتاريخ {}
 Place	المكان
-There is no backup yet.	لا توجد نسخة احتياطية بعد.
 While Playing	أثناء اللعب
 By Hand	يدويا
 Before an Import	قبل الاستيراد
@@ -410,13 +432,13 @@ Restore	استعادة
 Back Up Now	نسخ احتياطي الآن
 All saves are backed up.	تم نسخ كل ملفات الحفظ احتياطيا.
 There are no saves yet.	لا توجد ملفات حفظ بعد.
-The backup is back. What it replaced was backed up.	تمت استعادة النسخة الاحتياطية. تم نسخ ما حلت محله احتياطيا.
-The backup can't be put back. {}	فشلت استعادة النسخة الاحتياطية. {}
+Restored the backup of {}.	تمت استعادة النسخة الاحتياطية بتاريخ {}.
+The backup can't be put back. Nothing was changed. {}	تعذرت استعادة النسخة الاحتياطية. لم يتم تغيير أي شيء. {}
 Import these saves? The ones they replace are backed up first.	هل تريد استيراد ملفات الحفظ هذه؟ سيتم أولا نسخ الملفات التي ستحل محلها احتياطيا.
 Import	استيراد
-One save was imported.	تم استيراد ملف حفظ واحد.
-{} saves were imported.	تم استيراد {} من ملفات الحفظ.
-Not all saves could be imported. {}	تعذر استيراد بعض ملفات الحفظ. {}
+{} is imported.	تم استيراد {}.
+{} saves are imported.	تم استيراد {} من ملفات الحفظ.
+The save can't be imported. {}	يتعذر استيراد ملف الحفظ. {}
 The game is running.	اللعبة قيد التشغيل.
 The launcher can't open its window. {}	يتعذر فتح نافذة مشغل اللعبة. {}
 The game didn't end properly last time. Safe Mode may help.	لم تنته اللعبة بشكل صحيح في المرة السابقة. قد يفيد الوضع الآمن.
@@ -434,8 +456,8 @@ Remove the port from this PC? The game's files stay.	هل تريد إزالة ن
 Delete saves too	حذف ملفات الحفظ أيضا
 The port is removed.	تمت إزالة نسخة الكمبيوتر.
 The port is removed. Delete what is left by hand. {}	تمت الإزالة. احذف الباقي يدويا. {}
-The settings and saves of the earlier version are here.	تم نقل إعدادات الإصدار السابق وملفات حفظه إلى هنا.
-Not all of the earlier version could be taken over. It is still there.	تعذر نقل كل محتويات الإصدار السابق. لا يزال موجودا في مكانه.
+Settings and saves came along from {}.	تم نقل الإعدادات وملفات الحفظ من {}.
+Settings and saves didn't all come along. {}	لم يتم نقل كل الإعدادات وملفات الحفظ. {}
 Version {} is out.	الإصدار {} متاح الآن.
 Downloading version {}, {} %	جار تنزيل الإصدار {}، {} %
 Installing...	جار التثبيت...
@@ -445,8 +467,4 @@ The new version didn't start. The old one is back.	لم يعمل الإصدار 
 Close the game first.	أغلق اللعبة أولا.
 The download stopped. {}	توقف التنزيل. {}
 The download isn't right. Nothing was changed.	الملف الذي تم تنزيله غير صحيح. لم يتم تغيير أي شيء.
-The download is damaged. Nothing was changed.	الملف الذي تم تنزيله تالف. لم يتم تغيير أي شيء.
-The download holds another version. Nothing was changed.	الملف الذي تم تنزيله من إصدار آخر. لم يتم تغيير أي شيء.
 The disk can't take the update. {}	يتعذر حفظ التحديث على القرص. {}
-The folder can't be written to. {}	تتعذر الكتابة في المجلد. {}
-{} can't be replaced. {}	يتعذر استبدال الملف {}. {}

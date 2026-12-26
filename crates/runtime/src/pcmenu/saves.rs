@@ -1,8 +1,8 @@
 //! The PC menu's Saves page: the save folder chosen (the saves copied along),
 //! the folders opened in Explorer, and saves imported -- decrypted PS4 saves
 //! or the port's own backups -- put in place at the next start (the title
-//! holds its profile from its start on). Automatic backups are a setting
-//! (`savedata::set_auto_backups`).
+//! holds its profile from its start on). How many backups are kept is a
+//! setting (`savedata::set_backups`).
 //!
 //! The system's folder dialog runs on the game window's thread, owned by the
 //! window (`window::run_on_window`): modal there, and the window keeps its
@@ -176,7 +176,7 @@ fn import_from(hwnd: isize, src: &Path) {
     let (found, notes) = sotc_config::saves::find(src);
     if found.is_empty() {
         crate::info!("PC menu: no save to import in {}: {}", src.display(), notes.join(" "));
-        return tell(hwnd, notes.first().map_or("There is no save in that folder.", String::as_str));
+        return tell(hwnd, notes.first().map_or("There is no PS4 save in that folder.", String::as_str));
     }
     let pending = savedata::pending_import_dir();
     let mut staged = Vec::new();

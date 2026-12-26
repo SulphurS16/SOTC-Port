@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn a_late_one_stays_alone() {
         let mut m = Moments::new();
-        (0..100).for_each(|_| drop(m.turn(Duration::from_millis(5), STEP)));
+        (0..100).for_each(|_| _ = m.turn(Duration::from_millis(5), STEP));
         assert_eq!(m.turn(Duration::from_millis(12), STEP), Duration::from_millis(12));
         assert!(m.turn(Duration::from_millis(5), STEP) < Duration::from_micros(5_700));
         // (Something was loaded.)

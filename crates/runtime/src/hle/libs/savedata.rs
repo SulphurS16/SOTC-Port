@@ -23,16 +23,16 @@ const MOUNT_CREATE2: u32 = 32;
 /// The saves folder and the backups folder (the PC menu can move them).
 static ROOT: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(None);
 static BACKUPS: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(None);
-/// Timestamped backups of the saves the title writes (settings.txt
-/// `save_backups`; the PC menu switches it).
-static AUTO_BACKUPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// How many timestamped backups of the saves the title writes are kept, 0:
+/// none are made (settings.txt `save_backups`; the PC menu changes it).
+static BACKUPS_KEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(sotc_config::saves::KEEP);
 
 pub fn root() -> PathBuf {
     if let Some(r) = ROOT.read().clone() {
         return r;
     }
     // (Before `init`: the PC menu, built first, reads the trophy record for
-    // its achievements page -- the configured folder.)
+    // its page of trophies -- the configured folder.)
     sotc_config::paths::Paths::current().save_dirs(crate::config::settings().save_dir.as_deref()).0
 }
 
@@ -47,8 +47,11 @@ pub fn set_root(root: PathBuf, backups: PathBuf) {
     *BACKUPS.write() = Some(backups);
 }
 
-pub fn set_auto_backups(on: bool) {
-    AUTO_BACKUPS.store(on, std::sync::atomic::Ordering::Relaxed);
+pub fn set_backups(kept: u32) {
+    BACKUPS_KEPT.store(kept, std::sync::atomic::Ordering::Relaxed);
+}
+fn backups_kept() -> usize {
+    BACKUPS_KEPT.load(std::sync::atomic::Ordering::Relaxed) as usize
 }
 static MOUNTS: Mutex<[Option<PathBuf>; 16]> = Mutex::new([const { None }; 16]);
 /// Capacity (32 KiB blocks) of each mounted save: the blocks it was created
@@ -73,7 +76,7 @@ pub fn init(root: PathBuf, backups: PathBuf) {
     crate::info!("saves in {}, backups in {}", root.display(), backups.display());
     *ROOT.write() = Some(root);
     *BACKUPS.write() = Some(backups);
-    AUTO_BACKUPS.store(crate::config::settings().save_backups, std::sync::atomic::Ordering::Relaxed);
+    set_backups(crate::config::settings().save_backups);
     apply_imports();
 }
 
@@ -122,9 +125,10 @@ fn apply_imports() {
 
 /// Copies a save directory the title has just written (unmounted) into
 /// `<backups>/<UTC stamp>/<dir>` -- at most one copy of each directory per
-/// `BACKUP_EVERY`, the newest `sotc_config::saves::KEEP` stamps kept.
+/// `BACKUP_EVERY`, the newest stamps kept, as many as the player wants.
 fn backup_written_dir(dir: &std::path::Path) {
-    if !AUTO_BACKUPS.load(std::sync::atomic::Ordering::Relaxed) {
+    let kept = backups_kept();
+    if kept == 0 {
         return;
     }
     let (Some(bdir), Some(name)) = (backups_root(), dir.file_name().map(|n| n.to_os_string())) else { return };
@@ -141,7 +145,7 @@ fn backup_written_dir(dir: &std::path::Path) {
     let dst = bdir.join(&stamp).join(&name);
     match copy_tree(dir, &dst) {
         Ok(()) => {
-            sotc_config::saves::prune(&bdir, sotc_config::saves::KEEP);
+            sotc_config::saves::prune(&bdir, kept);
             crate::info!("save backed up: {}", dst.display());
         }
         Err(e) => crate::warn!("save backup of {} failed: {e}", dir.display()),
@@ -306,13 +310,14 @@ fn sdmem_store(user: i32, data: &[u8]) -> std::io::Result<()> {
 /// Copies the save about to be replaced into the backups folder, unless the
 /// newest backup is recent.
 fn backup_before_write(mem: &std::path::Path) {
-    let Some(dir) = backups_root().filter(|_| AUTO_BACKUPS.load(std::sync::atomic::Ordering::Relaxed)) else { return };
+    let kept = backups_kept();
+    let Some(dir) = backups_root().filter(|_| kept > 0) else { return };
     let now = std::time::SystemTime::now();
     let recent = sotc_config::saves::newest_backup_time(&dir).and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age < BACKUP_EVERY);
     if recent {
         return;
     }
-    match sotc_config::saves::backup_memory(mem, &dir, &sotc_config::saves::utc_stamp(now)) {
+    match sotc_config::saves::backup_memory(mem, &dir, &sotc_config::saves::utc_stamp(now), kept) {
         Ok(d) => crate::info!("save-data memory: previous save backed up to {}", d.display()),
         Err(e) => crate::warn!("save-data memory: backup into {} failed: {e}", dir.display()),
     }

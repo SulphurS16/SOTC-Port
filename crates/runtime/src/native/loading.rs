@@ -75,8 +75,11 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Files opened, read, unpacked ahead, made into objects; microseconds each took in all, those of the engine's own unpacking apart; bytes unpacked.
 static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 fn count(i: usize, t: Instant) {
+    let us = t.elapsed().as_micros() as u64;
     COUNTS[i].fetch_add(1, Relaxed);
-    COUNTS[i + 1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    COUNTS[i + 1].fetch_add(us, Relaxed);
+    super::hitches::LOADED[0].fetch_add(1, Relaxed);
+    super::hitches::LOADED[1].fetch_add(us, Relaxed);
 }
 /// In words since the last time; None: nothing was loaded.
 pub fn status() -> Option<String> {

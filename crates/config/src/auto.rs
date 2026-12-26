@@ -1,6 +1,6 @@
 //! Settings chosen for the PC at the first start (no settings.txt yet): how fast the graphics card is (a short measurement, `hwprobe`) and what a frame of the game costs tell
 //! how large the picture can be drawn and how fine; the card's memory how large its textures. Estimates: one card is known (an RTX 4090), the others are told from it by one
-//! kind of work. The player changes any of them in the game's Settings > PC.
+//! kind of work. The player changes any of them in the game's Settings, PC Settings.
 
 /// What the runtime found (`hwprobe`).
 #[derive(Clone, Debug, Default)]

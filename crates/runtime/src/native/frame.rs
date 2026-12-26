@@ -476,6 +476,7 @@ fn count(shown: Duration) {
     let s = s.get_or_insert_with(|| Second { began: now, last: now, frames: vec![], shown: Duration::ZERO, counts: c, waited });
     s.frames.push((now - s.last).as_secs_f32() * 1e3);
     times((now - s.last).as_secs_f32() * 1e3);
+    super::hitches::frame((now - s.last).as_secs_f32() * 1e3);
     crate::overlay::frame((now - s.last).as_secs_f32() * 1e3);
     super::pool::tend((now - s.last).as_secs_f32() * 1e3);
     super::heat::tend();
@@ -511,6 +512,9 @@ fn count(shown: Duration) {
     let long: Vec<String> = f.iter().filter(|x| **x > 25.0).map(|x| format!("{x:.0}")).collect();
     if !long.is_empty() {
         crate::info!("native: {} frames over 25 ms: {}", long.len(), long[..long.len().min(24)].join(" "));
+    }
+    if let Some((n, ms)) = super::hitches::told() {
+        crate::info!("native: {n} frames much longer than those about them, {ms:.0} ms in all");
     }
     f.sort_by(f32::total_cmp);
     let at = |q: f32| f[((f.len() - 1) as f32 * q) as usize];

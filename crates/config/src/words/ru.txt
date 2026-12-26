@@ -1,30 +1,30 @@
 # The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
 # Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
+# What another port says too is worded as there, in every language it has (its crates/config/src/words).
 # Pages
+PC Settings	Настройки ПК
 Display	Экран
 Graphics	Графика
 Image	Картинка
 Effects	Эффекты
 Controls	Управление
-Keyboard and Mouse	Клавиатура и мышь
 Controller	Контроллер
 Keys and Buttons	Клавиши и кнопки
 General	Общие
 Saves	Сохранения
-Achievements	Достижения
+Trophies	Трофеи
 Game	Игра
 Frame rate, resolution, screen and window.	Частота кадров, разрешение, экран и окно.
-Quality, detail, shadows and the camera.	Качество, детализация, тени и камера.
-Anti-aliasing, upscaling, HDR, HUD and menus.	Сглаживание, апскейлинг, HDR, интерфейс и меню.
+Quality, ray tracing and the camera.	Качество, трассировка лучей и камера.
+Anti-aliasing, upscaling, HUD and menus.	Сглаживание, масштабирование, HUD и меню.
 Blur, glow and other effects.	Размытие, свечение и эффекты.
-The mouse, and a key for each action.	Мышь и клавиши для всех действий.
-Vibration, sticks, and a button for each action.	Вибрация, стики и кнопки для всех действий.
-Sound, logos and the performance overlay.	Звук, заставки и оверлей статистики.
-The save folder, backups and import.	Папка сохранений, копии и импорт.
-The trophies you have and those to come.	Полученные трофеи и те, что еще впереди.
+Mouse, button prompts, keys and buttons.	Мышь, подсказки кнопок, клавиши и кнопки.
+Sound, logos and more.	Звук, заставки и другое.
+Save folder, backups and PS4 saves.	Папка сохранений, копии и сохранения PS4.
+{} of {} trophies earned.	Получено трофеев {} из {}.
 # Settings and what they are for
 Frame Rate Limit	Предел частоты кадров
-The most frames per second.	Максимальное число кадров в секунду.
+The most frames per second.	Предел кадров в секунду.
 V-Sync	Вертикальная синхронизация
 Stops tearing. Off has the least delay.	Убирает разрывы кадра. В положении Выкл. задержка наименьшая.
 Low Latency	Низкая задержка
@@ -37,36 +37,39 @@ Aspect Ratio	Соотношение сторон
 The shape of the picture.	Соотношение ширины и высоты картинки.
 Window Mode	Режим окна
 Alt+Enter switches between a window and the whole screen.	Alt+Enter переключает окно и полный экран.
-Monitor	Монитор
-The screen the game is on.	Экран, на котором игра.
-Refresh Rate	Частота обновления
-The screen's rate in fullscreen.	Частота обновления экрана в полноэкранном режиме.
 Window Size	Размер окна
 The size of the window.	Размер окна игры.
 Image Fit	Подгонка изображения
 How the picture fits a window of another shape.	Картинка в окне другой формы.
+Monitor	Монитор
+The screen the game is on.	Экран, на котором игра.
+Refresh Rate	Частота обновления
+The screen's rate in fullscreen.	Частота обновления экрана в полноэкранном режиме.
+Performance Overlay	Оверлей статистики
+Shows the frame rate and more in the corner.	Показывает в углу частоту кадров и другое.
 Quality Preset	Общее качество
-Sets detail, shadows, foliage and filtering together.	Задает сразу детализацию, тени, растительность и фильтрацию.
-Detail Distance	Дальность детализации
-How far away models keep their detail.	На каком расстоянии модели сохраняют детали.
-Shadow Distance	Дальность теней
-How far away the sun's shadows reach.	Как далеко видны тени от солнца.
-Shadow Quality	Качество теней
-How sharp the sun's shadows are.	Четкость теней от солнца.
-Ray-Traced Shadows	Тени с трассировкой лучей
-Exact shadows of the sun, near and far. Needs a card with ray tracing.	Точные тени от солнца вблизи и вдали. Нужна видеокарта с трассировкой лучей.
-Ray-Traced Occlusion	Затенение с трассировкой лучей
-True shading where things meet. Needs a card with ray tracing.	Настоящее затенение там, где предметы соприкасаются. Нужна видеокарта с трассировкой лучей.
-Foliage Distance	Дальность растительности
-How far away grass and small plants grow.	Как далеко видны трава и мелкие растения.
+Sets filtering, shadows and detail together.	Задает сразу фильтрацию, тени и детализацию.
 Texture Filtering	Фильтрация текстур
 Keeps textures sharp at an angle.	Четкие текстуры под углом.
 Texture Memory	Память для текстур
 How much video memory textures may use.	Сколько видеопамяти могут занимать текстуры.
+Shadow Quality	Качество теней
+How sharp shadows are.	Насколько тени четкие.
+Shadow Distance	Дальность теней
+How far shadows reach.	Как далеко видны тени.
+Detail Distance	Дальность детализации
+How far away models keep their detail.	На каком расстоянии модели сохраняют детали.
+Foliage Distance	Дальность растительности
+How far away grass and small plants grow.	Как далеко видны трава и мелкие растения.
+Ray-Traced AO	AO с трассировкой лучей
+Truer shading in corners.	Точнее тени в углах.
+Ray-Traced Shadows	Трассируемые тени
+Truer shadows of the sun.	Точные тени от солнца.
+This graphics card has no ray tracing.	Эта видеокарта не поддерживает трассировку лучей.
 Field of View	Поле зрения
 How much you see at once.	Сколько видно за раз.
 Camera Distance	Дальность камеры
-How far the camera stays behind Wander.	На каком расстоянии камера следует за Вандером.
+How far the camera stays behind you.	Как далеко за вами держится камера.
 Anti-Aliasing	Сглаживание
 Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Сглаживает края. DLSS, FSR и XeSS еще и масштабируют при сниженном масштабе рендеринга.
 Render Scale	Масштаб рендеринга
@@ -98,7 +101,7 @@ A glow around bright lights.	Свечение вокруг яркого свет
 Vignette	Виньетирование
 Darker corners of the picture.	Затемняет углы картинки.
 Film Grain	Зернистость
-Fine noise over the picture.	Мелкий шум поверх картинки.
+Fine noise over the picture.	Мелкий шум поверх изображения.
 Mouse Look	Обзор мышью
 The mouse turns the camera.	Мышь поворачивает камеру.
 Mouse Sensitivity	Чувствительность мыши
@@ -112,27 +115,32 @@ Moving the mouse forward looks down.	Движение мыши вперед оп
 Mouse in Menus	Мышь в меню
 Left click selects. Right click goes back.	Левая кнопка выбирает. Правая возвращает назад.
 Button Prompts	Подсказки кнопок
-The buttons the menus show. Automatic follows the last device used.	Кнопки в меню. Авто выбирает их по последнему устройству.
+The buttons the game shows. Automatic follows the last device used.	Кнопки, которые показывает игра. Автоматически выбирается последнее устройство.
 Vibration	Вибрация
 How strongly the controller vibrates.	Сила вибрации контроллера.
 Stick Dead Zone	Мертвая зона стиков
 How far a worn stick may rest from its middle.	Допустимое отклонение изношенного стика от центра.
+Rebind Keys	Назначение клавиш
+Choose an action, then press its new key or mouse button.	Выберите действие и нажмите новую клавишу или кнопку мыши.
+Rebind Controller	Кнопки контроллера
+Choose an action, then press its new controller button.	Выберите действие и нажмите новую кнопку контроллера.
+Reset Bindings	Сброс назначений
+Puts all keys and mouse buttons back to default.	Возвращает все клавиши и кнопки мыши к исходным.
+Puts all controller buttons back to default.	Возвращает все кнопки контроллера к исходным.
 Speaker Setup	Конфигурация динамиков
 Automatic follows the audio device.	Авто следует за аудиоустройством.
 Audio Device	Аудиоустройство
 The device that plays the sound.	Устройство, которое воспроизводит звук.
 Volume	Громкость
-How loud the whole game is.	Громкость всей игры.
+How loud the game is.	Громкость игры.
 Mute in Background	Без звука в фоне
 Mutes the game while another window is in front.	Без звука, пока активно другое окно.
 Pause in Background	Пауза в фоне
 Pauses the game while another window is in front.	Пауза, пока активно другое окно.
 Skip Intro Logos	Пропуск заставок
 Starts at the title screen.	Игра начинается с начального экрана.
-Performance Overlay	Оверлей статистики
-Shows the frame rate and more in the corner.	Показывает в углу частоту кадров и другое.
 Save Backups	Копии сохранений
-Keeps copies of your saves.	Хранит копии сохранений.
+How many backups to keep.	Сколько копий хранить.
 Hidden Trophies	Скрытые трофеи
 Shows the names of hidden trophies.	Показывает названия скрытых трофеев.
 # What they can be set to
@@ -141,11 +149,13 @@ Off	Выкл.
 Fast	Быстрая
 Low	Низкое
 High	Высокое
-Ultra	Ультра
+Max	Макс.
+Same	Так же
 Custom	Свое
 Custom...	Свое...
 {} (Custom)	{} (свое)
 Automatic	Авто
+Automatic ({})	Авто ({})
 Unlimited	Без ограничения
 Display ({})	Экран ({})
 Windowed	В окне
@@ -172,7 +182,6 @@ Stereo	Стерео
 {} Surround	Объемный звук {}
 Enter a number from 20 to 1000.	Введите число от 20 до 1000.
 # Actions, keys and buttons
-Action	Действие
 Move Forward	Вперед
 Move Back	Назад
 Move Left	Влево
@@ -186,6 +195,8 @@ Call and Ride Agro	Позвать и оседлать Агро
 Roll, Back	Перекат, назад
 Focus Camera	Фокусировка камеры
 Look at Colossus	Посмотреть на колосса
+Right Stick (Press)	Правый стик (нажать)
+Left Stick (Press)	Левый стик (нажать)
 Put Weapon Away	Убрать оружие
 D-pad Up	Крестовина вверх
 D-pad Down	Крестовина вниз
@@ -198,18 +209,17 @@ Camera Down	Камера вниз
 Camera Left	Камера влево
 Camera Right	Камера вправо
 Pause, Back	Пауза, назад
-Pause	Пауза
+Pause Menu	Меню паузы
 World Map	Карта мира
 Photo Mode	Фоторежим
 Free Camera	Свободная камера
 Screenshot	Скриншот
-None	Нет
-Press a key...	Нажмите клавишу...
-Press a button...	Нажмите кнопку...
+Press a key	Нажмите клавишу
+Press a button	Нажмите кнопку
 Left or right, then the new key. Escape keeps the old one.	Влево или вправо, затем новая клавиша. Escape оставляет прежнюю.
 Left or right, then the new button. Waiting keeps the old one.	Влево или вправо, затем новая кнопка. Если подождать, останется прежняя.
-Press the new key for {}. Escape keeps the old one.	Нажмите новую клавишу для действия «{}». Escape оставляет прежнюю.
-Press the new button for {}. Escape keeps the old one.	Нажмите новую кнопку для действия «{}». Escape оставляет прежнюю.
+Press the new key for {}. Escape keeps {}.	Нажмите новую клавишу для {}. Escape оставит {}.
+Press the new button for {}. Escape keeps {}.	Нажмите новую кнопку для {}. Escape оставит {}.
 All keys and buttons are back to default.	Все клавиши и кнопки сброшены по умолчанию.
 Left Mouse Button	Левая кнопка мыши
 Right Mouse Button	Правая кнопка мыши
@@ -231,6 +241,7 @@ Right Arrow	Стрелка вправо
 Space	Пробел
 Enter	Enter
 Backspace	Backspace
+Esc	Esc
 Insert	Insert
 Delete	Delete
 Home	Home
@@ -239,20 +250,20 @@ Page Up	Page Up
 Page Down	Page Down
 Caps Lock	Caps Lock
 Num Lock	Num Lock
+Scroll Lock	Scroll Lock
 Print Screen	Print Screen
+Menu Key	Клавиша меню
 Numpad {}	Num {}
-Left Stick Click	Нажатие левого стика
-Right Stick Click	Нажатие правого стика
-Cross	Крест
-Circle	Круг
+Cross	Крестик
+Circle	Кружок
 Square	Квадрат
 Triangle	Треугольник
 Touchpad	Сенсорная панель
 Microphone	Микрофон
 Share	Поделиться
 # Saves
-Choose Save Folder	Выбрать папку
-The folder your saves are kept in.	Папка, где хранятся ваши сохранения.
+Save Folder	Папка сохранений
+Where saves are kept.	Где хранятся сохранения.
 Open Save Folder	Открыть папку сохранений
 Shows your saves.	Показывает ваши сохранения.
 Open Backup Folder	Открыть папку копий
@@ -270,32 +281,33 @@ The saves can't be copied there. {}	Сохранения туда не скоп�
 The saves can't be copied.	Не удается скопировать сохранения.
 One save is imported at the next start.	Одно сохранение будет импортировано при следующем запуске.
 {} saves are imported at the next start.	Сохранения ({}) будут импортированы при следующем запуске.
-There is no save in that folder.	В этой папке нет сохранений.
+There is no PS4 save in that folder.	В этой папке нет сохранения PS4.
 There are too many folders in there. Choose one nearer to the saves.	Там слишком много папок. Выберите папку ближе к сохранениям.
 {} holds a save of another game.	В папке {} лежит сохранение другой игры.
 {} is still encrypted. The port needs decrypted saves.	{} все еще зашифрован. Порту нужны расшифрованные сохранения.
-There is no saved data.	Нет сохраненных данных.
+There is no save.	Сохранений нет.
 Save the game?	Сохранить игру?
 Load this save?	Загрузить это сохранение?
-Overwrite this save?	Перезаписать это сохранение?
-There is no room on the disk for the save.	На диске нет места для сохранения.
-The save is damaged.	Сохранение повреждено.
+Write over this save?	Перезаписать это сохранение?
+The disk is too full to save.	На диске слишком мало места для сохранения.
+This save is damaged.	Это сохранение повреждено.
 Saved.	Сохранено.
 Loaded.	Загружено.
 The damaged save was deleted.	Поврежденное сохранение удалено.
 The save was damaged. A new one was made.	Сохранение было повреждено. Создано новое.
 The save is damaged. Restore its backup?	Сохранение повреждено. Восстановить из копии?
 There are too many saves.	Слишком много сохранений.
-The save can't be used.	Это сохранение нельзя использовать.
-# Achievements
+Something is wrong with the saves.	С сохранениями что-то не так.
+Something went wrong, error {}.	Что-то пошло не так, ошибка {}.
+# Trophies
 Trophy Key	Ключ трофеев
-Saved	Сохранён
+Saved	Сохранен
 Clear	Очистить
 Your PS4 trophy key, 32 digits. With it the game names its trophies.	Ваш ключ трофеев PS4, 32 знака. С ним у трофеев появятся названия.
-That is no trophy key. One has 32 digits from 0 to F.	Это не ключ трофеев. В нём 32 знака от 0 до F.
+That is no trophy key. One has 32 digits from 0 to F.	Это не ключ трофеев. В нем 32 знака от 0 до F.
 The trophy key doesn't open this game's trophies.	Ключ не открывает трофеи этой игры.
 The game's files hold no trophies.	В файлах игры нет трофеев.
-The trophy key is saved.	Ключ трофеев сохранён.
+The trophy key is saved.	Ключ трофеев сохранен.
 The trophy key can't be written. {}	Ключ трофеев не записывается. {}
 Trophy Names	Названия трофеев
 Choose the folder with your decrypted trophy files.	Выберите папку с расшифрованными файлами трофеев.
@@ -329,9 +341,9 @@ Keys	Клавиши
 The keys can't be saved now.	Сейчас не удается сохранить клавиши.
 This is another version of the game.	Это другая версия игры.
 Some PC settings may not work.	Некоторые настройки ПК могут не работать.
-Something went wrong, error {}.	Что-то пошло не так, ошибка {}.
 # Starting, and how the game ended
 Choose the folder of the game.	Выберите папку игры.
+There is no game in that folder.	В этой папке нет игры.
 The game didn't end properly last time.	В прошлый раз игра закрылась неправильно.
 Start once with default settings?	Запустить один раз с настройками по умолчанию?
 The game was ended from outside.	Игру закрыли извне.
@@ -340,68 +352,78 @@ The graphics card stopped answering. A current driver may help.	Видеокар
 The game is already running.	Игра уже запущена.
 The game's files weren't found.	Файлы игры не найдены.
 The game's files aren't right.	С файлами игры что-то не так.
-The port doesn't know this version's program. It needs the update 1.01.	Порт не знает программу этой версии. Нужно обновление 1.01.
-The game couldn't start. A current graphics driver may help.	Игра не запустилась. Может помочь свежий графический драйвер.
+The port needs Shadow of the Colossus with update 1.01.	Порту нужна Shadow of the Colossus с обновлением 1.01.
+The game needs Vulkan 1.3. A current graphics driver may help.	Игре нужен Vulkan 1.3. Может помочь свежий драйвер видеокарты.
 The port can't write to its folder. The disk may be full.	Порт не может записывать в свою папку. Возможно, диск заполнен.
 Another program is in the way of the game. Close overlays and try again.	Игре мешает другая программа. Закройте оверлеи и повторите.
 This PC's processor is too old for the game.	Процессор этого ПК слишком старый для игры.
 The PC ran out of memory. Close other programs and try again.	На ПК кончилась память. Закройте другие программы и повторите.
-The game couldn't start. The logs show why.	Игра не запустилась. Причина указана в логах.
-The game stopped because of a fault.	Игра остановилась из-за сбоя.
+The port doesn't know this release's program yet. Please report it.	Порт еще не знает программу этого издания. Сообщите о ней.
+The game couldn't start. The logs show what happened.	Игра не смогла запуститься. В журналах видно, что случилось.
+The game stopped because of a fault. The logs show what happened.	Игра остановилась из-за ошибки. В журналах видно, что случилось.
+The game crashed. The logs show what happened.	Произошел сбой игры. В журналах видно, что случилось.
 # The game's files
 The game's files are fine.	Файлы игры в порядке.
-The game's files are complete and undamaged.	Все файлы игры на месте и не повреждены.
-There is no game in that folder.	В этой папке нет игры.
-This is version {}. The port needs 1.01.	Это версия {}. Порту нужна 1.01.
-The update 1.01 is missing. It goes beside the game, in a folder named {}.	Нет обновления 1.01. Его место рядом с игрой, в папке с именем {}.
-This is {} ({}), another game.	Это {} ({}), другая игра.
+Every file is undamaged.	Поврежденных файлов нет.
+Choose the folder that holds the game and its update.	Выберите папку, где лежат игра и ее обновление.
+The game isn't in this folder.	В этой папке нет игры.
+The update {} is missing. It goes in a folder named {}.	Нет обновления {}. Его место в папке {}.
+The update is version {}. The port needs {}.	Обновление имеет версию {}. Порту нужна версия {}.
+It holds {}. The port needs Shadow of the Colossus.	Там {}. Порту нужна Shadow of the Colossus.
 {} is untested but should play.	Версия {} не проверена, но должна работать.
-The program of {} is new to the port and may not start.	Программа версии {} порту незнакома и может не запуститься.
 DLC found. {}	Найдены дополнения. {}
 {} is missing.	Нет файла {}.
 {} is missing. Trophies have no pictures without it.	Нет файла {}. Без него у трофеев не будет картинок.
-{} is damaged. Copy it again.	{} поврежден. Скопируйте его заново.
+{} is damaged.	{} поврежден.
+{} files are missing.	Не хватает файлов, всего {}.
+{} files are damaged.	Повреждено файлов, всего {}.
+All of them are in the logs.	Все они есть в журналах.
 {} is still encrypted. The port needs decrypted files.	{} все еще зашифрован. Порту нужны расшифрованные файлы.
+{} was changed. The port needs the original file.	Файл {} изменен. Порту нужен исходный файл.
 {} is from another version, or was changed.	{} взят из другой версии или изменен.
 # The launcher
 Play	Играть
-Reset settings	Сброс настроек
-Open logs	Открыть логи
+Reset Settings...	Сбросить настройки...
+Open Logs	Открыть логи
 Uninstall	Удалить
+Uninstall...	Удалить...
 Update	Обновить
 Undo Update	Откатить обновление
 Join the Discord	Наш Discord
 Game Folder	Папка игры
 Choose...	Выбрать...
 Open	Открыть
-Choose the folder with your own copy of the game, decrypted, with its update 1.01.	Выберите папку со своей расшифрованной копией игры с обновлением 1.01.
-Check Every File	Проверить все файлы
+Check Files	Проверить файлы
+Stop	Остановить
 Checking the game's files, {} %	Проверка файлов игры, {} %
 The game is in the folder of an older version.	Игра находится в папке старой версии порта.
 Move It Here	Перенести сюда
 The game can't be moved. {}	Не удается перенести игру. {}
 Safe Mode	Безопасный режим
-Starts once with default settings.	Один раз запускает игру с настройками по умолчанию.
+Starts once in a window with default settings.	Один запуск в окне с настройками по умолчанию.
 Check for Updates	Проверять обновления
 Looks for a new version at every start.	Ищет новую версию при каждом запуске.
 Desktop Shortcut	Ярлык на столе
 Start Menu Shortcut	Ярлык в меню «Пуск»
 Menu Entry	Пункт меню
-There is no place for it here.	В этой системе для такого ярлыка нет места.
-Finding the settings that suit this PC...	Подбор настроек под этот ПК...
-The settings suit this PC.	Настройки подобраны под этот ПК.
-The settings can't be read. {}	Настройки не читаются. {}
+The shortcut can't be changed. {}	Не удается изменить ярлык. {}
+Choosing settings for this PC...	Подбор настроек для этого ПК...
+Settings are chosen for {}.	Настройки подобраны для {}.
+Preparing for your graphics card, {} %	Подготовка для вашей видеокарты, {} %
+Play now? The game may stutter until your graphics card is prepared.	Играть сейчас? Игра может подтормаживать, пока видеокарта не подготовлена.
+Wait	Ждать
+Play Now	Играть сейчас
+The game starts when your graphics card is prepared, {} %	Игра начнется, когда видеокарта будет подготовлена, {} %
 The settings can't be read now.	Настройки сейчас не читаются.
 The settings can't be written. {}	Настройки не записываются. {}
-Put all settings and keys back to default?	Сбросить все настройки и клавиши до значений по умолчанию?
+Put all settings back to default?	Вернуть все настройки по умолчанию?
 All settings are back to default.	Все настройки сброшены по умолчанию.
 Reset	Сбросить
 Cancel	Отмена
-Save Folder	Папка сохранений
 Default	По умолчанию
-Backup	Резервная копия
+No Backup	Нет копии
+Backup of {}	Копия от {}
 Place	Место
-There is no backup yet.	Резервной копии пока нет.
 While Playing	Во время игры
 By Hand	Вручную
 Before an Import	Перед импортом
@@ -410,13 +432,13 @@ Restore	Вернуть
 Back Up Now	Создать копию сейчас
 All saves are backed up.	Создана копия всех сохранений.
 There are no saves yet.	Сохранений пока нет.
-The backup is back. What it replaced was backed up.	Сохранения восстановлены из копии. Для замененных создана новая копия.
-The backup can't be put back. {}	Не удается восстановить копию. {}
+Restored the backup of {}.	Копия от {} восстановлена.
+The backup can't be put back. Nothing was changed. {}	Копию не вернуть. Ничего не изменено. {}
 Import these saves? The ones they replace are backed up first.	Импортировать эти сохранения? Сначала будет создана копия заменяемых.
 Import	Импортировать
-One save was imported.	Импортировано одно сохранение.
-{} saves were imported.	Сохранения импортированы ({}).
-Not all saves could be imported. {}	Не все сохранения перенесены. {}
+{} is imported.	Импортировано {}.
+{} saves are imported.	Импортировано сохранений ({}).
+The save can't be imported. {}	Сохранение нельзя импортировать. {}
 The game is running.	Игра запущена.
 The launcher can't open its window. {}	Окно лаунчера не открывается. {}
 The game didn't end properly last time. Safe Mode may help.	В прошлый раз игра закрылась неправильно. Может помочь безопасный режим.
@@ -434,8 +456,8 @@ Remove the port from this PC? The game's files stay.	Удалить порт с 
 Delete saves too	И сохранения удалить
 The port is removed.	Порт удален.
 The port is removed. Delete what is left by hand. {}	Порт удален. Удалите остатки вручную. {}
-The settings and saves of the earlier version are here.	Настройки и сохранения прежней версии уже здесь.
-Not all of the earlier version could be taken over. It is still there.	Прежнюю версию удалось перенести не полностью. Она осталась на месте.
+Settings and saves came along from {}.	Настройки и сохранения взяты из {}.
+Settings and saves didn't all come along. {}	Не все настройки и сохранения перенесены. {}
 Version {} is out.	Вышла версия {}.
 Downloading version {}, {} %	Загрузка версии {}, {} %
 Installing...	Установка...
@@ -445,8 +467,4 @@ The new version didn't start. The old one is back.	Новая версия не 
 Close the game first.	Сначала закройте игру.
 The download stopped. {}	Загрузка прервалась. {}
 The download isn't right. Nothing was changed.	Загрузка повреждена. Ничего не изменено.
-The download is damaged. Nothing was changed.	Скачанный файл поврежден. Ничего не изменено.
-The download holds another version. Nothing was changed.	В скачанном файле другая версия. Ничего не изменено.
 The disk can't take the update. {}	Диск не принимает обновление. {}
-The folder can't be written to. {}	Запись в папку невозможна. {}
-{} can't be replaced. {}	Не удается заменить файл {}. {}

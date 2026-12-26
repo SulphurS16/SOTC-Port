@@ -29,6 +29,8 @@ pub const PROCESSOR: u32 = 11;
 pub const START: u32 = 12;
 /// The system had no memory left for it.
 pub const MEMORY: u32 = 13;
+/// Another release's program, laid out otherwise than the one the port knows (`places`).
+pub const OTHER_PROGRAM: u32 = 14;
 /// It crashed (`crash.txt` in the log's folder).
 pub const CRASH: u32 = 101;
 /// The game's program found its own memory damaged, or gave up.
@@ -54,7 +56,7 @@ pub fn lacks() -> Vec<&'static str> {
     Vec::new()
 }
 
-/// What a player is told about an end. None: a good one.
+/// What a player is told about an end: what happened, and what may help. None: a good one. (In the words of another port, `crates/config/src/exit.rs`.)
 pub fn said(code: u32) -> Option<&'static str> {
     Some(match code {
         FINE => return None,
@@ -64,15 +66,17 @@ pub fn said(code: u32) -> Option<&'static str> {
         RUNNING => "The game is already running.",
         NO_GAME => "The game's files weren't found.",
         GAME_UNUSABLE => "The game's files aren't right.",
-        GAME_VERSION => "The port doesn't know this version's program. It needs the update 1.01.",
-        GRAPHICS => "The game couldn't start. A current graphics driver may help.",
+        GAME_VERSION => "The port needs Shadow of the Colossus with update 1.01.",
+        GRAPHICS => "The game needs Vulkan 1.3. A current graphics driver may help.",
         FOLDER => "The port can't write to its folder. The disk may be full.",
         ADDRESSES => "Another program is in the way of the game. Close overlays and try again.",
         PROCESSOR => "This PC's processor is too old for the game.",
         MEMORY => "The PC ran out of memory. Close other programs and try again.",
-        START => "The game couldn't start. The logs show why.",
-        // (A crash, the game's own giving up, numbers of the system's.)
-        _ => "The game stopped because of a fault.",
+        START => "The game couldn't start. The logs show what happened.",
+        OTHER_PROGRAM => "The port doesn't know this release's program yet. Please report it.",
+        CRASH => "The game crashed. The logs show what happened.",
+        // (The game's own giving up, numbers of the system's.)
+        _ => "The game stopped because of a fault. The logs show what happened.",
     })
 }
 
@@ -82,9 +86,12 @@ mod tests {
 
     #[test]
     fn every_reason_has_words() {
-        for c in [ENDED, START, ARGUMENTS, CARD_LOST, RUNNING, NO_GAME, GAME_UNUSABLE, GAME_VERSION, GRAPHICS, FOLDER, ADDRESSES, PROCESSOR, MEMORY, CRASH, GAVE_UP, 0xC000_0005] {
+        const ALL: [u32; 16] = [ENDED, START, ARGUMENTS, CARD_LOST, RUNNING, NO_GAME, GAME_UNUSABLE, GAME_VERSION, GRAPHICS, FOLDER, ADDRESSES, PROCESSOR, MEMORY, OTHER_PROGRAM, CRASH, GAVE_UP];
+        for c in ALL {
             assert!(said(c).is_some_and(|t| !t.contains([':', ';'])));
+            assert_eq!(ALL.iter().filter(|o| said(**o) == said(c)).count(), 1, "{c}");
         }
+        assert_eq!(said(0xC000_0005), said(GAVE_UP));
         assert!(said(FINE).is_none() && [CRASH, GAVE_UP, START].iter().all(|c| *c < 256));
     }
 }

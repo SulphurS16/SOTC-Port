@@ -2,7 +2,8 @@
 //! it (a number, a name). What has no line stays English. The languages go by the names of the game's text files (`ui.<language>.ctxt`); in them `zh` is traditional Chinese and
 //! `zh-mo` simplified.
 //!
-//! (After another port, `crates/config/src/words.rs`, whose translations stand here wherever both ports say the same.)
+//! (After another port, `crates/config/src/words.rs`. What another port says too stands here in its words, English and translated, so that both read alike; but for what
+//! the game's own menus call otherwise, such as film grain.)
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -331,7 +332,8 @@ mod tests {
                 if language != "th" && (ends(from, stop) && !ends(to, stop) || ends(from, asks) != ends(to, asks)) { bad.push(format!("{language}: ends otherwise: {to}")); }
                 // (Letters of Chinese, Japanese and Korean are as wide as two; Thai's marks take no room.)
                 let wide = |s: &str| s.chars().map(|c| match c as u32 { 0xE31 | 0xE34..=0xE3A | 0xE47..=0xE4E => 0, 0xE00..=0xE7F | 0x2010..=0x205F | 0xFE70..=0xFEFF => 1, 0x1100.. => 2, _ => 1 }).sum::<usize>();
-                let most = if from.ends_with(['.', '?']) || from.contains(". ") { 126 } else { 34 };
+                // (Sentences, and what is said of how far something is, have a line of their own.)
+                let most = if from.ends_with(['.', '?']) || from.contains(". ") || from.ends_with(", {} %") { 126 } else { 34 };
                 if wide(to) > most { bad.push(format!("{language}: {} wide, {most} fit: {to}", wide(to))); }
             }
             bad.extend(known.iter().filter(|k| !seen.contains(**k)).map(|k| format!("{language}: missing: {k}")));

@@ -13,6 +13,7 @@ mod far;
 mod fog;
 mod film;
 mod frame;
+mod hitches;
 mod hold;
 mod hops;
 pub mod hung;

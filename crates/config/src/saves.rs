@@ -14,8 +14,9 @@ use std::time::SystemTime;
 pub const TITLE: &str = "CUSA08809";
 /// The console's number for the one player there is.
 pub const USER: &str = "1";
-/// Backups kept.
-pub const KEEP: usize = 20;
+/// Backups kept where the player chose no other number (`Settings::save_backups`), and the most there can be.
+pub const KEEP: u32 = 20;
+pub const KEEP_MAX: u32 = 200;
 /// The game's save folders begin so, and each has this file.
 pub const PREFIX: &str = "SAVEDATA0Shadow";
 pub const FILE: &str = "USR-DATA";
@@ -131,7 +132,7 @@ pub fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-/// `src` in the place of `dst`: copied beside it whole, then the two change places, so that there is a whole one at any time.
+/// `src` in the place of `dst`: copied beside it whole, then the two change places, so that there is a whole one at any time. (What goes wrong leaves nothing behind.)
 pub fn put(src: &Path, dst: &Path) -> io::Result<()> {
     let beside = |what: &str| dst.with_file_name(format!("{}.{what}", dst.file_name().unwrap_or_default().to_string_lossy()));
     let (new, old) = (beside("new"), beside("old"));
@@ -140,16 +141,13 @@ pub fn put(src: &Path, dst: &Path) -> io::Result<()> {
             std::fs::remove_dir_all(d)?;
         }
     }
-    copy_tree(src, &new)?;
-    if dst.exists() {
-        std::fs::rename(dst, &old)?;
-    }
-    if let Err(e) = std::fs::rename(&new, dst) {
-        let _ = std::fs::rename(&old, dst);
-        return Err(e);
-    }
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
+    let r = copy_tree(src, &new).and_then(|()| if dst.exists() { std::fs::rename(dst, &old) } else { Ok(()) }).and_then(|()| {
+        std::fs::rename(&new, dst).inspect_err(|_| {
+            let _ = std::fs::rename(&old, dst);
+        })
+    });
+    let _ = std::fs::remove_dir_all(if r.is_ok() { &old } else { &new });
+    r
 }
 
 /// A copy of all saves, by the player's wish; its folder.
@@ -168,19 +166,25 @@ fn free(dir: &Path, name: &str) -> PathBuf {
     (1..).map(|k| if k == 1 { dir.join(name) } else { dir.join(format!("{name}-{k}")) }).find(|d| !d.exists()).unwrap()
 }
 
-/// Puts saves (of a backup, or found by `find`) in the place of those there are, which are backed up first (`-before-<what>`). How many.
+/// Puts saves (of a backup, or found by `find`) in the place of those there are, which are backed up first (`-before-<what>`). How many. All of them or none: where one can't be put there,
+/// those before it are taken back.
 pub fn bring(from: &[(PathBuf, String)], what: &str, saves: &Path, backups_dir: &Path, stamp: &str) -> io::Result<usize> {
     let own = own(saves);
     let kept = free(backups_dir, &format!("{stamp}-before-{what}"));
-    for (_, name) in from {
-        let there = own.join(name);
-        if there.is_dir() {
-            copy_tree(&there, &kept.join(name))?;
-        }
+    for (_, name) in from.iter().filter(|f| own.join(&f.1).is_dir()) {
+        copy_tree(&own.join(name), &kept.join(name)).inspect_err(|_| {
+            // (Half of a backup is none.)
+            let _ = std::fs::remove_dir_all(&kept);
+        })?;
     }
     std::fs::create_dir_all(&own)?;
-    for (src, name) in from {
-        put(src, &own.join(name))?;
+    for (i, (src, name)) in from.iter().enumerate() {
+        put(src, &own.join(name)).inspect_err(|_| {
+            for (_, name) in &from[..i] {
+                let (was, now) = (kept.join(name), own.join(name));
+                let _ = if was.is_dir() { put(&was, &now) } else { std::fs::remove_dir_all(&now) };
+            }
+        })?;
     }
     Ok(from.len())
 }
@@ -286,11 +290,11 @@ pub fn prune(backups_dir: &Path, keep: usize) {
     }
 }
 
-/// The console's other way of saving (one block of memory, `sdmemory`), which this game doesn't use: a copy of its files.
-pub fn backup_memory(mem: &Path, backups_dir: &Path, stamp: &str) -> io::Result<PathBuf> {
+/// The console's other way of saving (one block of memory, `sdmemory`), which this game doesn't use: a copy of its files; so many backups stay.
+pub fn backup_memory(mem: &Path, backups_dir: &Path, stamp: &str, keep: usize) -> io::Result<PathBuf> {
     let to = free(backups_dir, stamp);
     copy_tree(mem, &to.join("sdmemory"))?;
-    prune(backups_dir, KEEP);
+    prune(backups_dir, keep);
     Ok(to)
 }
 
@@ -377,6 +381,14 @@ mod tests {
         assert_eq!((found[0].1.as_str(), notes.len()), ("SAVEDATA0ShadowProgress4", 1));
         assert_eq!(bring(&found, "import", &saves, &bk, "20261224-050000").unwrap(), 1);
         assert_eq!(list(&mine).len(), 4);
+        // All or none: the second of these isn't there any more, so the first one's place is as it was, and so is one that was empty.
+        let gone = |n: &str| (tmp.join("gone"), n.to_string());
+        for l in [vec![found[0].clone(), gone("SAVEDATA0ShadowProgress5")], vec![(found[0].0.clone(), "SAVEDATA0ShadowProgress6".into()), gone("SAVEDATA0ShadowProgress7")]] {
+            std::fs::write(mine.join("SAVEDATA0ShadowProgress4").join(FILE), "mine").unwrap();
+            assert!(bring(&l, "import", &saves, &bk, "20261224-060000").is_err());
+            assert_eq!(std::fs::read_to_string(mine.join("SAVEDATA0ShadowProgress4").join(FILE)).unwrap(), "mine");
+            assert_eq!(folders(&mine).len(), 5, "{:?}", folders(&mine));
+        }
         // Another folder: copied where there is none yet, else left alone.
         let (to, bk2) = (tmp.join("other").join("saves"), tmp.join("other").join("save-backups"));
         assert_eq!(move_to((&saves, &bk), (&to, &bk2)).unwrap(), Moved::Copied);
