@@ -192,6 +192,14 @@ pub fn turned(now: &Rows, before: &Rows) -> Option<f64> {
     let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| t[r][k] * t[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
     even.then(|| angle(&t))
 }
+/// A thing's motion from one place to the next, as three rows: what was at x is there now. None: that can't be told.
+pub fn motion(now: &Rows, before: &Rows) -> Option<Rows> {
+    if now == before {
+        return Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+    }
+    let (turn, way) = went(now, before)?;
+    Some(std::array::from_fn(|r| [turn[r][0] as f32, turn[r][1] as f32, turn[r][2] as f32, way[r] as f32]))
+}
 /// From places in a thing as it stood `before` to the same places of the world in it as it stands now.
 pub fn across(now: &Rows, before: &Rows) -> Option<Rows> {
     let to = back(&sides(now))?;

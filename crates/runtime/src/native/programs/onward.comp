@@ -8,31 +8,35 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Floats { float v[]; };
 layout(push_constant, scalar) uniform Constants {
     Floats now, before, aside;
-    // How many numbers, how far (0: it stays where it is); 1: the first picture, 0: another, 2: back to how it was.
+    // How many numbers; from bit 28 on 1: the first picture, 0: another, 2: back to how it was; 4: the body turns as a whole.
     uint count;
-    float part;
-    uint what;
-    // Further than this in one frame, along any axis, it was put somewhere else.
-    float far;
-    // Where the model took a turn over from its body: three rows from places in the model as it was to those in it as it is (else none and nothing).
-    vec4 across[3];
+    // How far (0: it stays where it is), and further than what in one frame, along any axis (of 16 metres), it was put somewhere else: 16 bits each.
+    uint part_far;
+    // Three rows each, where the body turns: the way of one of its bones from the frame before to this one, and the part of that to the picture.
+    vec4 first[3], second[3];
 };
 vec3 of(Floats f, uint i) { return vec3(f.v[i], f.v[i + 1u], f.v[i + 2u]); }
 void put(Floats f, uint i, vec3 p) { f.v[i] = p.x; f.v[i + 1u] = p.y; f.v[i + 2u] = p.z; }
+vec3 on(vec4 m[3], vec3 p) { vec4 q = vec4(p, 1.0); return vec3(dot(m[0], q), dot(m[1], q), dot(m[2], q)); }
 void main() {
-    uint i = 3u * gl_GlobalInvocationID.x;
-    if (i + 2u >= count) return;
-    if (what == 2u) {
+    uint i = 3u * gl_GlobalInvocationID.x, what = count >> 28;
+    if (i + 2u >= (count & 0xFFFFFFFu)) return;
+    if ((what & 2u) != 0u) {
         put(now, i, of(before, i));
         put(before, i, of(aside, i));
         return;
     }
-    if (what == 1u) {
+    if ((what & 1u) != 0u) {
         put(aside, i, of(before, i));
         put(before, i, of(now, i));
     }
-    vec3 at = of(before, i);
-    vec4 was = vec4(of(aside, i), 1.0);
-    vec3 step = at - vec3(dot(across[0], was), dot(across[1], was), dot(across[2], was));
-    put(now, i, mix(at + part * step, at, greaterThan(abs(step), vec3(far))));
+    vec2 h = unpackUnorm2x16(part_far) * vec2(1.0, 16.0);
+    vec3 at = of(before, i), step = at - of(aside, i), there = at + h.x * step;
+    if ((what & 4u) != 0u) {
+        // What turns with the bone goes round with it, what doesn't straight on, and what does so a little a little of both.
+        vec3 left = at - on(first, of(aside, i));
+        float share = dot(step, step) / (dot(step, step) + dot(left, left) + 1e-12);
+        there = mix(there, on(second, at) + h.x * left, share);
+    }
+    put(now, i, mix(there, at, greaterThan(abs(step), vec3(h.y))));
 }
