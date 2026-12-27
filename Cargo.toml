@@ -33,15 +33,15 @@ debug = false
 [profile.quick.package.sotc]
 opt-level = 1
 
-# Player packages: no debug information, symbols stripped; the whole program optimized
-# at once (fat LTO, one codegen unit: inlining across the runtime's modules and crates).
+# Player packages: no debug information, symbols stripped. No pass over the whole program and nothing led by a played run (the
+# owner, 2026-12-27): built in minutes, so what is tested is what players get.
 [profile.dist]
 inherits = "release"
 debug = false
 strip = true
 incremental = false
-codegen-units = 1
-lto = "fat"
+codegen-units = 16
+lto = "off"
 
 # The player build with line tables (profiles of it with SOTC_SAMPLE / tools\profile.py).
 [profile.distprof]

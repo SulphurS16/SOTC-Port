@@ -1256,19 +1256,6 @@ pub fn shutting_down() -> bool {
     SHUTTING_DOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A build that counts what it does (`tools/build/pgo.py`) writes its counts here: the process ends in a way that skips the counter's own end. Looked up while it runs, not chosen at
-/// build time: the counting build has to hold the same code as the players'. (From another port.)
-fn write_counts() {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    // SAFETY: a function of this program's, by its name; without parameters.
-    unsafe {
-        if let Some(f) = GetProcAddress(GetModuleHandleW(std::ptr::null()), c"__llvm_profile_write_file".as_ptr().cast()) {
-            let f: unsafe extern "C" fn() -> i32 = std::mem::transmute(f);
-            info!("what this build counted is written ({})", f());
-        }
-    }
-}
-
 pub fn shutdown(code: i32) -> ! {
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     // (A graphics driver that never comes back from a call doesn't keep the program: `native::still_there`.)
@@ -1292,7 +1279,6 @@ pub fn shutdown(code: i32) -> ! {
         // (What of the console's system the game used: what no run ever asks for can go.)
         let _ = std::fs::write(d.join("calls.txt"), hle::calls());
     }
-    write_counts();
     info!("shutdown with status {code}\n{}", thread_summary());
     native::last();
     crate::log::flush();

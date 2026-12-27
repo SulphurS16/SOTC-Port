@@ -53,6 +53,24 @@ const NO_TEXTURE: u32 = 0;
 fn window(a: u64) -> usize {
     (a >> 32) as usize % gnm::shaders::WINDOWS as usize
 }
+/// What is read from this file waits for whatever others want from the disk, the game's own loading before all. (Another port has it so: `sys::thread::stand_back`.)
+fn stands_back(f: &std::fs::File) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle};
+        // (The system takes it at an address of eight only.)
+        #[repr(align(8))]
+        struct Hint(FILE_IO_PRIORITY_HINT_INFO);
+        let h = Hint(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+        // SAFETY: an open file of ours, and a structure of the size told.
+        if unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileIoPriorityHintInfo, (&raw const h).cast(), size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32) } == 0 {
+            crate::info!("native: the kept programs are read like any file ({})", std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = f;
+}
 
 static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
 /// The file that says for which card, driver and translator all known programs were prepared, and what goes into it.
@@ -64,6 +82,7 @@ fn read_through(file: std::path::PathBuf) {
         use std::io::Read;
         let (t, mut b, mut n) = (std::time::Instant::now(), vec![0u8; 8 << 20], 0usize);
         let Ok(mut f) = std::fs::File::open(&file) else { return };
+        stands_back(&f);
         while let Ok(k @ 1..) = f.read(&mut b) {
             n += k;
         }

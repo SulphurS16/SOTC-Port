@@ -16,7 +16,37 @@ pub struct Family {
     pub depth: bool,
     /// What it is for: the folder of one of the engine's own programs, `particles`, or the kind of a material's (`Image`'s first).
     pub what: &'static str,
+    /// A material's of one of the kinds the static world is drawn with, whether it is for what moves or not.
+    pub kind: bool,
+    /// One of the frame's last steps, drawn at the screen's size while all before them may be smaller (`programs::LAST`).
+    pub last: bool,
 }
+
+/// In which forms a drawing program may be wanted, by where it takes the caller's few words (`table`, a register): as `programs::Key::record` has them, the likeliest first.
+///
+/// What stands is drawn with a pointer of the draw's own there, what moves without, and a decal's box is looked at in its pixel program. But 1,124 of 7,196 pipelines met had a program in the other
+/// form than its kind suggests (a stone that is loose, one that moves but stands), and of the thirty a tour of the whole land met for the first time on 2026-12-27 fourteen: each would have held the
+/// picture up for 40 to 150 ms. So both are prepared.
+pub fn forms(f: Family, stage: Stage, table: Option<u8>) -> Vec<u8> {
+    use crate::programs::{INSIDE, LAST, LAST_SMALL, NO_RECORD};
+    match table {
+        _ if stage == Stage::Compute => vec![NO_RECORD],
+        _ if f.last && stage == Stage::Pixel => vec![NO_RECORD, LAST, LAST_SMALL],
+        Some(r) if f.what == "decal" && stage == Stage::Pixel => vec![r | INSIDE, NO_RECORD, r],
+        Some(r) if f.what == "decal" => vec![r, NO_RECORD],
+        Some(r) if f.world => vec![r, NO_RECORD],
+        Some(r) if f.kind => vec![NO_RECORD, r],
+        _ => vec![NO_RECORD],
+    }
+}
+
+/// The targets of a pixel program that hold another kind of numbers than it hands on (a bit each): the fifth of the water's that write it (all that were met).
+pub fn flips(f: Family, targets: u8, whole: u8) -> u8 {
+    if f.what == "gbufferbakedambient" && (targets, whole) == (0x1F, 0x1C) { 0x10 } else { 0 }
+}
+
+/// The engine's own that draw a frame's last steps (those met so, with an upscaler on).
+const LASTS: [&str; 4] = ["distortion", "fullscreenblur", "postprocessing", "particle-translucent"];
 
 /// Materials' programs the static world is drawn with, the first five for depth alone.
 const WORLD: [&str; 7] = ["depth", "depthfadeout", "depthfadeoutinvlodfade", "shadow", "shadowfadeout", "gbufferbakedambient", "gbufferdynamicambient"];
@@ -37,8 +67,9 @@ fn what(path: &str) -> &str {
 pub fn family(path: &str) -> Family {
     let (what, own) = (what(path), path.contains("enginesupport/shaders/"));
     let moving = path.rsplit('/').next().is_some_and(|f| f.contains("_motion"));
-    let world = if own || moving { None } else { WORLD.iter().position(|w| *w == what) };
-    Family { world: world.is_some(), depth: world.is_some_and(|w| w < 5), what: IMAGES.iter().map(|i| i.0).find(|w| *w == what).unwrap_or("") }
+    let kind = if own { None } else { WORLD.iter().position(|w| *w == what) };
+    let world = kind.filter(|_| !moving);
+    Family { world: world.is_some(), depth: world.is_some_and(|w| w < 5), what: IMAGES.iter().map(|i| i.0).find(|w| *w == what).unwrap_or(""), kind: kind.is_some(), last: own && LASTS.contains(&what) }
 }
 
 /// Where the engine keeps the descriptions of a vertex's parts (which table, where in it) and the format that stands there; at one place there are two kinds.
@@ -91,11 +122,16 @@ const U: Class = Class::Uint;
 /// suggested there, what stands there. (Whole numbers near water and a stand-in of floats elsewhere, a flat stand-in for a volume that isn't loaded, volumes of the fog.)
 type Image = (&'static str, Stage, (u32, u32), (Shape, Class), (Shape, Class));
 #[rustfmt::skip]
-const IMAGES: [Image; 41] = [
+const IMAGES: [Image; 46] = [
     ("particles", Stage::Compute, (24, 2208), (Shape::D2, U), (Shape::D2, F)),
     ("particles", Stage::Compute, (24, 2336), (Shape::D2, U), (Shape::D2, F)),
     ("runtimepbrlighting", Stage::Pixel, (8, 2304), (Shape::D2, F), (Shape::D2, U)),
     ("runtimepbrlighting", Stage::Pixel, (24, 144), (Shape::D2, F), (Shape::D3, F)),
+    ("runtimepbrlighting", Stage::Pixel, (8, 2208), (Shape::D2, U), (Shape::D2, F)),
+    ("runtimepbrlighting", Stage::Pixel, (8, 2240), (Shape::D2, U), (Shape::D2, F)),
+    ("runtimepbrlighting", Stage::Pixel, (8, 2272), (Shape::D2, U), (Shape::D2, F)),
+    ("runtimepbrlighting", Stage::Pixel, (8, 2304), (Shape::D2, U), (Shape::D2, F)),
+    ("runtimepbrlighting", Stage::Pixel, (8, 2400), (Shape::D2, U), (Shape::D2, F)),
     ("alpha", Stage::Pixel, (40, 176), (Shape::D2, U), (Shape::D3, U)),
     ("alpha", Stage::Pixel, (48, 176), (Shape::D2, U), (Shape::D3, U)),
     ("alpha", Stage::Pixel, (24, 32), (Shape::D3, F), (Shape::D2, F)),
@@ -134,11 +170,21 @@ const IMAGES: [Image; 41] = [
     ("water-simulation", Stage::Compute, (0, 320), (Shape::D2, F), (Shape::D2, U)),
     ("runtimepbrlighting", Stage::Pixel, (24, 112), (Shape::Cube, F), (Shape::CubeArray, F)),
 ];
-/// Which images of a program may be of another kind than its instructions suggest: each by its number and that kind. `sources`: where their descriptions come from (`shaders::Shader`).
-pub fn images(f: Family, stage: Stage, sources: &[shaders::Source]) -> Vec<crate::programs::Kind> {
+/// Which images of a program may be of another kind than its instructions suggest, each by its number and that kind, in every mixture that may be met: those that are taken for the same and are the
+/// same change together (the maps of the water's waves). `sources`: where their descriptions come from (`shaders::Shader`).
+pub fn images(f: Family, stage: Stage, sources: &[shaders::Source]) -> Vec<Vec<crate::programs::Kind>> {
     let l: Vec<&Image> = IMAGES.iter().filter(|i| i.0 == f.what && i.1 == stage).collect();
-    let one = |s: &shaders::Source| l.iter().find(|i| s.place() == Some(i.2) && (s.image.shape, s.image.class) == i.3).map(|i| (s.image.resource, i.4.0, i.4.1));
-    sources.iter().filter_map(one).collect()
+    let (mut groups, mut of): (Vec<_>, Vec<_>) = Default::default();
+    for (s, i) in sources.iter().filter_map(|s| l.iter().find(|i| s.place() == Some(i.2) && (s.image.shape, s.image.class) == i.3).map(|i| (s, i))) {
+        let g = groups.iter().position(|g| *g == (i.3, i.4)).unwrap_or_else(|| {
+            groups.push((i.3, i.4));
+            groups.len() - 1
+        });
+        of.push((g, (s.image.resource, i.4.0, i.4.1)));
+    }
+    // (Three at most: no program has more. Each mixture is an edition of its own, and a program has eight.)
+    let n = groups.len().min(3);
+    (1..1usize << n).map(|m| of.iter().filter(|x| m >> x.0 & 1 != 0).map(|x| x.1).collect()).collect()
 }
 
 #[cfg(test)]
@@ -153,6 +199,14 @@ mod tests {
         let m = |f: &str| family(&format!("materials/!cookedshaders/version57/pbr/590afab1/_ps4/{f}_3715135946_shipping.csdr"));
         assert_eq!((m("gbufferbakedambient").world, m("gbufferbakedambient").depth, m("gbufferbakedambient_motion").world), (true, false, false));
         assert!(m("depthfadeoutinvlodfade").depth && m("shadow").depth && !m("alpha").world);
+        // In both forms: what stands first with a pointer, what moves first without; others in one, a decal's pixel program in three.
+        let f = |w: &str, s: Stage| forms(m(w), s, Some(2));
+        assert_eq!((f("gbufferbakedambient", Stage::Pixel), f("gbufferbakedambient_motion", Stage::Vertex)), (vec![2, 0xFF], vec![0xFF, 2]));
+        assert_eq!((f("alpha", Stage::Pixel), f("decal", Stage::Pixel), f("decal", Stage::Vertex)), (vec![0xFF], vec![0x22, 0xFF, 2], vec![2, 0xFF]));
+        assert_eq!((forms(m("depth"), Stage::Pixel, None), forms(own, Stage::Pixel, Some(0))), (vec![0xFF], vec![0xFF]));
+        let end = family("coredata/enginesupport/shaders/_ps4/postprocessing/ps_main_01234567_shipping.csdr");
+        assert_eq!((forms(end, Stage::Pixel, Some(0)), forms(end, Stage::Vertex, Some(0))), (vec![0xFF, 0xFE, 0xFD], vec![0xFF]));
+        assert_eq!((flips(m("gbufferbakedambient"), 0x1F, 0x1C), flips(m("gbufferbakedambient"), 0x7F, 0x6F), flips(m("standard"), 0x1F, 0x1C)), (0x10, 0, 0));
         assert_eq!(family("particles/shadow/levels/arena_13/_ps4/desert_cloud/emitter_0_spawn_shipping.csdr").what, "particles");
         assert_eq!(what("coredata/enginesupport/particles/_ps4/default/emitter_0_emit_shipping.csdr"), "particles");
     }

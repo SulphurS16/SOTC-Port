@@ -998,7 +998,7 @@ impl Programs {
     pub fn known(&self) -> usize {
         self.carried.load(Relaxed) + self.listed.load(Relaxed)
     }
-    /// While nobody plays, once everything is compiled and kept: what play is known to need is made once more, now from what is kept, as play makes it, and let go. False: it was already.
+    /// While nobody plays, once everything is compiled and kept: all of it is made once more, now from what is kept, as play makes it, and let go. False: it was already.
     ///
     /// Only then the driver's own cache has it. A kept program costs NVIDIA's driver 6 to 10 ms the first time and 1 ms once that cache knows it, and what is compiled to be kept doesn't go there: after the
     /// preparing it held 16 MB, after a player's first start 276. So that first start took 10 to 17 s and all the helpers to bring everything in, just while the logos were shown, at 40 ms a frame on a
@@ -1007,15 +1007,26 @@ impl Programs {
         if AGAIN.swap(true, Relaxed) {
             return false;
         }
-        let computes: Vec<&'static Program> = self.by_hash.lock().values().filter(|p| p.source.stage == Stage::Compute).copied().collect();
-        let known: Vec<_> = {
+        // (One lock at a time, as in `waiting`.)
+        let all: Vec<&'static Program> = self.by_hash.lock().values().copied().collect();
+        let (mut known, mut computes, mut drawing) = (vec![], vec![], vec![]);
+        {
             let d = self.dispatched.lock();
-            computes.into_iter().filter_map(|p| d.0.get(&p.hash).map(|i| (*i, p))).collect()
-        };
+            for p in all {
+                match d.0.get(&p.hash) {
+                    _ if p.source.stage != Stage::Compute => drawing.push(p),
+                    Some(i) => known.push((*i, p)),
+                    None => computes.push(p),
+                }
+            }
+        }
         let pipelines: Vec<&'static Planned> = self.pipelines.read().values().copied().collect();
-        gpu::say(0, &format!("once more from what is kept: {} pipelines and {} compute programs play is known to need", pipelines.len(), known.len()));
+        gpu::say(0, &format!("once more from what is kept: {} pipelines and {} compute programs play is known to need, then all others", pipelines.len(), known.len()));
         self.kept_computes.lock().extend(known);
         self.later.lock().extend(pipelines);
+        // (And what nobody was seen to use, in every form (`put_by`): met in play it would cost two of the driver's 6 to 10 ms at once.)
+        self.computes.lock().extend(computes);
+        self.queue.lock().extend(drawing);
         // (Under the queue's lock, so that no helper misses it on its way to sleep.)
         let _q = self.queue.lock();
         self.more.notify_all();
@@ -1486,9 +1497,10 @@ impl Programs {
     /// instructions suggest, for that kind too.
     fn put_by(&self, p: &'static Program, edition: u8) -> bool {
         let done = self.put_by_as(p, edition);
-        if edition == 0 && let Some(s) = self.shader(p) {
+        // (Once for each program: its other known editions come here by themselves. Met with other images than suggested only, it may still meet those suggested: until 2026-12-27 left out.)
+        if edition == p.edition() && let Some(s) = self.shader(p) {
             let k = crate::rules::images(p.family, p.source.stage, &s.sources);
-            if !k.is_empty() && let Some(e) = p.edition_with(&k, false) {
+            for e in k.iter().filter_map(|k| p.edition_with(k, false)).chain([0]).filter(|e| *e != edition).collect::<std::collections::BTreeSet<_>>() {
                 self.put_by_as(p, e);
             }
         }
@@ -1524,37 +1536,43 @@ impl Programs {
         sets.iter().map(|w| self.set(&p.sets, 0, w)).filter(|n| *n != 0).collect()
     }
     fn put_by_as(&self, p: &'static Program, edition: u8) -> bool {
-        // (The static world's draws hand a program their pointer where it takes the caller's few words, `ahead`.)
-        let pointer = p.source.usage.iter().find(|u| u.kind == shaders::program::usage::TABLE_OF_RESOURCES && u.register < 15).filter(|_| p.family.world);
-        let m = match pointer {
-            Some(u) => self.variant(p, edition, 0, 0, u.register),
-            None => self.module(p, edition),
-        };
-        let Some(m) = m else { return false };
-        let done = if p.source.stage == Stage::Compute {
-            let Some(s) = self.shader(p) else { return false };
+        let (stage, again) = (p.source.stage, AGAIN.load(Relaxed));
+        if stage == Stage::Compute {
+            let (Some(m), Some(s)) = (self.module(p, edition), self.shader(p)) else { return false };
             let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
-            !AGAIN.load(Relaxed) && self.g.compute_kept(m, lanes) || self.g.compute(m, lanes).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).is_ok()
-        } else {
-            let pixel = p.source.stage == Stage::Pixel;
-            let l = self.likely_sets(p);
-            let one = |m: &Module, f: u16| {
-                let d = self.part_of(m, if pixel { PIXEL_PART } else { FRONT_PART }, f, None);
-                self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok()
-            };
-            // (Where nothing but the depth counts one program stands in for all that place their vertices alike.)
-            if p.family.depth && !pixel && edition == 0 && let (Some(s), Some(u)) = (self.depth_alone(p, None), pointer) {
+            let done = !again && self.g.compute_kept(m, lanes) || self.g.compute(m, lanes).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).is_ok();
+            m.let_go();
+            return done;
+        }
+        let pixel = stage == Stage::Pixel;
+        let one = |m: &Module, f: u16| {
+            let d = self.part_of(m, if pixel { PIXEL_PART } else { FRONT_PART }, f, None);
+            !again && self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok()
+        };
+        let sets = self.likely_sets(p);
+        // (Where nothing but the depth counts one program stands in for all that place their vertices alike.)
+        let stand = Some(()).filter(|_| p.family.depth && !pixel && edition == 0).and_then(|_| self.depth_alone(p, None));
+        // (The static world's draws hand a program their pointer where it takes the caller's few words, `ahead`; who is drawn with one and who without isn't known before: `rules::forms`.)
+        let table = p.source.usage.iter().find(|u| u.kind == shaders::program::usage::TABLE_OF_RESOURCES && u.register < 15).map(|u| u.register as u8);
+        let flips = self.shader(p).filter(|_| pixel).map_or(0, |s| crate::rules::flips(p.family, s.targets, s.whole_targets));
+        let mut done = true;
+        for record in crate::rules::forms(p.family, stage, table) {
+            let m = if record == NO_RECORD && flips == 0 { self.module(p, edition) } else { self.variant(p, edition, 0, flips, record) };
+            let Some(m) = m else { return false };
+            if let Some(s) = stand {
                 let k = s.sets.iter().map(|x| x.load(Acquire)).take_while(|x| *x != 0).map(|x| x as u16).collect::<Vec<_>>();
                 let k = if k.is_empty() { s.formats.places().map(crate::rules::formats).unwrap_or_default().iter().map(|w| self.set(&s.sets, 0, w)).collect() } else { k };
-                if let Some(m) = self.variant(s.program, 0, POSITION, 0, u.register) {
-                    k.iter().for_each(|f| _ = one(m, *f));
+                if let Some(m) = self.variant(s.program, 0, POSITION, 0, record) {
+                    k.iter().chain(&[0]).for_each(|f| _ = one(m, *f));
                     m.let_go();
                 }
             }
             // (With a stage behind it that isn't known here: it is made when it is drawn with.)
-            if !pixel && self.options.corner_stage { true } else if l.is_empty() { one(m, 0) } else { l.iter().all(|f| one(m, *f)) }
-        };
-        m.let_go();
+            // (The general form too, which reads the formats while running: a mesh in one nobody has met takes that at once (`Planned::get`). Until 2026-12-27 it was left out where any
+            // was known, and such a mesh had to wait. Another port found it the night before, 475582eb.)
+            done &= if !pixel && self.options.corner_stage { true } else { sets.iter().all(|f| one(m, *f)) & one(m, 0) };
+            m.let_go();
+        }
         done
     }
 

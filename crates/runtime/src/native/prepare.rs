@@ -35,7 +35,7 @@ struct State {
     /// How far it is, of how many: neither ever goes back.
     done: usize,
     of: usize,
-    /// The second time through what play is known to need (`gnm::programs::Programs::through`), of how many: the last twentieth of the way.
+    /// The second time through all of it (`gnm::programs::Programs::through`), of how many: the last part of the way.
     again: Option<usize>,
 }
 static STATE: parking_lot::Mutex<Option<State>> = parking_lot::Mutex::new(None);
@@ -82,7 +82,7 @@ pub fn tick() -> bool {
     }
     if p.through() {
         let l = p.computes_left();
-        s.again = Some(l.kept + l.pipelines);
+        s.again = Some(l.kept + l.pipelines + l.computes + l.others);
         return false;
     }
     p.hurry(false);
