@@ -391,6 +391,8 @@ pub struct Programs {
     /// What is known to be needed is compiled ahead all the same, but stays on the disk until something is drawn with it, there in half a millisecond then: the driver keeps some 300 KB of the
     /// PC's memory for every pair of programs it has, 2 GB for all that is known (2026-12-26). (The way of other ports.)
     pub rests: std::sync::atomic::AtomicBool,
+    /// So many pipelines are held ready at most, as the PC's memory allows; the others rest.
+    pub most: AtomicUsize,
     recent: Mutex<Recent>,
     /// Seconds since the start.
     now: AtomicU32,
@@ -602,6 +604,7 @@ impl Programs {
             unasked: RwLock::default(),
             everything: std::sync::atomic::AtomicBool::new(true),
             rests: std::sync::atomic::AtomicBool::new(false),
+            most: AtomicUsize::new(usize::MAX),
             recent: Mutex::default(),
             now: AtomicU32::new(0),
             storing: AtomicUsize::new(0),
@@ -1574,7 +1577,7 @@ impl Programs {
     }
 
     fn resting(&self) -> bool {
-        self.rests.load(Relaxed) && self.g.keeps() && self.g.caps.parts
+        (self.rests.load(Relaxed) || self.made.load(Relaxed) >= self.most.load(Relaxed)) && self.g.keeps() && self.g.caps.parts
     }
     /// A known pipeline's programs are compiled, if they aren't on the disk yet, and not held (`rests`). False: that can't be.
     fn rest(&self, k: &Key) -> bool {

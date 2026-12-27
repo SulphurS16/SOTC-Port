@@ -57,6 +57,19 @@ fn window(a: u64) -> usize {
 static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
 /// The file that says for which card, driver and translator all known programs were prepared, and what goes into it.
 static PREPARED: OnceLock<(std::path::PathBuf, String)> = OnceLock::new();
+/// The file of kept programs is read once from beginning to end, so that the system has it at hand: what is brought ready lies all over it, some ten thousand places, for which a hard disk would
+/// need a minute and more. (On this PC it is in the system's memory after the first start; after the PC itself was started it isn't.)
+fn read_through(file: std::path::PathBuf) {
+    let _ = std::thread::Builder::new().name("kept programs".into()).spawn(move || {
+        use std::io::Read;
+        let (t, mut b, mut n) = (std::time::Instant::now(), vec![0u8; 8 << 20], 0usize);
+        let Ok(mut f) = std::fs::File::open(&file) else { return };
+        while let Ok(k @ 1..) = f.read(&mut b) {
+            n += k;
+        }
+        crate::info!("native: the kept programs were read through: {} MiB in {} ms", n >> 20, t.elapsed().as_millis());
+    });
+}
 /// While programs are brought from the disk to be held ready: other programs may fill the PC meanwhile, and what isn't there yet stays on the disk then. (Every two seconds.)
 fn memory_for_programs() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -319,15 +332,27 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     let (ram, free) = crate::hwprobe::memory_mib();
     let all = prepare::ON.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("SOTC_PREPARE").is_ok_and(|v| v == "all");
     core.programs.everything.store(all, std::sync::atomic::Ordering::Relaxed);
-    // (What is known to be needed is brought from the disk right after the start where the PC has room for it, some 2 GB of its memory. Resting there until it is drawn with, each takes a millisecond
-    // or so, and a new place wants a hundred at once: a player's first visit to each stood still for that, and only the second didn't. `SOTC_RESTS=0|1`: ready, or resting.)
-    let rests = match std::env::var("SOTC_RESTS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => all || ram < 14_000 || free < 8_000,
+    // (What is known to be needed is brought from the disk right after the start as far as the PC has room for it: some 10,000 pipelines of 0.2 MiB each, 2 GB of its memory, beside the 5.5 GB the game
+    // takes for itself. Resting there until it is drawn with, each takes a millisecond or so, and a new place wants a hundred at once: a player's first visit to each stood still for that, and only the
+    // second didn't. `SOTC_RESTS=0|1`: ready, or resting.)
+    let most = match std::env::var("SOTC_RESTS").as_deref() {
+        Ok("0") => usize::MAX,
+        Ok("1") => 0,
+        _ if all => 0,
+        _ if free >= 8_000 => usize::MAX,
+        _ => (free.saturating_sub(5_500) * 5) as usize,
     };
-    core.programs.rests.store(rests, std::sync::atomic::Ordering::Relaxed);
-    crate::info!("native: programs known to be needed {} ({free} of {ram} MiB of memory free)", if rests { "rest on the disk until they are" } else { "are held ready" });
+    core.programs.rests.store(most == 0, std::sync::atomic::Ordering::Relaxed);
+    core.programs.most.store(most, std::sync::atomic::Ordering::Relaxed);
+    let said = match most {
+        0 => "rest on the disk until they are".to_string(),
+        usize::MAX => "are held ready".into(),
+        n => format!("are held ready, {n} of them, the others rest on the disk"),
+    };
+    crate::info!("native: programs known to be needed {said} ({free} of {ram} MiB of memory free)");
+    if most > 0 {
+        read_through(cache.with_file_name("native-binaries.bin"));
+    }
     if !all {
         crate::info!("native: programs that aren't known to be needed are made when they are ({} MiB of memory, {} MiB on the card)", ram, g.caps.video_memory >> 20);
     }
