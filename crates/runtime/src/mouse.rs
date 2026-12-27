@@ -251,6 +251,12 @@ pub fn mirrored() -> bool {
     }
 }
 
+/// The hand moves just now, and the game's camera is there to follow it.
+pub fn turns() -> bool {
+    let (now, g) = (crate::log::elapsed_ms(), GIVEN.lock());
+    now - g.last.1 < 80.0 && now - g.steps.1 < GONE
+}
+
 /// Adds a turn (radians; yaw right positive, pitch up positive, as the picture is seen) for the
 /// cameras' next steps.
 pub fn add_turn(yaw: f32, pitch: f32) {

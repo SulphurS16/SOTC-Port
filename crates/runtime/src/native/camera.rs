@@ -277,17 +277,18 @@ pub static BY_MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// The frame's camera is known, the scene's step it came after, and its lens.
 pub fn seen(now: &Rows, step: f32, sees: [f32; 2]) {
-    /// How long ago the mouse last turned it.
-    static SINCE: Mutex<f32> = Mutex::new(1.0);
+    /// How long ago the mouse last turned it, and how many frames.
+    static SINCE: Mutex<(f32, u32)> = Mutex::new((1.0, 99));
     *STANDS.lock() = *now;
-    let by_mouse = BY_MOUSE.swap(false, Relaxed);
-    let (share, has, went) = PATH.lock().on(now, step, by_mouse);
-    let since = {
+    // (The game's update says so for a frame that this one may still draw behind: with long frames it came one too early or too late, and a frame the hand had turned had the engine's whole smear, among
+    // sharp ones. So it holds for two frames, whatever they take.)
+    let by_mouse = {
         let mut s = SINCE.lock();
-        *s = if by_mouse { 0.0 } else { (*s + step).min(1.0) };
-        *s
+        *s = if BY_MOUSE.swap(false, Relaxed) || crate::mouse::turns() { (0.0, 0) } else { ((s.0 + step).min(1.0), (s.1 + 1).min(99)) };
+        s.0 < CONSOLE || s.1 <= 2
     };
-    let some = since < CONSOLE && EVEN.load(Relaxed) && has.iter().chain(&went).all(|x| x.is_finite()) && has.iter().chain(&went).any(|x| x.abs() > 1e-5);
+    let (share, has, went) = PATH.lock().on(now, step, by_mouse);
+    let some = by_mouse && EVEN.load(Relaxed) && has.iter().chain(&went).all(|x| x.is_finite()) && has.iter().chain(&went).any(|x| x.abs() > 1e-5);
     *LACK.lock() = some.then(|| {
         let own = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|c| (0..3).map(|r| now[r][c] * v[r]).sum::<f32>()) };
         let way = |v: &[f32; 6]| ([0, 1, 2].map(|k| -v[k]), own([3, 4, 5].map(|k| v[k] / OFF)));

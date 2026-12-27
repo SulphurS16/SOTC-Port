@@ -523,6 +523,10 @@ fn mouse_sample(s: &Bindings, m: &mut MouseState, in_menu: bool) -> ((f32, f32),
             let secs = (dt.min(250.0) / 1000.0) as f32;
             let k = 1.0 / FULL_RATE / secs.max(1e-3);
             m.rs = ((dx as f32 * k * sx).clamp(-1.0, 1.0), (dy as f32 * k * sy).clamp(-1.0, 1.0));
+            // (What it turns there blurs as little as in play.)
+            if m.rs != (0.0, 0.0) {
+                crate::native::camera::BY_MOUSE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         } else if !in_menu && (dx != 0 || dy != 0) {
             // The game camera is not updating (another camera is in charge):
             // the motion is dropped, never turned into stick input.
