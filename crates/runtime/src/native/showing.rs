@@ -551,7 +551,7 @@ pub fn status() -> String {
     g.sort_by(f32::total_cmp);
     let middle = g[g.len() / 2];
     let off = g.iter().filter(|x| (*x - middle).abs() > 0.25 * middle).count();
-    format!("{} pictures shown, {middle:.2} ms apart (middle), {} % of them a quarter off that, the longest {:.1}; {} at their moment, {} done later than that{evenly}", g.len(), 100 * off / g.len(), g[g.len() - 1], s[0], s[1])
+    format!("{} pictures shown, {middle:.2} ms apart (middle), {} % of them a quarter off that, the longest {:.1}; {} at their moment, {} done later than that{evenly}{}", g.len(), 100 * off / g.len(), g[g.len() - 1], s[0], s[1], super::latency::lead())
 }
 
 // --- Over the picture --------------------------------------------------------------------------------------------------------------
