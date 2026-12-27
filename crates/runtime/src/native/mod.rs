@@ -57,6 +57,19 @@ fn window(a: u64) -> usize {
 static CORE: OnceLock<&'static gnm::Core> = OnceLock::new();
 /// The file that says for which card, driver and translator all known programs were prepared, and what goes into it.
 static PREPARED: OnceLock<(std::path::PathBuf, String)> = OnceLock::new();
+/// While programs are brought from the disk to be held ready: other programs may fill the PC meanwhile, and what isn't there yet stays on the disk then. (Every two seconds.)
+fn memory_for_programs() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p = core().programs;
+    if p.rests.load(Relaxed) || p.settled() {
+        return;
+    }
+    let free = crate::hwprobe::memory_mib().1;
+    if free < 2_500 {
+        p.rests.store(true, Relaxed);
+        crate::info!("native: only {free} MiB of memory are free: programs that aren't ready yet rest on the disk");
+    }
+}
 /// The kept pipelines are there and couldn't be read at the start: they aren't written over.
 static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// All known programs are made (`hold`, `prepare`): later starts don't wait for them. `all`: those nobody was ever seen to use as well.
