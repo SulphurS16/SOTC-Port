@@ -1398,6 +1398,8 @@ fn driver_cache(paths: &config::Paths) -> String {
 }
 
 fn main() {
+    // (A panic of the port's own ends the program at once, `panic = "abort"`: its words were lost with a console nobody sees, and the log just stopped. Seen on 2026-12-27.)
+    std::panic::set_hook(Box::new(|i| crate::log::last_words(format_args!("the port stopped itself, it {i}"))));
     falloc::ON.store(tune::get(tune::FAST_ALLOC) != 0, std::sync::atomic::Ordering::Relaxed);
     // The guest address range must be reserved before the process grows.
     if let Err(e) = mem::reserve_guest_range() {

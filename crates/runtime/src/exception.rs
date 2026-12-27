@@ -1102,7 +1102,8 @@ pub fn fault(from: &str) -> Result<(), String> {
             fault_if(3)
         })),
         "driver" => crate::native::DEAF.store(true, Ordering::SeqCst),
-        _ => return Err("fault library|hook|thread|driver".into()),
+        "panic" => drop(std::thread::Builder::new().name("faulting".into()).spawn(|| panic!("a panic, as asked"))),
+        _ => return Err("fault library|hook|thread|driver|panic".into()),
     }
     Ok(())
 }
