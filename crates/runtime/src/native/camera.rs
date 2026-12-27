@@ -269,6 +269,8 @@ pub struct Lack {
     pub has: Way,
     pub all: Way,
     pub mouse: Way,
+    /// How far the hand turned it lately (radians).
+    pub hand: f32,
     /// The projection's first two scales.
     pub sees: [f32; 2],
 }
@@ -300,7 +302,7 @@ pub fn seen(now: &Rows, step: f32, sees: [f32; 2]) {
         let own = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|c| (0..3).map(|r| now[r][c] * v[r]).sum::<f32>()) };
         let way = |v: &[f32; 6]| ([0, 1, 2].map(|k| -v[k]), own([3, 4, 5].map(|k| v[k] / OFF)));
         let about = orbit(now, [went[0], went[1], went[2]], f32::from_bits(BEHIND.load(Relaxed)));
-        Lack { has: way(&has), all: way(&went), mouse: (way(&went).0, own(about)), sees }
+        Lack { has: way(&has), all: way(&went), mouse: (way(&went).0, own(about)), hand: hand.unwrap_or(0.0), sees }
     });
     SHARE.store(if EVEN.load(Relaxed) && share.is_finite() { share } else { 1.0 }.to_bits(), Relaxed);
 }

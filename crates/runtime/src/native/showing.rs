@@ -198,9 +198,9 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
     }
     if super::between::on() || TIMES.waiting() {
         drop(g);
-        TIMES.coming(Coming { free: f, submission: n, part: None, moment: super::latency::begun(number), handed: Instant::now() });
+        TIMES.coming(Coming { free: f, submission: n, part: None, moment: super::latency::shows(number), handed: Instant::now() });
     } else {
-        MutexGuard::unlocked(&mut g, || super::frame::turn(super::latency::begun(number)));
+        MutexGuard::unlocked(&mut g, || super::frame::turn(super::latency::shows(number)));
         if let Some(w) = g.as_mut() {
             show(w, f);
         }

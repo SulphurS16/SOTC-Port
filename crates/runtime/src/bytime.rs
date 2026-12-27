@@ -413,7 +413,19 @@ static FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// `native steps even|clock`.
 pub static EVEN_STEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// How far the evened steps are behind the clock where the frame under way began (seconds): so long before that is the moment it shows, everything in the world stands as it was then. Pictures are shown
+/// by that moment (`latency::shows`): by the beginnings alone, which jump where other programs hold the processor, what steps evenly came unevenly. (`native steps begun`: by those, to compare.)
+static BEHIND: AtomicU32 = AtomicU32::new(0);
+pub static BY_BEGINNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn behind() -> f32 {
+    if BY_BEGINNING.load(Relaxed) { 0.0 } else { f32::from_bits(BEHIND.load(Relaxed)) }
+}
+
 impl Even {
+    /// How far the steps are behind the clock (seconds; below 0: ahead).
+    fn behind(&self) -> f32 {
+        if self.n >= EVEN && self.owed.abs() < 0.1 { self.owed } else { 0.0 }
+    }
     /// The step for a frame begun `d` seconds after the last; 0: the clock's own.
     fn step(&mut self, d: f32) -> f32 {
         let known = self.n.min(EVEN);
@@ -458,6 +470,7 @@ pub fn begun() {
     let now = std::time::Instant::now();
     let d = s.last.replace(now).map_or(1.0, |t| (now - t).as_secs_f32());
     let step = if EVEN_STEPS.load(Relaxed) { s.step(d) } else { 0.0 };
+    BEHIND.store(s.behind().to_bits(), Relaxed);
     PRETEND.store(step.to_bits(), Release);
     // (The clock's own length isn't known before the game has worked it out: the last one's stands for it.)
     crate::shares::begun(if step > 0.0 { step } else { last_step() });

@@ -292,7 +292,12 @@ pub fn control(line: &str) {
         // pieces [frames]: what the game tells the card anew each frame, by who asks for the memory.
         Some("pieces") => super::memory::PIECES.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(8), Relaxed),
         // steps even|clock: the game's steps made even, or each as long as the clock says (`bytime::Even`).
-        Some("steps") => crate::bytime::EVEN_STEPS.store(w.next() != Some("clock"), Relaxed),
+        // steps even|clock|begun: even ones, and pictures shown by them; as the clock has them; even ones, and pictures shown by when their frames began.
+        Some("steps") => {
+            let how = w.next();
+            crate::bytime::EVEN_STEPS.store(how != Some("clock"), Relaxed);
+            crate::bytime::BY_BEGINNING.store(how == Some("begun"), Relaxed);
+        }
         // alone 0|1: draws of depth alone with each material's own programs, or with those that stand in for all alike (`gnm::programs::Programs::depth_alone`);
         // alone bare: those without a pixel program instead of ours that does nothing (from the next start of a pipeline on: a trial).
         Some("alone") => {

@@ -269,7 +269,7 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
         super::camera::seen(&camera, steps[0], unsafe { [rd(projection), rd(projection + 20)] });
         super::drapes::AT.store(time.to_bits(), Relaxed);
         if super::watching::on() {
-            super::watching::newest(super::watching::Newest { camera, time, steps });
+            super::frame::seen(super::watching::Newest { camera, time, steps });
         }
     }
     if !on() {
@@ -289,11 +289,36 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
             cloths: std::mem::take(&mut *CLOTHS.lock()),
         }
     };
-    static LAST: Mutex<Option<Rows>> = Mutex::new(None);
-    let (far, turned) = LAST.lock().replace(k.camera).map_or((0.0, 0.0), |l| view::apart(&l, &k.camera));
+    // (The camera of the frame before, and how far it had turned by then.)
+    static LAST: Mutex<(Option<Rows>, f32)> = Mutex::new((None, 0.0));
+    {
+        let mut l = LAST.lock();
+        let (far, turned) = l.0.replace(k.camera).map_or((0.0, 0.0), |l| view::apart(&l, &k.camera));
+        let before = std::mem::replace(&mut l.1, turned);
+        WIDER.store(if elsewhere(far, turned, before, k.step, k.hand()) { 0.0 } else { wider(far, turned, k.hand()) }.to_bits(), Relaxed);
+    }
     VIEW.store(projection - VIEW_PROJECTION, Relaxed);
-    WIDER.store(wider(far, turned).to_bits(), Relaxed);
     super::frame::known(Box::new(k));
+}
+
+impl Known {
+    /// How far the hand turned the view lately (degrees), and how far from the eye that is about which it goes (metres).
+    fn hand(&self) -> (f32, f32) {
+        self.lack.map_or((0.0, 0.0), |l| (l.hand.to_degrees(), f32::from_bits(super::camera::BEHIND.load(Relaxed))))
+    }
+}
+/// How far the eye went because the hand turned the view about whom it follows.
+fn round(turned: f32, (hand, about): (f32, f32)) -> f32 {
+    if hand > 0.0 { 2.0 * about * (turned.min(1.6 * hand + 5.0).min(180.0) / 2.0).to_radians().sin() } else { 0.0 }
+}
+/// Whether the camera was put somewhere else from one frame to the next instead of going there: `far` metres off, `turned` by so many degrees, after `before` in the frame before that.
+///
+/// A flick of the mouse turns as far as a cut where frames are long, 600 degrees a second at 30 a second: but it comes out of a turn, a cut out of nothing (after another port), or the hand
+/// did it, which is known. And the eye goes about whom it follows with it: at 700 degrees a second and five metres faster than anything else here. (Until 2026-12-27 that was a cut, and in the fastest part of
+/// a flick pictures came at half their rate.)
+fn elsewhere(far: f32, turned: f32, before: f32, step: f32, hand: (f32, f32)) -> bool {
+    let by_hand = if hand.0 > 0.0 { 1.6 * hand.0 + 5.0 } else { 0.0 };
+    far > FAR.0.max(FAST.0 * step) + 1.3 * round(turned, hand) || turned > FAR.1.max(2.5 * before.min(45.0)).max(by_hand)
 }
 
 /// The main view of the frame the engine is making (`look`), and how much wider it is to be culled for the pictures between that frame and the
@@ -307,8 +332,10 @@ const VIEW_WAY: u64 = 0xC4;
 /// The engine leaves out what a frame's own camera doesn't see, before the next one is known. So the camera is taken to go on as it went,
 /// somewhat faster; with that much more to every side nothing is missing along the edge it turns to. (Something two metres away goes by
 /// at the side as fast as the way says.)
-fn wider(far: f32, turned: f32) -> f32 {
-    if far > 2.0 * FAR.0 || turned > FAR.1 { 0.0 } else { (0.3 + 1.25 * turned).to_radians() + (far.min(FAR.0) / 2.0).atan() }
+fn wider(far: f32, turned: f32, hand: (f32, f32)) -> f32 {
+    // (Pictures between go three quarters of the way at most. What the eye goes about whom it follows is in the turn already.)
+    let aside = (far - round(turned, hand)).clamp(0.0, FAR.0);
+    ((0.3 + (1.25 * turned).min(6.0 + 0.75 * turned)).to_radians() + (aside / 2.0).atan()).min(0.75)
 }
 /// A projection that sees `more` radians further to every side.
 fn opened(p: &mut [f32; 16], more: f32) {
@@ -887,10 +914,8 @@ impl Between {
         let wider = (0..2).map(|k| next.sees[k] / p.known.sees[k]).fold((1.0f32, 1.0f32), |a, x| (a.0.min(x), a.1.max(x)));
         // (The free camera and photo mode draw from another place than the engine's own view: where that goes isn't known in time.)
         let own = view::apart(&from, &p.known.camera);
-        // (A flick of the mouse turns as far as a cut where frames are long, 600 degrees a second at 30 a second: but it comes out of a turn, a cut out of nothing.
-        // After another port.)
         let before = std::mem::replace(&mut self.turned, turned);
-        if far > FAR.0.max(FAST.0 * next.step) || turned > FAR.1.max(2.5 * before.min(45.0)) || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
+        if elsewhere(far, turned, before, next.step, next.hand()) || wider.0 < 0.8 || wider.1 > 1.25 || own.0 > 0.05 || own.1 > 0.2 {
             COUNTS[3].fetch_add(1, Relaxed);
             SHARE.store(1, Relaxed);
             return Ok(0);
@@ -949,8 +974,8 @@ impl Between {
             if k + 1 == n {
                 l.push(self.after(p, &carried, gone)?);
             }
-            // (The moment it shows: so far from the frame's beginning to the next one's.)
-            let moment = super::latency::begun(p.number).zip(super::latency::begun(p.number + 1)).map(|(a, b)| a + b.saturating_duration_since(a).mul_f32(f));
+            // (The moment it shows: so far from the frame's to the next one's.)
+            let moment = super::latency::shows(p.number).zip(super::latency::shows(p.number + 1)).map(|(a, b)| a + b.saturating_duration_since(a).mul_f32(f));
             last = showing::more(image, &p.picture, p.entry, l, f, moment)?;
             particles::handed(last);
             if let Some(f) = film {
@@ -1216,7 +1241,7 @@ fn check(lists: &[Tape], kept: &[Kept], picture: &Arc<Image>) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{Pace, opened, wider};
+    use super::{Pace, elsewhere, opened, round, wider};
 
     #[test]
     fn put_somewhere_else() {
@@ -1242,7 +1267,25 @@ mod tests {
         opened(&mut p, 2f32.to_radians());
         assert!(((1.0 / p[0]).atan().to_degrees() - 37.0).abs() < 1e-3 && ((1.0 / p[5]).atan().to_degrees() - 23.5).abs() < 1e-3);
         assert_eq!((p[11], p[14]), (1.0, 0.1));
-        // A camera that stands: a third of a degree; one put somewhere else: nothing lies between.
-        assert!((wider(0.0, 0.0).to_degrees() - 0.3).abs() < 1e-4 && wider(5.0, 0.0) == 0.0 && wider(0.05, 3.0).to_degrees() > 4.0);
+        // A camera that stands: a third of a degree. A flick of the hand: more than half of its way in a frame, whatever the eye goes with it; never more than 43.
+        let hand = (22.0, 5.0);
+        assert!((wider(0.0, 0.0, (0.0, 0.0)).to_degrees() - 0.3).abs() < 1e-4 && wider(0.05, 3.0, (0.0, 0.0)).to_degrees() > 4.0);
+        assert!((14.0..25.0).contains(&wider(round(22.0, hand), 22.0, hand).to_degrees()) && wider(9.0, 90.0, hand) <= 0.75);
+    }
+
+    #[test]
+    fn a_turn_of_the_hand_and_a_cut() {
+        const NOBODY: (f32, f32) = (0.0, 0.0);
+        // At 30 frames a second, about somebody five metres off: 22 degrees in a frame and 1.9 metres; and at once from rest.
+        let hand = (24.0, 5.0);
+        let far = round(22.0, hand);
+        assert!((1.8..2.0).contains(&far));
+        assert!(!elsewhere(far, 22.0, 18.0, 0.033, hand) && !elsewhere(far, 22.0, 0.5, 0.033, hand) && elsewhere(far, 22.0, 18.0, 0.033, NOBODY));
+        // A cut of a scene, while the hand moves a little or not at all; a small one.
+        for h in [(4.0, 5.0), NOBODY] {
+            assert!(elsewhere(6.0, 50.0, 1.0, 0.033, h) && elsewhere(3.0, 10.0, 1.0, 0.033, h) && elsewhere(5.0, 0.0, 0.0, 0.004, h));
+        }
+        // Riding, and an arrow's flight with the camera behind it.
+        assert!(!elsewhere(0.6, 2.0, 2.0, 0.033, NOBODY) && !elsewhere(1.4, 0.0, 0.0, 0.033, NOBODY));
     }
 }

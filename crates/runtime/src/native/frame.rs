@@ -49,6 +49,9 @@ enum Message {
     Alone,
     /// What is known of the frame whose lists come next (`between::look`).
     Known(Box<super::between::Known>),
+    /// Its view for the check of the pictures, which is told them in the order of the frames too. (Taken as it was newest when a picture was done, one in ten had the next frame's, and the frame
+    /// after that none of its own: a hand's turn looked as if it stood still for a picture and jumped, 2026-12-27.)
+    Seen(super::watching::Newest),
 }
 
 /// A frame's end as the game's threads leave it.
@@ -90,6 +93,7 @@ fn send(m: Message) {
                                 done(n);
                             }
                         }
+                        Message::Seen(s) => super::watching::newest(s),
                         Message::Known(k) => {
                             if let Some(n) = between.known(k) {
                                 done(n);
@@ -140,6 +144,9 @@ fn done(n: u64) {
 /// `between::look`.
 pub fn known(k: Box<super::between::Known>) {
     send(Message::Known(k));
+}
+pub fn seen(s: super::watching::Newest) {
+    send(Message::Seen(s));
 }
 
 fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
@@ -287,6 +294,7 @@ pub fn wait_frame(label: u64, want: u64) {
     super::latency::begin(ended + 1);
     WAITED.fetch_add(from.elapsed().as_micros() as u64, Relaxed);
     crate::bytime::begun();
+    super::latency::evened(ended + 1, crate::bytime::behind());
     super::strands::FRAME.fetch_add(1, Relaxed);
     super::hung::FRAME.fetch_add(1, Relaxed);
 }

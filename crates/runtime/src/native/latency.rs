@@ -418,6 +418,19 @@ pub(super) fn begun(frame: u64) -> Option<Instant> {
     b.1.filter(|_| b.0 == frame)
 }
 
+/// Which moment a frame shows (`bytime::behind`): known once its step is.
+static SHOWS: Mutex<[(u64, Option<Instant>); 64]> = Mutex::new([(0, None); 64]);
+/// `frame` begins `behind` seconds after the moment it shows.
+pub(super) fn evened(frame: u64, behind: f32) {
+    let m = begun(frame).and_then(|t| if behind >= 0.0 { t.checked_sub(Duration::from_secs_f32(behind)) } else { Some(t + Duration::from_secs_f32(-behind)) });
+    SHOWS.lock()[frame as usize % 64] = (frame, m);
+}
+/// The moment that frame shows, if it is one of the last.
+pub(super) fn shows(frame: u64) -> Option<Instant> {
+    let s = SHOWS.lock()[frame as usize % 64];
+    s.1.filter(|_| s.0 == frame)
+}
+
 /// What was told to Reflex last.
 static TOLD: Mutex<Option<Sleep>> = Mutex::new(None);
 
