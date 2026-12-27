@@ -39,6 +39,8 @@ struct State {
     again: Option<usize>,
 }
 static STATE: parking_lot::Mutex<Option<State>> = parking_lot::Mutex::new(None);
+/// What the second time takes of the first (a ninth: 26 s after 227, 2026-12-27).
+const SECOND: usize = 9;
 
 /// A line for whoever started it. False: nobody reads it any more.
 pub fn say(t: &str) -> bool {
@@ -70,10 +72,10 @@ pub fn tick() -> bool {
             s.of = s.of.max(left).max(1);
             if there { s.of - left } else { 0 }
         }
-        Some(all) => s.of + s.of / 20 * all.saturating_sub(left) / all.max(1),
+        Some(all) => s.of + s.of / SECOND * all.saturating_sub(left) / all.max(1),
     };
     let now = now.max(s.done);
-    if (now != s.done || s.done == 0) && !say(&format!("{now} {}", s.of + s.of / 20)) {
+    if (now != s.done || s.done == 0) && !say(&format!("{now} {}", s.of + s.of / SECOND)) {
         return true;
     }
     s.done = now;

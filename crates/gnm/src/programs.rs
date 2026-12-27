@@ -470,6 +470,8 @@ struct Sets {
     all: Vec<&'static [u32]>,
     by: HashMap<&'static [u32], u16>,
     known: HashMap<u64, Vec<Vec<u32>>>,
+    /// Those known before this session: what draws while everything is prepared (the title's world) tells of a program's layouts only by chance.
+    before: HashSet<u64>,
     file: Option<std::fs::File>,
 }
 
@@ -489,6 +491,7 @@ impl Sets {
             let mut w = l.split_whitespace();
             let Some(h) = w.next().and_then(|h| u64::from_str_radix(h, 16).ok()) else { continue };
             let Ok(f) = w.map(|x| u32::from_str_radix(x, 16)).collect::<Result<Vec<_>, _>>() else { continue };
+            self.before.insert(h);
             let k = self.known.entry(h).or_default();
             if !f.is_empty() && f.len() <= shaders::MOST_FORMATS && k.len() < SETS && !k.contains(&f) {
                 k.push(f);
@@ -1543,14 +1546,15 @@ impl Programs {
             let _ = self.timed(p, &v, "many at once").and_then(|(_, m)| if !AGAIN.load(Relaxed) && self.g.compute_kept(&m, lanes) { Ok(()) } else { self.g.compute(&m, lanes).map(drop) });
         }
     }
-    /// The sets of formats a vertex program's buffers are known to have, or will have by where they lie; none: nobody knows.
+    /// The sets of formats a vertex program's buffers are known to have, and will have by where they lie; none: nobody knows.
     fn likely_sets(&self, p: &'static Program) -> Vec<u16> {
-        let l = p.known_sets();
-        if !l.is_empty() || p.source.stage != Stage::Vertex || !FORMATS.load(Relaxed) {
-            return l;
+        // (Both: until 2026-12-27 only the known ones where there were any, and a mesh of the ordinary kind had to wait where the program had been met with a rare one.)
+        if p.source.stage == Stage::Vertex && FORMATS.load(Relaxed) {
+            for w in self.shader(p).and_then(|s| s.formats.places().map(crate::rules::formats)).unwrap_or_default() {
+                self.set(&p.sets, 0, &w);
+            }
         }
-        let sets = self.shader(p).and_then(|s| s.formats.places().map(crate::rules::formats)).unwrap_or_default();
-        sets.iter().map(|w| self.set(&p.sets, 0, w)).filter(|n| *n != 0).collect()
+        p.known_sets()
     }
     fn put_by_as(&self, p: &'static Program, edition: u8) -> bool {
         let (stage, again) = (p.source.stage, AGAIN.load(Relaxed));
@@ -1567,7 +1571,7 @@ impl Programs {
             !again && self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok()
         };
         // (Whose layouts are known from play, by its number.)
-        let met = |n: u64| self.sets.read().known.contains_key(&n);
+        let met = |n: u64| self.sets.read().before.contains(&n);
         // (The general form, which reads the formats while running, for all others: a mesh in a layout nobody foresaw takes that at once (`Planned::instead`); by the rules alone that was 66 of 2,398. It is
         // the dearest of all to compile, four times as dear as an exact one. Until 2026-12-27 it was left out where a layout was foreseen, and such a mesh had to wait; another port
         // found it the night before, 475582eb.)
@@ -1583,8 +1587,10 @@ impl Programs {
             let m = if record == NO_RECORD && flips == 0 { self.module(p, edition) } else { self.variant(p, edition, 0, flips, record) };
             let Some(m) = m else { return false };
             if let Some(s) = stand {
+                for w in s.formats.places().map(crate::rules::formats).unwrap_or_default() {
+                    self.set(&s.sets, 0, &w);
+                }
                 let k = s.sets.iter().map(|x| x.load(Acquire)).take_while(|x| *x != 0).map(|x| x as u16).collect::<Vec<_>>();
-                let k = if k.is_empty() { s.formats.places().map(crate::rules::formats).unwrap_or_default().iter().map(|w| self.set(&s.sets, 0, w)).collect() } else { k };
                 if let Some(m) = self.variant(s.program, 0, POSITION, 0, record) {
                     k.iter().chain(Some(&0).filter(|_| k.is_empty() || !met(s.number))).for_each(|f| _ = one(m, *f));
                     m.let_go();
@@ -2067,14 +2073,28 @@ impl Programs {
         Ok(d)
     }
 
+    /// What of a pipeline isn't among what was prepared, for the log.
+    fn lacks(&self, k: &Key, d: &PipelineDesc) -> String {
+        let front = |f: u16| d.vertex.is_some_and(|m| self.g.part_kept(&self.part_of(m, if d.wireframe { LINES_PART } else { FRONT_PART }, f, d.corners), false));
+        let mut l = String::new();
+        if !front(k.formats) {
+            l += &format!("; not there: its vertex program for {:x?}{}", self.words_of(k.formats), if k.formats != 0 && front(0) { "" } else { " and in general" });
+        }
+        if d.pixel.is_some_and(|m| !self.g.part_kept(&self.part_of(m, PIXEL_PART, 0, None), true)) {
+            l += &format!("; not there: its pixel program, edition {}", k.editions[1]);
+        }
+        l
+    }
+
     pub(crate) fn make(&self, k: &Key) -> Result<Pipeline, String> {
         // SAFETY: as above.
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let d = self.described(k)?;
         self.made.fetch_add(1, Relaxed);
         // (Where the driver can't join a program's halves it is made in one piece.)
+        let lacks = if WHOLE.load(Relaxed) { self.lacks(k, &d) } else { String::new() };
         let r = told(
-            || format!("the pipeline of {} with {}: {}", v.name, p.map_or("no pixel program", |p| &p.name), self.as_kept(k).said()),
+            || format!("the pipeline of {} with {}: {}{lacks}", v.name, p.map_or("no pixel program", |p| &p.name), self.as_kept(k).said()),
             || {
                 if self.g.caps.parts {
                     self.join(&d, k.formats).or_else(|e| {
