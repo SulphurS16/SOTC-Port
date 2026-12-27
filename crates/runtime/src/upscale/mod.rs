@@ -267,12 +267,12 @@ pub fn available(m: Method) -> Result<(), String> {
         Method::Game => Ok(()),
         Method::Fsr => {
             if has("amd_fidelityfx_loader_vk.dll") && has("amd_fidelityfx_upscaler_vk.dll") {
-                Ok(())
+                microsofts().map_err(|n| format!("AMD FSR {n}"))
             } else {
                 Err("AMD FSR's libraries are not in the upscalers folder".into())
             }
         }
-        Method::Xess => if has("libxess.dll") { Ok(()) } else { Err("Intel XeSS's libxess.dll is not in the upscalers folder".into()) },
+        Method::Xess => if has("libxess.dll") { microsofts().map_err(|n| format!("Intel XeSS {n}")) } else { Err("Intel XeSS's libxess.dll is not in the upscalers folder".into()) },
         Method::Dlss if dlss::NO_ROOM.load(Ordering::Relaxed) => Err("another program holds the memory NVIDIA DLSS needs".into()),
         Method::Dlss => {
             let c = ctx();
@@ -289,6 +289,19 @@ pub fn available(m: Method) -> Result<(), String> {
                 Err("NVIDIA's nvngx_dlss.dll is not in the upscalers folder (see the readme: it is not included)".into())
             }
         }
+    }
+}
+
+/// What AMD's and Intel's libraries are built upon: Microsoft's runtime for C++, which nearly every PC has from some other program, but a fresh Windows doesn't. (After another port.
+/// `SOTC_NO_RUNTIME=1`: as if it weren't there.)
+fn microsofts() -> Result<(), String> {
+    let system = std::env::var_os("SystemRoot").map(|r| std::path::Path::new(&r).join("System32"));
+    let beside = sotc_config::paths::Paths::current().exe_dir.clone();
+    let there = |n: &str| system.iter().chain([&beside]).chain(&folders()).any(|d| d.join(n).is_file());
+    let without = std::env::var_os("SOTC_NO_RUNTIME").is_some();
+    match ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].into_iter().find(|n| without || !there(n)) {
+        None => Ok(()),
+        Some(n) => Err(format!("needs Microsoft's Visual C++ runtime, which this PC lacks ({n})")),
     }
 }
 
