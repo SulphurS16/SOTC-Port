@@ -807,7 +807,9 @@ impl Programs {
                     if let Some(p) = kept {
                         COMPUTING[0].fetch_add(1, Relaxed);
                         counted = Some(0);
-                        resting = self.resting() && !self.recent.lock().dispatches_soon(p.hash);
+                        // (While nobody plays none is wanted soon: what a start draws first is put by like all others, in every form. Taken for play it was made ready in its first form alone,
+                        // and 27 of the forms that take notes were compiled in a new player's first minutes, 2026-12-27.)
+                        resting = self.resting() && (NOBODY_PLAYS.load(Relaxed) || !self.recent.lock().dispatches_soon(p.hash));
                         break (p, p.edition());
                     }
                     // (Compute programs nothing is known to dispatch: with the list the port carries, after all that is known to be
