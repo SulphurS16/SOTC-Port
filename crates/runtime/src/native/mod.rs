@@ -64,7 +64,7 @@ fn stands_back(f: &std::fs::File) {
         struct Hint(FILE_IO_PRIORITY_HINT_INFO);
         let h = Hint(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
         // SAFETY: an open file of ours, and a structure of the size told.
-        if unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileIoPriorityHintInfo, (&raw const h).cast(), size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32) } == 0 {
+        if unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileIoPriorityHintInfo, (&raw const h.0).cast(), size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32) } == 0 {
             crate::info!("native: the kept programs are read like any file ({})", std::io::Error::last_os_error());
         }
     }
@@ -376,7 +376,8 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         crate::info!("native: programs that aren't known to be needed are made when they are ({} MiB of memory, {} MiB on the card)", ram, g.caps.video_memory >> 20);
     }
     // (Whether this driver compiled for this translator before: else the first loading screen waits for all the list names.)
-    let stamp = format!("{} {} {:x}\n", g.caps.name, g.caps.driver, gnm::translations::version());
+    // (And this version of the port: another one may prepare more, or mend a program. What is kept already isn't made again then.)
+    let stamp = format!("{} {} {:x} {}\n", g.caps.name, g.caps.driver, gnm::translations::version(), env!("CARGO_PKG_VERSION"));
     let file = cache.with_file_name("native-prepared.txt");
     let kept = sotc_config::files::read_text(&file).ok().flatten().unwrap_or_default();
     let warm = !cold() && kept.starts_with(&stamp);

@@ -680,7 +680,7 @@ impl Programs {
         shaders::Program::all(file)
             .into_iter()
             .map(|p| {
-                let source = match p {
+                let mut source = match p {
                     Ok(p) => p,
                     Err(e) => {
                         gpu::say(1, &format!("{name}: {e}"));
@@ -698,6 +698,7 @@ impl Programs {
                     return Some(*p);
                 }
                 let code = shaders::program::hash(&source.code);
+                mend(code, &mut source.code);
                 let p: &'static Program = Box::leak(Box::new(Program {
                     hash: h,
                     code,
@@ -2145,6 +2146,20 @@ fn compute_first() -> bool {
 pub fn compute_later() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOTC_COMPUTE_LATER").is_ok_and(|v| v == "1"))
+}
+
+/// Programs of the game's that a PC's card trips over, mended as they are loaded. (They keep the numbers they are known by.)
+///
+/// `VirtualGeometryAmbientSound` works out what grows about the listener, for the sound of leaves, whenever the camera comes to another cell of seven metres: every triangle of the ground is looked at for
+/// each of nineteen cells, and each group of 64 adds what it found to its cell's number, by trying until no other group was faster. Nearly all find nothing and add that too. A console runs some hundred
+/// groups side by side, this card thousands, all at the same number: 14 to 26 ms at a stroke, and the opening's scene in the forest by night stood still a dozen times (2026-12-27). A group that found
+/// nothing leaves the number alone now: where its first lane goes on alone, the branch for the others gives its place to a look at what was counted (what follows does nothing without a lane, as after
+/// the branch).
+fn mend(code: u64, words: &mut [u32]) {
+    if code == 0x36b6_427b_4ad4_d34a && words.get(0x698 / 4).is_some_and(|w| w >> 16 == 0xBF88) {
+        // v_cmpx_ne_u32 vcc, 0, v10
+        words[0x698 / 4] = 0x7DAA_1480;
+    }
 }
 
 /// (Trial, `SOTC_COMPUTE_ORDER=loaded`) compute programs made in the order the game loads them instead of the largest first.
