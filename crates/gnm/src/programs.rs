@@ -1523,6 +1523,9 @@ impl Programs {
             let k = crate::rules::images(p.family, p.source.stage, &s.sources);
             for e in k.iter().filter_map(|k| p.edition_with(k, false)).chain([0]).filter(|e| *e != edition).collect::<std::collections::BTreeSet<_>>() {
                 self.put_by_as(p, e);
+                if NOBODY_PLAYS.load(Relaxed) && p.source.stage == Stage::Compute {
+                    self.put_by_forms(p, e);
+                }
             }
         }
         done
