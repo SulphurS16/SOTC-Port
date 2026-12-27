@@ -530,6 +530,8 @@ fn told<T>(what: impl FnOnce() -> String, f: impl FnOnce() -> T) -> T {
 }
 /// Nobody plays (`--prepare`): the helpers may have the whole processor. (Before the first of them starts.)
 pub static NOBODY_PLAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The second time through what play is known to need (`Programs::through`): made from what is kept, and let go.
+static AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Threads waiting for a pipeline being made: while there are any, the helpers run at an ordinary priority (below it otherwise, so
 /// that they don't hold the game up). On a processor other programs kept busy the helpers got next to no time while a first start's
 /// world stood still, waiting for what they were to make (2026-12-22).
@@ -850,7 +852,7 @@ impl Programs {
                     match later {
                         Some(s) => {
                             drop(q);
-                            if !self.resting() || self.soon(&self.as_kept(&s.key)) || !self.rest(&s.key) {
+                            if !AGAIN.load(Relaxed) && (!self.resting() || self.soon(&self.as_kept(&s.key))) || !self.rest(&s.key) {
                                 s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
                             }
                             self.storing.fetch_sub(1, Relaxed);
@@ -995,6 +997,29 @@ impl Programs {
     /// How many pipelines and compute programs the lists name (earlier runs', the one the port carries).
     pub fn known(&self) -> usize {
         self.carried.load(Relaxed) + self.listed.load(Relaxed)
+    }
+    /// While nobody plays, once everything is compiled and kept: what play is known to need is made once more, now from what is kept, as play makes it, and let go. False: it was already.
+    ///
+    /// Only then the driver's own cache has it. A kept program costs NVIDIA's driver 6 to 10 ms the first time and 1 ms once that cache knows it, and what is compiled to be kept doesn't go there: after the
+    /// preparing it held 16 MB, after a player's first start 276. So that first start took 10 to 17 s and all the helpers to bring everything in, just while the logos were shown, at 40 ms a frame on a
+    /// busy PC; the second 4 (2026-12-27).
+    pub fn through(&self) -> bool {
+        if AGAIN.swap(true, Relaxed) {
+            return false;
+        }
+        let computes: Vec<&'static Program> = self.by_hash.lock().values().filter(|p| p.source.stage == Stage::Compute).copied().collect();
+        let known: Vec<_> = {
+            let d = self.dispatched.lock();
+            computes.into_iter().filter_map(|p| d.0.get(&p.hash).map(|i| (*i, p))).collect()
+        };
+        let pipelines: Vec<&'static Planned> = self.pipelines.read().values().copied().collect();
+        gpu::say(0, &format!("once more from what is kept: {} pipelines and {} compute programs play is known to need", pipelines.len(), known.len()));
+        self.kept_computes.lock().extend(known);
+        self.later.lock().extend(pipelines);
+        // (Under the queue's lock, so that no helper misses it on its way to sleep.)
+        let _q = self.queue.lock();
+        self.more.notify_all();
+        true
     }
     /// No helper is at work.
     pub fn idle(&self) -> bool {
@@ -1486,7 +1511,7 @@ impl Programs {
         }
         for e in l.into_iter().filter(|e| !p.of(*e).moves) {
             let v = Variant { images: if e == 0 { vec![] } else { p.of(e).images.clone() }, many: true, ..Default::default() };
-            let _ = self.timed(p, &v, "many at once").and_then(|(_, m)| if self.g.compute_kept(&m, lanes) { Ok(()) } else { self.g.compute(&m, lanes).map(drop) });
+            let _ = self.timed(p, &v, "many at once").and_then(|(_, m)| if !AGAIN.load(Relaxed) && self.g.compute_kept(&m, lanes) { Ok(()) } else { self.g.compute(&m, lanes).map(drop) });
         }
     }
     /// The sets of formats a vertex program's buffers are known to have, or will have by where they lie; none: nobody knows.
@@ -1509,7 +1534,7 @@ impl Programs {
         let done = if p.source.stage == Stage::Compute {
             let Some(s) = self.shader(p) else { return false };
             let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
-            self.g.compute_kept(m, lanes) || self.g.compute(m, lanes).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).is_ok()
+            !AGAIN.load(Relaxed) && self.g.compute_kept(m, lanes) || self.g.compute(m, lanes).map_err(|e| gpu::say(2, &format!("{}: {e}", p.name))).is_ok()
         } else {
             let pixel = p.source.stage == Stage::Pixel;
             let l = self.likely_sets(p);
@@ -1600,7 +1625,7 @@ impl Programs {
         let Ok(d) = self.described(k) else { return false };
         let one = |m: &Module, kind: u8, f: u16| {
             let (d, pixel) = (self.part_of(m, kind, f, d.corners), kind == PIXEL_PART);
-            let done = self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok();
+            let done = !AGAIN.load(Relaxed) && self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok();
             m.let_go();
             done
         };

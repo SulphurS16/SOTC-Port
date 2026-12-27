@@ -35,6 +35,8 @@ struct State {
     /// How far it is, of how many: neither ever goes back.
     done: usize,
     of: usize,
+    /// The second time through what play is known to need (`gnm::programs::Programs::through`), of how many: the last twentieth of the way.
+    again: Option<usize>,
 }
 static STATE: parking_lot::Mutex<Option<State>> = parking_lot::Mutex::new(None);
 
@@ -52,7 +54,7 @@ pub fn tick() -> bool {
     let s = s.get_or_insert_with(|| {
         // (The player waits for it: at an ordinary priority.)
         p.hurry(true);
-        State { count: 0, since: Instant::now(), done: 0, of: 0 }
+        State { count: 0, since: Instant::now(), done: 0, of: 0, again: None }
     });
     let n = p.count();
     if n != s.count {
@@ -63,13 +65,24 @@ pub fn tick() -> bool {
     RESTS.store(there, Relaxed);
     let l = p.computes_left();
     let left = l.kept + l.pipelines + l.computes + l.others;
-    s.of = s.of.max(left).max(1);
-    let now = if there { (s.of - left).max(s.done) } else { 0 };
-    if (now != s.done || s.done == 0) && !say(&format!("{now} {}", s.of)) {
+    let now = match s.again {
+        None => {
+            s.of = s.of.max(left).max(1);
+            if there { s.of - left } else { 0 }
+        }
+        Some(all) => s.of + s.of / 20 * all.saturating_sub(left) / all.max(1),
+    };
+    let now = now.max(s.done);
+    if (now != s.done || s.done == 0) && !say(&format!("{now} {}", s.of + s.of / 20)) {
         return true;
     }
     s.done = now;
     if !there || left > 0 || p.waiting() > 0 || !p.idle() {
+        return false;
+    }
+    if p.through() {
+        let l = p.computes_left();
+        s.again = Some(l.kept + l.pipelines);
         return false;
     }
     p.hurry(false);
