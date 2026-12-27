@@ -16,6 +16,36 @@ own! {
     spring: 0x6127e0, fn(f32, f32, f32, f32, f32, f32, f32, f32, *mut f32, f32, f32) -> f32, spring;
     dangle(also): 0x655bc0, fn(f32, f32, f32, u64, u64, u64, u64, u64, u64), dangle;
     chance(also): 0x834a50, fn(f32, f32, f32, u64) -> u8, chance;
+    steps(also): 0xeddd20, fn(f32, u64, u64), steps;
+    steps_too(also): 0xd35f10, fn(f32, u64, u64), steps_too;
+}
+
+/// Above 240 frames a second a frame itself is shorter than a step of the console's (`Down`), and in a storm cloth flutters twice as far for want of what the longer step takes out of it: so it loses
+/// so much of its speed a second more for each step a second beyond the console's 240 (`f32` bits; `native shares cloth K`, 0: the game's way).
+pub static CALMER: AtomicU32 = AtomicU32::new(0x3de1_47ae); // 0.11
+static STEPS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+extern "sysv64" fn steps(frame: f32, state: u64, cloth: u64) {
+    if let Some(f) = own::steps() {
+        f(frame, state, cloth);
+    }
+    STEPS[0].fetch_add(1, Relaxed);
+    calmer(state);
+}
+extern "sysv64" fn steps_too(frame: f32, state: u64, cloth: u64) {
+    if let Some(f) = own::steps_too() {
+        f(frame, state, cloth);
+    }
+    STEPS[1].fetch_add(1, Relaxed);
+    calmer(state);
+}
+fn calmer(state: u64) {
+    // SAFETY: the solver's state just made: how many steps, one over that, a step's length, its share of the one before (what of a speed goes on).
+    unsafe {
+        let (step, k) = (rd::<f32>(state + 8), f32::from_bits(CALMER.load(Relaxed)));
+        if step > 0.0 && step < 1.0 / 240.0 && ON.load(Relaxed) {
+            wr(state + 0xc, rd::<f32>(state + 0xc) * (-k * (1.0 / step - 240.0) * step).exp());
+        }
+    }
 }
 
 /// What a number does once a frame.
@@ -32,6 +62,8 @@ enum Goes {
     Half,
     /// The game's own number: what uses it goes in the console's steps.
     Steps,
+    /// The half by which a number of steps is rounded to the nearest whole one: rounded down instead (with a little for a frame that is a hair short).
+    Down,
 }
 use Goes::*;
 /// The code in the hanging that reads: how much of his front's direction stays and how much of the new one comes; what draws his legs into line with his body; how much of the way out
@@ -62,6 +94,11 @@ const PLACES: &[(u32, u32, u64, f32, Goes)] = &[
     (0x769d10, 0x769d18, 0x12817c4, 0.002, Takes),
     (0x76a10a, 0x76a112, 0x12817c8, 0.004, Takes),
     (0x76a4c7, 0x76a4cf, 0x12817cc, 0.006, Takes),
+    // Cloth (the solver's two copies, 0xd35f10 and 0xeddd20): a frame is taken in so many steps, its length times the cloth's own frequency (250 for all of the game's) rounded to the nearest whole
+    // number, at least one. On the console those steps take 4.17 ms at 30 and at 60 frames a second alike. At 90, 100, 144, 160 and 165 they took 3.0 to 3.7, and in a storm that is another thing:
+    // Wander's cape fluttered twice as far (2026-12-27, `capes.py`; calm at 110, 120, 170, 200 and 240). Rounded down they take 4 to 8 ms at any of these, and at 30 and 60 what they did.
+    (0xd35f40, 0xd35f48, 0x13010a4, 0.5, Down),
+    (0xeddd50, 0xeddd58, 0x13235f4, 0.5, Down),
 ];
 
 /// Our slots: the address of each, the game's own number and what it does, the code that reads it.
@@ -121,6 +158,7 @@ pub fn tell() {
         let text: String = hangs.iter().map(|r| r.map(|v| format!("{v:.5}")).join(" ") + "\n").collect();
         let _ = std::fs::write(d.join(format!("hangs_{}.txt", N.fetch_add(1, Relaxed))), text);
     }
+    crate::info!("shares: cloth's frames taken in steps: {} and {}", STEPS[0].swap(0, Relaxed), STEPS[1].swap(0, Relaxed));
     crate::info!(
         "shares: a frame is {:.3} of the console's; the spring called {spring} times, hanging {dangle} ({time:.2} s: his body at {:.3} m/s, his legs at {:.3} in the mean, {most:.2} at most); {}",
         f32::from_bits(FRAMES.load(Relaxed)), body / time.max(1e-3), legs / time.max(1e-3), l.join(", ")
@@ -136,6 +174,7 @@ fn of(v: f32, goes: Goes, k: f32) -> f32 {
         // (v x step^2 in the game; the way the console's step would have gone further: step x (the console's step - step).)
         Half => v * (2.0 / k.max(0.02) - 1.0),
         Steps => v,
+        Down => if ON.load(Relaxed) { 0.02 } else { v },
     }
 }
 

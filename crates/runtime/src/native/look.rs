@@ -261,6 +261,7 @@ pub fn control(line: &str) {
         Some("shares") => match w.next() {
             Some("tell") => crate::shares::tell(),
             Some("push") => crate::shares::PUSH.store(w.next() != Some("0"), Relaxed),
+            Some("cloth") => crate::shares::CALMER.store(w.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).to_bits(), Relaxed),
             v => crate::shares::switch(v != Some("0")),
         },
         // jolts 0|1: how hard Wander is jolted by what he holds, over the console's frame, or over each as the game has it (`jolts`).
@@ -274,9 +275,10 @@ pub fn control(line: &str) {
             None => {}
         },
         // strands N|tell NAME: the original's own cloth (reins, hair, tails) in N steps a second, 0: in one each frame; what each did since the last time.
-        // drapes on|tell|off: how fast every piece of cloth moves, a line for each half second into drapes.txt.
+        // drapes on|tell|off: how fast every piece of cloth moves, a line for each half second into drapes.txt; drapes raw N: single corners in the next N frames, drapes_raw.bin.
         Some("drapes") => match w.next() {
             Some("tell") => super::drapes::write(),
+            Some("raw") => super::drapes::RAW.store(w.next().and_then(|n| n.parse().ok()).unwrap_or(300), Relaxed),
             on => {
                 super::drapes::clear();
                 super::drapes::ON.store(on == Some("on"), Relaxed);
