@@ -1823,7 +1823,8 @@ impl Programs {
 
     /// The slot of a pipeline, planned for a draw (first in the helpers' line) or from the store (last).
     fn plan(&self, k: &Key, drawn: bool) -> &'static Planned {
-        let fresh = |p: &'static Planned| drawn && !p.drawn.load(Relaxed) && p.made.get().is_none() && !p.drawn.swap(true, Relaxed);
+        // (One that was held ready is drawn too: until 2026-12-27 only those made for their first draw counted, and with all held ready no session wrote down what it drew.)
+        let fresh = |p: &'static Planned| drawn && !p.drawn.load(Relaxed) && !p.drawn.swap(true, Relaxed) && p.made.get().is_none();
         if let Some(&p) = self.pipelines.read().get(k) {
             if drawn {
                 p.last.store(self.now.load(Relaxed), Relaxed);
