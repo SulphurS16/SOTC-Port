@@ -9,6 +9,7 @@ pub struct Room {
     /// So many now, and since when another number would have been right.
     number: usize,
     other: Option<Instant>,
+    more: More,
     /// Milliseconds the engine takes for a frame where nothing holds it up.
     own: f64,
     /// When the last frame was over, and how long the engine had waited in all by then (microseconds).
@@ -21,6 +22,32 @@ pub struct Room {
 
 /// Frames looked at before a number is given.
 const FIRST: u32 = 24;
+
+/// How long more pictures have to be right before there are more. Where that didn't hold (beside other programs what the card takes for the same work goes up and down, and there was one between two
+/// frames for a third of a second, then none for half a second, over and over, every change a jolt) it is twice as long each time, up to eight seconds, until a number has held for ten.
+/// (From another port, 2026-12-27.)
+#[derive(Default)]
+struct More {
+    waits: Duration,
+    since: Option<Instant>,
+}
+impl More {
+    fn after(&self) -> Duration {
+        self.waits.max(Duration::from_millis(500))
+    }
+    fn changes(&mut self, up: bool, now: Instant) {
+        if up {
+            self.since = Some(now);
+        } else if self.since.take().is_some_and(|t| now - t < Duration::from_secs(10)) {
+            self.waits = (self.after() * 2).min(Duration::from_secs(8));
+        }
+    }
+    fn holds(&mut self, now: Instant) {
+        if self.since.is_some_and(|t| now - t >= Duration::from_secs(10)) {
+            *self = More::default();
+        }
+    }
+}
 
 impl Room {
     /// A frame is over: how many pictures behind it. `work`: the milliseconds the card takes for a frame and for a picture between (0: none
@@ -46,9 +73,11 @@ impl Room {
         }
         let right = room(self.number, self.own, work, limit, most);
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
+        self.more.holds(now);
         if right == self.number {
             self.other = None;
-        } else if self.other.get_or_insert(now).elapsed().as_millis() >= if right > self.number { 500 } else { 150 } {
+        } else if self.other.get_or_insert(now).elapsed() >= if right > self.number { self.more.after() } else { Duration::from_millis(150) } {
+            self.more.changes(right > self.number, now);
             (self.number, self.other) = (right, None);
         }
         self.number
@@ -98,6 +127,27 @@ mod tests {
             n = right;
         }
         (n, changes)
+    }
+
+    #[test]
+    fn a_number_that_does_not_hold_is_tried_less_often() {
+        let (mut m, from) = (More::default(), Instant::now());
+        let at = |s: f64| from + Duration::from_secs_f64(s);
+        let mut t = 0.0;
+        for wait in [0.5, 1.0, 2.0, 4.0, 8.0, 8.0] {
+            assert_eq!(m.after().as_secs_f64(), wait);
+            t += wait;
+            m.changes(true, at(t));
+            t += 0.3;
+            m.changes(false, at(t));
+        }
+        // (It holds: then as at first.)
+        m.changes(true, at(t));
+        m.holds(at(t + 9.0));
+        assert_eq!(m.after().as_secs_f64(), 8.0);
+        m.holds(at(t + 10.0));
+        m.changes(false, at(t + 20.0));
+        assert_eq!(m.after().as_secs_f64(), 0.5);
     }
 
     #[test]

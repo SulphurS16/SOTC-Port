@@ -295,7 +295,8 @@ extern "sysv64" fn look(a: u64, context: u64, projection: u64) {
         let mut l = LAST.lock();
         let (far, turned) = l.0.replace(k.camera).map_or((0.0, 0.0), |l| view::apart(&l, &k.camera));
         let before = std::mem::replace(&mut l.1, turned);
-        WIDER.store(if elsewhere(far, turned, before, k.step, k.hand()) { 0.0 } else { wider(far, turned, k.hand()) }.to_bits(), Relaxed);
+        // (After a cut nobody knows yet how the new shot moves: two degrees are a pan of sixty a second. With none, what the picture behind its first frame turns to was missing along the edge.)
+        WIDER.store(if elsewhere(far, turned, before, k.step, k.hand()) { 2f32.to_radians() } else { wider(far, turned, k.hand()) }.to_bits(), Relaxed);
     }
     VIEW.store(projection - VIEW_PROJECTION, Relaxed);
     super::frame::known(Box::new(k));
