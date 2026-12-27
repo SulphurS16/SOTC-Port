@@ -311,7 +311,9 @@ fn app_dirs(cfg: &Config, s: &config::Settings) -> Vec<PathBuf> {
 fn single_instance(name: &str) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // (`SOTC_BESIDE=NAME`, in builds of ours only: a run for tests beside another, each with saves of its own.)
+    let beside = std::env::var("SOTC_BESIDE").ok().filter(|_| option_env!("SOTC_RELEASE_BUILD").is_none()).unwrap_or_default();
+    let name: Vec<u16> = name.encode_utf16().chain(beside.encode_utf16()).chain([0]).collect();
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     // (The handle stays open for the process lifetime.)
     !h.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS

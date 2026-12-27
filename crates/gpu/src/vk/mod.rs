@@ -861,6 +861,9 @@ impl Gpu {
                 generated: made_gen,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
+            if !offline {
+                std::thread::spawn(move || g.memory.make_ready(&g.dev));
+            }
             // (`GPU_BESIDE_OURS=MIB`: said whenever the driver took so much more of the card, or less, for itself.)
             if let Some(step) = std::env::var("GPU_BESIDE_OURS").ok().and_then(|v| v.parse::<i64>().ok()) {
                 std::thread::spawn(move || {

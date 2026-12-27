@@ -329,9 +329,11 @@ fn settings() -> String {
     format!("{}, shown at {}x{}, {} between", super::taa::made_by(), size.0, size.1, super::between::share() - 1)
 }
 
-/// How much more than its least an event's strength is.
+/// How much more than its least an event's strength is. (`SOTC_WATCH_FIRST=flash`: pictures of that kind are kept before all others.)
 fn worth(f: &Found) -> f32 {
-    f.by / match f.kind {
+    static FIRST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| std::env::var("SOTC_WATCH_FIRST").ok()).as_deref() == Some(f.kind.name());
+    f.by * if first { 1e6 } else { 1.0 } / match f.kind {
         Kind::Flash => 30.0,
         Kind::Shade => 60.0,
         Kind::Behind => 6.0,

@@ -49,6 +49,14 @@ pub struct Swapchain {
     pub width: u32,
     pub height: u32,
     pub mode: Present,
+    /// How often the driver said that its pictures could be shown better, and when the window's size was last asked for that.
+    poorly: (u64, Option<Instant>),
+    /// It has said so of these images.
+    pub hinted: bool,
+    /// For tests: the driver is taken to say so of every picture.
+    pub pretends: bool,
+    /// The driver has lost what stands for the window, as when another program takes the screen for itself or the driver begins anew: `resurface` first, then `resize`.
+    pub lost: bool,
     shared: Arc<Shared>,
 }
 
@@ -84,7 +92,7 @@ impl Gpu {
 
     /// `more`: images beyond the usual three or so.
     pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool, more: u32) -> Result<Swapchain, String> {
-        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], given: vec![], turn: 0, asked: None, gave: [0; 3], width: 0, height: 0, mode, shared: Shared::new() };
+        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], given: vec![], turn: 0, asked: None, gave: [0; 3], width: 0, height: 0, mode, poorly: (0, None), hinted: false, pretends: false, lost: false, shared: Shared::new() };
         s.resize(size, mode, hdr, more)?;
         Ok(s)
     }
@@ -97,7 +105,13 @@ impl Swapchain {
         let g = self.gpu;
         // SAFETY: the old swapchain is retired by the new one and freed once unused.
         unsafe {
-            let caps = err("surface capabilities", g.surface.get_physical_device_surface_capabilities(g.pdev, self.surface.raw))?;
+            let caps = match g.surface.get_physical_device_surface_capabilities(g.pdev, self.surface.raw) {
+                Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                    self.lost = true;
+                    return Ok(false);
+                }
+                c => err("surface capabilities", c)?,
+            };
             let e = if caps.current_extent.width != u32::MAX { caps.current_extent } else { vk::Extent2D { width: size.0, height: size.1 } };
             if e.width == 0 || e.height == 0 {
                 return Ok(false);
@@ -137,7 +151,13 @@ impl Swapchain {
             let raw = {
                 use vk::Handle;
                 let _l = g.swap_calls.lock();
-                let raw = err("swapchain", g.swap.create_swapchain(&info, None))?;
+                let raw = match g.swap.create_swapchain(&info, None) {
+                    Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                        self.lost = true;
+                        return Ok(false);
+                    }
+                    r => err("swapchain", r)?,
+                };
                 self.shared.raw.store(raw.as_raw(), Release);
                 raw
             };
@@ -162,12 +182,44 @@ impl Swapchain {
                 self.given.push(err("fence", g.dev.create_fence(&Default::default(), None))?);
             }
             (self.width, self.height, self.mode, self.hdr) = (e.width, e.height, mode, wide.map(|w| w.1));
+            self.hinted = false;
             gpu_log!(0, "swapchain {}x{} {:?} {:?}, {} images, {pm:?}", e.width, e.height, f.format, f.color_space, self.images.len());
             if g.caps.reflex {
                 self.latency().apply();
             }
             Ok(true)
         }
+    }
+
+    /// Another surface for the same window in place of the one the driver has lost; `resize` makes its images. (From another port, there from another port's.)
+    pub fn resurface(&mut self, new: Surface) {
+        let g = self.gpu;
+        self.forget_asked();
+        g.wait(g.next_submission() - 1);
+        // SAFETY: what used the window's images is through, its presents too once an empty submission behind them on their queue is; the swapchain is held by the lock and nobody's afterwards. The
+        // new surface was made for this device's instance and is nobody else's.
+        unsafe {
+            if let Ok(f) = g.dev.create_fence(&Default::default(), None) {
+                if g.with_queue(|q| g.dev.queue_submit(q, &[], f)).is_ok() {
+                    let _ = g.dev.wait_for_fences(&[f], true, 5_000_000_000);
+                }
+                g.dev.destroy_fence(f, None);
+            }
+            self.views.clear();
+            for i in self.images.drain(..) {
+                std::mem::forget(i); // (the swapchain's own)
+            }
+            self.ready.drain(..).for_each(|s| g.dev.destroy_semaphore(s, None));
+            let _l = g.swap_calls.lock();
+            self.shared.raw.store(0, Release);
+            if self.raw != vk::SwapchainKHR::null() {
+                g.swap.destroy_swapchain(std::mem::take(&mut self.raw), None);
+            }
+            g.surface.destroy_surface(self.surface.raw, None);
+        }
+        self.surface = new;
+        self.lost = false;
+        (self.width, self.height) = (0, 0);
     }
 
     /// An image that was asked for and won't be used: its fence is free again once it is signalled, or left to itself where that takes long.
@@ -187,6 +239,9 @@ impl Swapchain {
     pub fn acquire(&mut self, ns: u64) -> Result<Next, String> {
         // (Asked again and again rather than waited for inside the driver: the lock of the swapchain's calls is held only for each question, so that other
         // threads' calls on it don't wait for a refresh of the display.)
+        if self.lost || self.raw == vk::SwapchainKHR::null() {
+            return Ok(Next::Changed);
+        }
         let begun = Instant::now();
         let until = begun + Duration::from_nanos(ns);
         let mut named = begun;
@@ -202,7 +257,11 @@ impl Swapchain {
                 match got {
                     Ok((i, _)) => (self.asked, named) = (Some((i as usize, f)), Instant::now()),
                     Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {}
-                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(Next::Changed),
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => return Ok(Next::Changed),
+                    Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                        self.lost = true;
+                        return Ok(Next::Changed);
+                    }
                     Err(e) => return Err(format!("next image: {e}")),
                 }
             }
@@ -244,13 +303,40 @@ impl Swapchain {
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&i);
         let mut numbered = vk::PresentIdKHR::default().present_ids(&ids);
         let info = if self.gpu.caps.ids && p.id != 0 { info.push_next(&mut numbered) } else { info };
-        let _l = self.gpu.swap_calls.lock();
-        // SAFETY: the queue is held, and the swapchain by the lock.
-        match self.gpu.with_queue(|q| unsafe { self.gpu.swap.queue_present(q, &info) }) {
-            Ok(suboptimal) => Ok(!suboptimal),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(false),
+        let shown = {
+            let _l = self.gpu.swap_calls.lock();
+            // SAFETY: the queue is held, and the swapchain by the lock.
+            self.gpu.with_queue(|q| unsafe { self.gpu.swap.queue_present(q, &info) })
+        };
+        match shown {
+            Ok(false) if !self.pretends => Ok(true),
+            Ok(_) => Ok(!self.outgrown()),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => Ok(false),
+            Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                self.lost = true;
+                Ok(false)
+            }
             Err(e) => Err(format!("present: {e}")),
         }
+    }
+
+    /// The driver has shown a picture and says that it could be done better ("suboptimal"): whether the window has another size than its images, for which alone they are made anew at once. It
+    /// says so whenever something comes to lie over the window or leaves it, and on some PCs for good. (Until 2026-12-27 they were made anew each time, some 27 ms: a film started in front of
+    /// the window was a hundred jerks in a minute, in the release's own tour. After other ports, which ask for the size alone.) What it means may
+    /// be a shorter way to the display, though: `hinted`, for whoever knows of a moment in which nobody minds.
+    fn outgrown(&mut self) -> bool {
+        self.hinted = true;
+        self.poorly.0 += 1;
+        if self.poorly.0.is_power_of_two() {
+            gpu_log!(0, "the window's pictures could be shown better (said {} times)", self.poorly.0);
+        }
+        if self.poorly.1.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+            return false;
+        }
+        self.poorly.1 = Some(Instant::now());
+        // SAFETY: plain query.
+        let now = unsafe { self.gpu.surface.get_physical_device_surface_capabilities(self.gpu.pdev, self.surface.raw) };
+        now.is_ok_and(|c| c.current_extent.width != u32::MAX && (c.current_extent.width, c.current_extent.height) != (self.width, self.height))
     }
 }
 

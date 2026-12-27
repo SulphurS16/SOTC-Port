@@ -179,6 +179,26 @@ fn far(turn: &M, way: [f64; 3], before: &Rows, near: [f32; 3]) -> f64 {
     };
     far(place(before)).min(far(near.map(|x| x as f64)))
 }
+fn product(a: &M, b: &M) -> M {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+}
+/// By how much a turn turns (radians).
+fn angle(t: &M) -> f64 {
+    ((t[0][0] + t[1][1] + t[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).acos()
+}
+/// How much a thing turned from one place to the next (radians). None: that can't be told, it grew or shrank.
+pub fn turned(now: &Rows, before: &Rows) -> Option<f64> {
+    let t = went(now, before)?.0;
+    let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| t[r][k] * t[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
+    even.then(|| angle(&t))
+}
+/// From places in a thing as it stood `before` to the same places of the world in it as it stands now.
+pub fn across(now: &Rows, before: &Rows) -> Option<Rows> {
+    let to = back(&sides(now))?;
+    let turn = product(&to, &sides(before));
+    let way = on(&to, std::array::from_fn(|r| before[r][3] as f64 - now[r][3] as f64));
+    Some(std::array::from_fn(|r| [turn[r][0] as f32, turn[r][1] as f32, turn[r][2] as f32, way[r] as f32]))
+}
 /// How far a thing went from one place to the next (as `onward` counts it).
 pub fn gone(now: &Rows, before: &Rows, near: [f32; 3]) -> f32 {
     went(now, before).map_or(0.0, |(turn, way)| far(&turn, way, before, near) as f32)

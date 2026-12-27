@@ -142,6 +142,7 @@ pub fn control(line: &str) {
             Some("marks") => super::between::mark(),
             Some("tell") => super::between::tell(),
             Some("jumps") => super::between::JUMPS.store(true, Relaxed),
+            Some("swaps") => crate::info!("native: between: swaps are looked for: {}", !super::between::SWAPPED.0.fetch_xor(true, Relaxed)),
             _ => crate::warn!("native: between 0|1|2|3|auto|marks"),
         },
         // tables [N]: every table the programs of the next frames read, N uses of each program (2), into tables.txt; with the views' blocks.
@@ -351,6 +352,7 @@ pub fn control(line: &str) {
         // window NAME: the window's own image as shown (the overlay on it), into window_NAME.png. `window waits`: how long the window takes to give an image it named.
         Some("window") => match w.next() {
             Some("waits") => super::showing::waits(),
+            Some(p @ ("poorly" | "lose")) => super::showing::pretends(p == "lose"),
             name => {
                 if let Some(d) = crate::run_dir() {
                     *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", name.unwrap_or("shot"))));

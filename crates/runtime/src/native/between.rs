@@ -213,10 +213,31 @@ fn counts_well(lists: &[Tape]) -> bool {
     })
 }
 
-/// Where a bone has a point a metre above the ground of the pose it was made in: three rows of four.
-fn bone(a: u64) -> [f32; 3] {
+/// A bone, from the pose the model was made in to its place in the model: three rows of four.
+fn bone(a: u64) -> Rows {
     let m = floats(&words(a, 12));
-    if m.len() == 12 { std::array::from_fn(|r| m[4 * r + 1] + m[4 * r + 3]) } else { [0.0; 3] }
+    if m.len() == 12 { std::array::from_fn(|r| std::array::from_fn(|c| m[4 * r + c])) } else { [[0.0; 4]; 3] }
+}
+
+/// A model that turned by more than this in a frame (radians) may have taken the turn over from its bones: at the end of a turn on the spot, or of Wander's quick one, the engine turns the model
+/// at once and the bones back, by 20 to 180 degrees, and nothing is to be seen of that. Carried on, the corners went as far again as they had come back, and the model, which turned too fast to
+/// say about what, didn't: Agro lay across the picture between, half as big again. (Found by the release's own tour, 2026-12-27.)
+const SWAPS: f64 = 0.2;
+/// (`native between swaps`: as if there were none, for comparing.) How many there were.
+pub static SWAPPED: (std::sync::atomic::AtomicBool, AtomicU64) = (std::sync::atomic::AtomicBool::new(true), AtomicU64::new(0));
+
+/// Whether a model's own way in a frame (`across`: from places in the model as it was to those in it as it is) is what its bones went the other way: how far those that jumped are from where
+/// they were in the world, in metres. At least two of the four have jumped and are nearly there again. (Some are helpers of the engine's that stand still, or run ahead of a turn.)
+fn handed_over(across: &Rows, was: &[Rows; 4], now: &[Rows; 4]) -> Option<f32> {
+    let on = |p: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| across[r][0] * p[0] + across[r][1] * p[1] + across[r][2] * p[2] + across[r][3]) };
+    // (Two points of each: a metre above the ground of the pose, and that a metre ahead, which a turn about the upright moves.)
+    let at = |b: &Rows, ahead: f32| -> [f32; 3] { std::array::from_fn(|r| b[r][1] + ahead * b[r][2] + b[r][3]) };
+    let apart = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+    let l: Vec<f32> = was.iter().zip(now).filter_map(|(a, b)| {
+        let (own, left) = [0.0, 1.0].iter().map(|&z| (apart(at(a, z), at(b, z)), apart(on(at(a, z)), at(b, z)))).fold((0.0f32, 0.0f32), |m, x| (m.0.max(x.0), m.1.max(x.1)));
+        (own > 0.15 && left < 0.4 * own).then_some(left)
+    }).collect();
+    (l.len() > 1).then(|| l.into_iter().fold(0.0, f32::max))
 }
 
 /// An empty frame, for the frame builder: one whose recordings are kept if pictures are to come behind it.
@@ -625,12 +646,16 @@ struct Body {
     aside: u64,
     count: u32,
     goes_on: bool,
+    /// Its model took a turn over from it: from places in the model as it was to those in it as it is (`handed_over`).
+    across: Option<Rows>,
 }
 
 /// Where a body was in a frame, by four of its bones or corners, and how fast it went as a whole: as the slowest of them.
 struct Was {
     at: [[f32; 3]; 4],
     pace: Pace,
+    /// Those bones.
+    bones: Option<[Rows; 4]>,
 }
 
 /// What of a frame moves.
@@ -807,7 +832,9 @@ impl Between {
         let rows = |v: &[f32]| -> Rows { std::array::from_fn(|r| std::array::from_fn(|c| v[4 * r + c])) };
         let told = JUMPS.load(Relaxed);
         let (mut tale, held) = (vec![], HELD.load(Relaxed));
-        let mut body = |now: u64, before: u64, n: u32, places: [[f32; 3]; 4], was: &HashMap<u64, Was>| {
+        // The bodies' bones as they were and are, and how fast each went before.
+        let mut turns: Vec<([Rows; 4], [Rows; 4], f32)> = vec![];
+        let mut body = |now: u64, before: u64, n: u32, places: [[f32; 3]; 4], bones: Option<[Rows; 4]>, was: &HashMap<u64, Was>| {
             let at = |a: u64| core().space.find(a).filter(|(b, at)| at + 12 * n as u64 <= b.size).map(|(b, at)| b.address + at);
             // (One skinned twice in a frame is there once.)
             if corners.contains_key(&now) {
@@ -822,10 +849,11 @@ impl Between {
             if let (Some(a), Some(b)) = (at(now), at(before)) {
                 let goes_on = w.is_some() && pace.put == 0;
                 HELD.fetch_add((w.is_some() && !goes_on) as u64, Relaxed);
-                m.bodies.push(Body { now: a, before: b, aside, count: 3 * n, goes_on });
+                m.bodies.push(Body { now: a, before: b, aside, count: 3 * n, goes_on, across: None });
+                turns.push(w.and_then(|w| Some((w.bones?, bones?, w.pace.speed))).unwrap_or(([[[0.0; 4]; 3]; 4], [[[0.0; 4]; 3]; 4], 0.0)));
                 aside += (12 * n as u64).next_multiple_of(16);
             }
-            corners.insert(now, Was { at: places, pace });
+            corners.insert(now, Was { at: places, pace, bones });
         };
         let pairs = PAIRS.lock();
         for l in lists {
@@ -867,9 +895,10 @@ impl Between {
                             let now = address(&v);
                             // (Its bones: 48 bytes each behind the first 16, from the pose the model was made in to where they are: here for a point a metre up.)
                             let bones = words(address(&s.words[12..]) + 0x50, 2);
-                            let places = if bones.len() == 2 { std::array::from_fn(|k| bone(address(&bones) + 16 + 48 * k as u64)) } else { [[0.0; 3]; 4] };
+                            let bones: Option<[Rows; 4]> = (bones.len() == 2).then(|| std::array::from_fn(|k| bone(address(&bones) + 16 + 48 * k as u64)));
+                            let places = bones.map_or([[0.0; 3]; 4], |b| b.map(|b| b.map(|r| r[1] + r[3])));
                             match pairs.as_ref().and_then(|p| p.get(&now)) {
-                                Some(&b) => body(now, b, v[2], places, &self.corners),
+                                Some(&b) => body(now, b, v[2], places, bones, &self.corners),
                                 None => m.alone.push((now, v[2])),
                             }
                         }
@@ -880,7 +909,30 @@ impl Between {
         }
         for &(now, before, n) in cloths {
             let corner = |k: u32| floats(&words(now + 12 * k as u64, 3)).try_into().unwrap_or([0.0; 3]);
-            body(now, before, n, [0, n / 3, 2 * (n / 3), n.saturating_sub(1)].map(corner), &self.corners);
+            body(now, before, n, [0, n / 3, 2 * (n / 3), n.saturating_sub(1)].map(corner), None, &self.corners);
+        }
+        // Where a model has taken a turn over from its bones it stays, and the body goes on from where it was in the world.
+        let turned: Vec<(usize, Rows)> = m.things.iter().enumerate().filter_map(|(k, x)| {
+            let (now, before) = (rows(&x.old), rows(&x.old[12..]));
+            (view::turned(&now, &before)? > SWAPS).then(|| Some((k, view::across(&now, &before)?)))?
+        }).collect();
+        for (i, (was, now, before)) in turns.into_iter().enumerate().filter(|_| !turned.is_empty() && SWAPPED.0.load(Relaxed)) {
+            let mut best: Option<(f32, Rows)> = None;
+            for (k, across) in &turned {
+                let Some(left) = handed_over(across, &was, &now) else { continue };
+                m.things[*k].goes_on = false;
+                if best.is_none_or(|b| left < b.0) {
+                    best = Some((left, *across));
+                }
+            }
+            if let Some((left, across)) = best {
+                m.bodies[i].goes_on = Pace { speed: before, put: 0 }.then(left / step).put == 0;
+                m.bodies[i].across = Some(across);
+                let n = SWAPPED.1.fetch_add(1, Relaxed);
+                if n < 20 || told {
+                    crate::info!("native: between: a model took a turn over from its body of {} corners, which went {:.2} m in the world", m.bodies[i].count / 3, left);
+                }
+            }
         }
         if HELD.load(Relaxed) != held {
             for t in tale {
@@ -1040,7 +1092,11 @@ impl Between {
             let a = |x: u64| [x as u32, (x >> 32) as u32];
             let ([n, m], [o, q], [r, s]) = (a(b.now), a(b.before), a(aside.address + b.aside));
             let f = if b.goes_on { f } else { 0.0 };
-            c.compute(p, &[n, m, o, q, r, s, b.count, f.to_bits(), what, far.to_bits()], b.count.div_ceil(256), 1, 1);
+            // (Of a body whose model took a turn over, what hangs on the engine's helpers may not have gone along: it stays.)
+            let far = if b.across.is_some() { (20.0 * step).max(0.1) } else { far };
+            let mut w = vec![n, m, o, q, r, s, b.count, f.to_bits(), what, far.to_bits()];
+            w.extend(b.across.unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).as_flattened().iter().map(|x| x.to_bits()));
+            c.compute(p, &w, (b.count / 3).div_ceil(256), 1, 1);
         }
         if !l.is_empty() {
             wall(c);
@@ -1258,6 +1314,35 @@ mod tests {
         assert!([0.0, 9.0, 20.0, 40.0, 70.0, 75.0, 30.0, 3.0].windows(2).all(|w| Pace { speed: w[0], put: 0 }.then(w[1]).put == 0));
         // (Nothing known of how far: it stays.)
         assert_eq!(Pace::default().then(f32::NAN).put, 1);
+    }
+
+    #[test]
+    fn a_turn_that_changes_hands() {
+        use super::{Rows, handed_over, view};
+        // A place turned about the upright by so many degrees.
+        let turned = |d: f32, at: [f32; 3]| -> Rows {
+            let (s, c) = d.to_radians().sin_cos();
+            [[c, 0.0, s, at[0]], [0.0, 1.0, 0.0, at[1]], [-s, 0.0, c, at[2]]]
+        };
+        let bones = |d: f32, on: f32| -> [Rows; 4] {
+            let (s, c) = d.to_radians().sin_cos();
+            [[0.0, 0.0], [0.2, 0.1], [-0.2, 0.1], [0.0, 0.5]].map(|x| (x[0], x[1] + on)).map(|(x, z)| turned(d, [c * x + s * z, 0.4, c * z - s * x]))
+        };
+        let model = |from: Rows, to: Rows| view::across(&to, &from).unwrap();
+        // Agro has turned by ninety degrees on the spot: his bones go back, the model takes it over, and he walked on by three centimetres meanwhile.
+        let (was, now) = (bones(90.0, 0.0), bones(0.0, 0.03));
+        let took = model(turned(20.0, [3.0, 0.5, -7.0]), turned(110.0, [3.0, 0.5, -7.0]));
+        assert!(handed_over(&took, &was, &now).is_some_and(|l| l < 0.1), "{:?}", handed_over(&took, &was, &now));
+        // Wander's: the first of his bones is a helper that stands still.
+        let (mut was, mut now) = (bones(180.0, 0.0), bones(0.0, 0.02));
+        (was[0], now[0]) = (turned(0.0, [0.0; 3]), turned(0.0, [0.0; 3]));
+        let took = model(turned(-30.0, [3.0, 0.5, -7.0]), turned(150.0, [3.0, 0.5, -7.0]));
+        assert!(handed_over(&took, &was, &now).is_some_and(|l| l < 0.1));
+        // Another thing that turned at the same time, by as much the other way or by less; and a body that turns by itself.
+        for other in [model(turned(150.0, [9.0, 0.0, 2.0]), turned(60.0, [9.0, 0.0, 2.0])), model(turned(10.0, [9.0, 0.0, 2.0]), turned(40.0, [9.5, 0.0, 2.0]))] {
+            assert_eq!(handed_over(&other, &bones(90.0, 0.0), &bones(0.0, 0.0)), None);
+        }
+        assert_eq!(handed_over(&model(turned(40.0, [1.0; 3]), turned(55.0, [1.0; 3])), &bones(0.0, 0.0), &bones(15.0, 0.0)), None);
     }
 
     #[test]

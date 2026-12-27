@@ -34,9 +34,18 @@ pub struct Window {
 }
 
 static WINDOW: OnceLock<Window> = OnceLock::new();
+/// What a surface is made from: the program's handle, the window's.
+pub fn handles() -> Option<(isize, isize)> {
+    WINDOW.get().map(|w| (w.hinstance, w.hwnd))
+}
 pub static CLOSED: AtomicBool = AtomicBool::new(false);
 /// The game is the active app (WM_ACTIVATEAPP).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// When the game last became that.
+static CAME: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+pub fn came_lately() -> bool {
+    CAME.lock().is_some_and(|t| t.elapsed().as_millis() < 2000)
+}
 /// As if the player had closed the window.
 pub fn close() {
     if let Some(w) = WINDOW.get() {
@@ -1318,6 +1327,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ACTIVE.store(active, Ordering::Relaxed);
             if active {
                 look_at_white();
+                *CAME.lock() = Some(std::time::Instant::now());
             }
             unsafe {
                 use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};

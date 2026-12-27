@@ -14,6 +14,32 @@ struct Window {
     chain: Swapchain,
     /// Goes up whenever its images are made anew: an image taken before is gone then.
     made: u32,
+    calm: Calm,
+}
+
+/// The moments in which nobody minds a frame of thirty milliseconds, for images made anew only because the driver could show others better (`Swapchain::hinted`): as the game starts, in a menu,
+/// as it comes in front again. Once in each, however often the driver says so: on some PCs it never stops.
+struct Calm {
+    since: Instant,
+    now: bool,
+    left: u32,
+}
+impl Calm {
+    fn new() -> Calm {
+        Calm { since: Instant::now(), now: false, left: 0 }
+    }
+    /// Asked with every frame. True: the images may be made anew now.
+    fn may(&mut self, hinted: bool, menu: bool, came: bool) -> bool {
+        let early = self.since.elapsed() < Duration::from_secs(20);
+        let now = early || menu || came;
+        if now && !self.now {
+            self.left = if early { 2 } else { 1 };
+        }
+        self.now = now;
+        let may = now && hinted && self.left > 0;
+        self.left -= may as u32;
+        may
+    }
 }
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 /// A picture of the window's image asked for (`native window`).
@@ -27,7 +53,7 @@ pub fn show_in(surface: Surface, size: (u32, u32)) -> Result<(), String> {
         crate::info!("native: the display takes HDR ({})", if linear { "linear light" } else { "HDR10" });
     }
     super::latency::window(chain.latency());
-    *WINDOW.lock() = Some(Window { chain, made: 0 });
+    *WINDOW.lock() = Some(Window { chain, made: 0, calm: Calm::new() });
     Ok(())
 }
 /// Tells the driver whether it may take the whole screen for the window: in exclusive fullscreen only.
@@ -110,7 +136,22 @@ pub struct Free {
 fn fits(w: &mut Window) -> bool {
     use crate::window::{CLIENT_H, CLIENT_W, RESIZED};
     let size = (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed));
-    let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height);
+    if w.chain.lost && size.0 > 0 && size.1 > 0 {
+        // (Where none is to be had yet, the next frame asks again.)
+        match crate::window::handles().ok_or_else(|| "no window".to_string()).and_then(|(i, h)| core().g.surface(i, h)) {
+            Ok(s) => {
+                crate::warn!("native: the driver has lost the window's surface: another one is made");
+                w.chain.resurface(s);
+            }
+            Err(e) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| crate::warn!("native: the driver has lost the window's surface, and there is no other: {e}"));
+                return false;
+            }
+        }
+    }
+    let better = w.calm.may(w.chain.hinted, crate::title_patches::in_menu() == Some(true), crate::window::came_lately());
+    let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height) || better;
     if changed && size.0 > 0 && size.1 > 0 {
         w.made += 1;
         screen();
@@ -119,6 +160,14 @@ fn fits(w: &mut Window) -> bool {
         }
     }
     size.0 > 0 && size.1 > 0
+}
+
+/// `native window poorly` and `native window lose`: from now on the driver is taken to say of every picture that it could be shown better (again: no longer), or once to have lost the window.
+pub fn pretends(lose: bool) {
+    if let Some(w) = WINDOW.lock().as_mut() {
+        if lose { w.chain.lost = true } else { w.chain.pretends ^= true }
+        crate::info!("native: window: {}", if lose { "lost" } else if w.chain.pretends { "every picture could be shown better" } else { "as the driver says" });
+    }
 }
 
 /// How long the window took to give an image once it had named it, into the log (`native window waits`).
@@ -914,6 +963,24 @@ mod tests {
     use super::*;
 
     /// What goes out as HDR comes back as the same shades (`in_format` is how the port's own words go out), and is as bright as the port's white.
+    #[test]
+    fn better_pictures_wait_for_a_calm_moment() {
+        use super::Calm;
+        use std::time::{Duration, Instant};
+        // As the game starts: twice at most, however often the driver says so.
+        let mut c = Calm::new();
+        assert!(!c.may(false, false, false));
+        assert_eq!((0..100).filter(|_| c.may(true, false, false)).count(), 2);
+        // In play never, though it says so of every picture; once as a menu opens, not again while it is open; once more with the next, or as the game comes in front again.
+        c.since = Instant::now() - Duration::from_secs(60);
+        assert_eq!((0..100).filter(|_| c.may(true, false, false)).count(), 0);
+        assert_eq!((0..100).filter(|_| c.may(true, true, false)).count(), 1);
+        assert_eq!((0..100).filter(|_| c.may(true, false, false)).count(), 0);
+        assert_eq!((0..100).filter(|_| c.may(true, false, true)).count(), 1);
+        // Said in the middle of a menu: then.
+        assert!(!c.may(false, false, false) && !c.may(false, true, false) && c.may(true, true, false) && !c.may(true, true, false));
+    }
+
     #[test]
     fn hdr_and_back() {
         let shades: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
