@@ -395,7 +395,13 @@ struct Told {
     most: f32,
     way: f64,
     last: Vec<[f32; 3]>,
+    /// How many of its bones in how many frames were above the one it hangs on (by 5 cm and more), and how many there were: what hangs is below it, what flies about isn't.
+    over: [u64; 2],
+    /// The last frames in short, written out where a bone goes faster than `WILD` metres a second (what came before it is what matters).
+    lately: std::collections::VecDeque<String>,
+    quiet: u32,
 }
+const WILD: f32 = 15.0;
 impl Told {
     unsafe fn note(&mut self, t: &There, step: f32) {
         // SAFETY: the caller's.
@@ -403,14 +409,37 @@ impl Told {
             let from = back(&t.base);
             t.all().iter().map(|b| then(b, &from)).map(|b| [b[9], b[10], b[11]]).collect()
         };
+        // SAFETY: as above.
+        unsafe {
+            let model = then(&back(&t.base), &t.world);
+            for (b, _) in t.all().iter().zip(&t.bones).filter(|x| *x.1 >= 0) {
+                self.over[0] += (then(b, &model)[10] > t.world[10] + 0.05) as u64;
+                self.over[1] += 1;
+            }
+        }
         if self.last.len() == l.len() && step > 0.0 {
             self.speeds.resize(121, 0);
-            for ((a, b), _) in l.iter().zip(&self.last).zip(&t.bones).filter(|x| *x.1 >= 0) {
+            let mut fast = (0, 0.0f32);
+            for (n, ((a, b), _)) in l.iter().zip(&self.last).zip(&t.bones).enumerate().filter(|x| *x.1.1 >= 0) {
                 let way = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
                 let v = way / step;
+                if v > fast.1 {
+                    fast = (n, v);
+                }
                 self.most = self.most.max(v);
                 self.way += way as f64;
                 self.speeds[((v * 5.0) as usize).min(120)] += 1;
+            }
+            let held: String = t.held.iter().map(|h| if *h { '1' } else { '0' }).collect();
+            let p = l[fast.0];
+            self.lately.push_back(format!("{} {:.2} ms, bone {} of {} at {:.1} m/s, {:.2} {:.2} {:.2} from it; it hangs at {:.3} {:.3} {:.3}; held {held}", FRAME.load(Relaxed), step * 1e3, fast.0, l.len(), fast.1, p[0], p[1], p[2], t.world[9], t.world[10], t.world[11]));
+            if self.lately.len() > 14 {
+                self.lately.pop_front();
+            }
+            self.quiet = self.quiet.saturating_sub(1);
+            if fast.1 > WILD && self.quiet == 0 && t.row > 0 {
+                self.quiet = 400;
+                crate::info!("native: hung: wild: {}", self.lately.iter().cloned().collect::<Vec<_>>().join(" | "));
             }
             self.frames += 1;
             self.time += step;
@@ -434,7 +463,7 @@ pub fn tell(name: &str) {
             t.speeds.iter().position(|x| { n += x; n as f32 >= all as f32 * share }).unwrap_or(120) as f32 * 0.2 + 0.2
         };
         let bones = h.bones.iter().filter(|b| **b >= 0).count();
-        l.push(format!("{:?} {this:x} of {bones} bones on {}: {} frames in {:.1} s, a bone goes {:.3} m/s in the mean, half under {:.1}, 95 % under {:.1}, 99.9 % under {:.1}, the fastest {:.1}", t.kind.unwrap_or(Kind::Single), h.root, t.frames, t.time, t.way / t.time.max(1e-3) as f64 / bones.max(1) as f64, within(0.5), within(0.95), within(0.999), t.most));
+        l.push(format!("{:?} {this:x} of {bones} bones on {}: {} frames in {:.1} s, a bone goes {:.3} m/s in the mean, half under {:.1}, 95 % under {:.1}, 99.9 % under {:.1}, the fastest {:.1}; above it {:.1} %", t.kind.unwrap_or(Kind::Single), h.root, t.frames, t.time, t.way / t.time.max(1e-3) as f64 / bones.max(1) as f64, within(0.5), within(0.95), within(0.999), t.most, 100.0 * t.over[0] as f64 / t.over[1].max(1) as f64));
     }
     drop(g);
     l.sort();
