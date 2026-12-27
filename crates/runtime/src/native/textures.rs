@@ -51,6 +51,8 @@ own! {
     plain(also): 0x96ce0, fn(u32) -> u64, plain;
     part(also): 0x98ae0, fn(u64, i32), part;
     destroy(also): 0x985d0, fn(u64), destroy;
+    stream(also): 0x112b80, fn(u64, u64, u32) -> u64, stream;
+    streamed(also): 0x112d30, fn(u64), streamed;
     copy_layer: 0x98800, fn(u64, u32, u64, u64), copy_layer;
     sampler(also): 0x8f630, fn(f32, u64, u32, u32, u32, u32, u32, u32, u32, u32) -> Four, sampler;
     programs(also): 0xb0ced0, fn(u64, u64), programs;
@@ -297,7 +299,106 @@ extern "sysv64" fn part(texture: u64, part: i32) {
     }
 }
 
+/// The engine's jobs that bring a part of a texture in (`TextureStreamingChunk::ProcessTextureDataInternal`), from when one is given to its workers until it is done.
+///
+/// Such a job has the texture's bare address, and the engine takes a texture apart without asking for it: on the console, at thirty frames a second, the job is over by then. With a whole land let go at
+/// once, all workers busy with the next one's files and frames of 5 ms it wasn't once: the last tour of the first release ended there, on the way from the eleventh colossus to the seventh (2026-12-27).
+/// So a job that still waits for its turn is called off with its texture, and one at work is waited for.
+struct Job {
+    chunk: u64,
+    texture: u64,
+    now: Now,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Now {
+    Waits,
+    Works,
+    Off,
+}
+static JOBS: (Mutex<Vec<Job>>, parking_lot::Condvar) = (Mutex::new(Vec::new()), parking_lot::Condvar::new());
+/// How many were called off, and how many waited for; said in the log now and then.
+static ENDED: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+fn ended(which: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = ENDED[which].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        crate::info!("native: textures went before a part of them had come in: {} such jobs called off, {} waited for", ENDED[0].load(Relaxed), ENDED[1].load(Relaxed));
+    }
+}
+/// (Tests, `SOTC_LATE_PARTS=MS[,old]`: every eighth such job begins so much later, as on a PC with all threads busy; `old`: and nobody asks for its texture, as before.)
+fn late() -> (u64, bool) {
+    static LATE: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
+    *LATE.get_or_init(|| std::env::var("SOTC_LATE_PARTS").map_or((0, false), |v| (v.split(',').next().and_then(|n| n.parse().ok()).unwrap_or(0), v.ends_with("old"))))
+}
+/// A job's turn has come: whether its texture is still there.
+fn begins(l: &mut Vec<Job>, chunk: u64) -> bool {
+    match l.iter().position(|j| j.chunk == chunk) {
+        Some(i) if l[i].now == Now::Off => {
+            l.swap_remove(i);
+            false
+        }
+        Some(i) => {
+            l[i].now = Now::Works;
+            true
+        }
+        None => true,
+    }
+}
+/// A texture goes: what waits for its turn with it is called off. How many those are, and whether one is at work on it.
+fn goes(l: &mut [Job], texture: u64) -> (u32, bool) {
+    let (mut off, mut works) = (0, false);
+    for j in l.iter_mut().filter(|j| j.texture == texture) {
+        match j.now {
+            Now::Waits => (j.now, off) = (Now::Off, off + 1),
+            Now::Works => works = true,
+            Now::Off => {}
+        }
+    }
+    (off, works)
+}
+
+/// `TextureStreamingChunk::ProcessTextureData`: begins the job where the part's data is there and none was begun.
+extern "sysv64" fn stream(chunk: u64, texture: u64, part: u32) -> u64 {
+    let Some(f) = own::stream() else { return 1 };
+    // SAFETY: the engine's part of a file: its data +0x60, its job's counter +0x70.
+    if unsafe { rd::<u64>(chunk + 0x60) != 0 && rd::<u64>(chunk + 0x70) == 0 } {
+        JOBS.0.lock().push(Job { chunk, texture, now: Now::Waits });
+    }
+    f(chunk, texture, part)
+}
+extern "sysv64" fn streamed(chunk: u64) {
+    let Some(f) = own::streamed() else { return };
+    let (ms, old) = late();
+    if ms > 0 {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 8 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+    if begins(&mut JOBS.0.lock(), chunk) || old {
+        f(chunk);
+        JOBS.0.lock().retain(|j| j.chunk != chunk);
+        JOBS.1.notify_all();
+    }
+}
+
 extern "sysv64" fn destroy(texture: u64) {
+    {
+        let mut l = JOBS.0.lock();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let (off, mut works) = goes(&mut l, texture);
+        (0..off).for_each(|_| ended(0));
+        if works && !late().1 {
+            ended(1);
+            while works {
+                if JOBS.1.wait_until(&mut l, until).timed_out() {
+                    crate::warn!("native: a texture goes while a part of it is still coming in");
+                    break;
+                }
+                works = goes(&mut l, texture).1;
+            }
+        }
+    }
     core().textures.drop(id(texture));
     if let Some(f) = own::destroy() {
         f(texture);
@@ -415,3 +516,23 @@ pub fn display(index: i32) -> Option<std::sync::Arc<gnm::textures::Texture>> {
 
 #[allow(dead_code)]
 const _: u64 = LAYERS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_texture_that_goes_calls_its_jobs_off() {
+        let mut l: Vec<Job> = [(1, 10), (2, 20), (3, 10)].map(|(chunk, texture)| Job { chunk, texture, now: Now::Waits }).into();
+        assert!(begins(&mut l, 1));
+        // One at work on it, one still waiting: that one is off, the first is to be waited for.
+        assert_eq!(goes(&mut l, 10), (1, true));
+        assert_eq!(goes(&mut l, 10), (0, true));
+        assert!(!begins(&mut l, 3));
+        l.retain(|j| j.chunk != 1);
+        assert_eq!(goes(&mut l, 10), (0, false));
+        // Another texture's isn't touched, and one nobody wrote down goes its way.
+        assert!(begins(&mut l, 2) && begins(&mut l, 7));
+        assert_eq!(l.len(), 1);
+    }
+}
