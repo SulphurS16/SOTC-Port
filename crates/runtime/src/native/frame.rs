@@ -150,6 +150,7 @@ pub fn seen(s: super::watching::Newest) {
 }
 
 fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
+    let begun = Instant::now();
     // (The frame before still waited for this one's camera: nothing comes between.)
     if let Some(n) = between.too_late() {
         done(n);
@@ -195,6 +196,7 @@ fn show(w: Whole, f: gnm::tape::Frame, between: &mut super::between::Between) {
     // (The card's work memory for the commands it made itself this frame is free again once it has finished this submission.)
     gnm::generated::submitted(n);
     let shown = t.elapsed();
+    super::latency::needed(1, begun.elapsed().as_secs_f32() * 1e3 - super::showing::WAITED.swap(0, Relaxed) as f32 / 1e3);
     mark("handed over", n);
     // (What of the frame comes again for pictures between it and the next: they wait for that one's camera, and are the last to read this
     // one's memory.)

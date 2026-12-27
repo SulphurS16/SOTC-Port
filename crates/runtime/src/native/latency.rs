@@ -14,9 +14,11 @@
 //!   frames and showed one in ten twice as long (2026-12-21, in that port, with its card made slower).
 //! - **AMD's Anti-Lag 2**, a choice where the driver has it (`VK_AMD_anti_lag`): AMD's driver holds a frame back in the same way (`gpu::Gpu::anti_lag`). Never run on a card of AMD's.
 //! - With V-Sync, the port's own also waits until the frame two before is on the screen: a frame's work and the display's step then have two of the display's
-//!   refreshes. Where they need longer (a slower PC, a window the desktop composes, which is a refresh later), that would cost frames: then it is the frame three
-//!   before, so that everything works ahead as far as it can (`Shown`). Only one thread asks the driver when a present is shown, and tells the others: the driver
+//!   refreshes. Where they need longer (a slower PC, a window the desktop composes, which is a refresh later, land that comes in), that would cost frames: then it is the frame three
+//!   before, or up to six, so that everything works ahead as far as it must (`Shown`). Only one thread asks the driver when a present is shown, and tells the others: the driver
 //!   answers "not yet" to a second one until the next present is shown, which had every frame begin a refresh late, 30 a second instead of 60 (2026-12-23).
+//! - And while the display paces the frames in that way none is held back to be shown evenly (`tied`, `moments`): each then waited for the other. A few late frames had
+//!   the next ones held, held ones had the next begin later, and the game went at half the display's rate for five to eight seconds wherever land came in (2026-12-27).
 //!
 //! Measured either way, frame by frame: from its beginning, when the game reads the controls, to the card being done with it: control command `latency`.
 
@@ -245,57 +247,94 @@ pub(super) fn settle() {
     note_settled(start.elapsed(), busy);
 }
 
-/// What is known of the frames on the screen, from the one thread that asks the driver.
+/// What a frame needs by itself, without what it waits for (ms): the game's part, the frame builder's, the card's; the last so many of each.
+struct Needs([([f32; 32], usize); 3]);
+static NEEDS: Mutex<Needs> = Mutex::new(Needs([([0.0; 32], 0); 3]));
+/// A frame's part took so long: 0 the game's, 1 the frame builder's, 2 the card's.
+pub(super) fn needed(part: usize, took: f32) {
+    let mut n = NEEDS.lock();
+    let (l, k) = &mut n.0[part];
+    l[*k % 32] = took;
+    *k += 1;
+}
+impl Needs {
+    /// All of it: of each part what nine of ten of the last frames needed at most.
+    fn all(&self) -> f32 {
+        self.0
+            .iter()
+            .map(|(l, k)| {
+                let n = (*k).min(32);
+                let mut l = *l;
+                l[..n].sort_unstable_by(f32::total_cmp);
+                if n == 0 { 0.0 } else { l[(n * 9 / 10).min(n - 1)] }
+            })
+            .sum()
+    }
+}
+
+/// What is known of the frames on the screen, from the one thread that asks the driver, and how far the one before is that a frame's beginning waits for.
 struct Shown {
     /// The newest present number seen as shown (or given up), and when.
     id: u64,
     at: Option<Instant>,
-    /// Of the last frames, so many, and those that came more than one and a half refreshes after the one before.
+    /// How many frames before the one that begins the one is that is to be on the screen (`LEAST` to `MOST`).
+    back: u64,
+    /// The frames since that is so, and which of the last ones came more than one and a half steps after the one before (the newest the lowest bit).
     frames: u32,
     late: u32,
-    /// Waiting for the frame three before instead of two until then; for how long the next time.
-    loose: Option<Instant>,
+    /// Since when it is so; how many seconds until a nearer one is tried again; when one was last tried.
+    since: Option<Instant>,
     hold: u32,
+    tried: Option<Instant>,
+    /// What a frame needed by itself where that one was too near (`Needs`, ms; 0: it never was), by how near it was.
+    short: [f32; (MOST - LEAST) as usize],
 }
-static SEEN: (Mutex<Shown>, parking_lot::Condvar) = (Mutex::new(Shown { id: 0, at: None, frames: 0, late: 0, loose: None, hold: 5 }), parking_lot::Condvar::new());
+const LEAST: u64 = 2;
+const MOST: u64 = 6;
+/// So many of the last frames are looked at, and with so many late ones among them the wait is too much.
+const LOOKED_AT: u32 = 24;
+const LATE: u32 = 4;
+static SEEN: (Mutex<Shown>, parking_lot::Condvar) = (Mutex::new(Shown::new()), parking_lot::Condvar::new());
 
 impl Shown {
-    /// A frame came onto the screen; `refresh`: the display's step.
-    fn frame(&mut self, now: Instant, refresh: Duration) {
+    const fn new() -> Shown {
+        Shown { id: 0, at: None, back: LEAST, frames: 0, late: 0, since: None, hold: 1, tried: None, short: [0.0; (MOST - LEAST) as usize] }
+    }
+    fn wait_for(&mut self, back: u64, now: Instant) {
+        (self.back, self.since, self.frames, self.late) = (back, Some(now), 0, 0);
+    }
+    /// A frame came onto the screen, where one is to come every `step`; `needs`: what one needs by itself lately (ms).
+    fn frame(&mut self, now: Instant, step: Duration, needs: f32) {
         let last = self.at.replace(now);
+        let since = *self.since.get_or_insert(now);
         let Some(apart) = last.map(|t| now.duration_since(t)) else { return };
         // (Something was loaded.)
-        if apart > refresh * 8 {
+        if apart > step * 8 {
             (self.frames, self.late) = (0, 0);
             return;
         }
         self.frames += 1;
-        self.late += (apart > refresh.mul_f32(1.5)) as u32;
-        if self.frames < 60 {
-            return;
-        }
-        // One in ten late: with less waiting there may be more frames. Tried again without after a while, a longer one each time it doesn't do.
-        if self.late >= 6 {
-            if self.loose.is_none() {
-                self.loose = Some(now + Duration::from_secs(self.hold as u64));
-                self.hold = (self.hold * 2).min(120);
+        self.late = (self.late << 1 | (apart > step.mul_f32(1.5)) as u32) & ((1 << LOOKED_AT) - 1);
+        let late = self.late.count_ones();
+        if late >= LATE && self.back < MOST {
+            // With less waiting there may be more frames. It doesn't do so near: a longer while until that is tried again.
+            self.short[(self.back - LEAST) as usize] = needs;
+            self.hold = if self.tried.is_some_and(|t| now.duration_since(t) < Duration::from_secs(10)) { (self.hold * 2).min(120) } else { 1 };
+            self.wait_for(self.back + 1, now);
+        } else if self.back > LEAST && self.frames >= LOOKED_AT && late <= 1 {
+            // Nearer again after a while: when a frame needs clearly less than where that was too near, or after four times as long whatever it needs (it may have been something else).
+            let hold = Duration::from_secs(self.hold as u64) * if needs < 0.9 * self.short[(self.back - 1 - LEAST) as usize] { 1 } else { 4 };
+            if now.duration_since(since) >= hold {
+                self.tried = Some(now);
+                self.wait_for(self.back - 1, now);
             }
-        } else if self.loose.is_none() && self.late <= 1 {
-            self.hold = (self.hold / 2).max(5);
-        }
-        (self.frames, self.late) = (0, 0);
-    }
-    /// How many frames before the one that begins the one is that is to be on the screen.
-    fn back(&mut self, now: Instant) -> u64 {
-        match self.loose {
-            Some(t) if now < t => 3,
-            Some(_) => {
-                (self.loose, self.frames, self.late) = (None, 0, 0);
-                2
-            }
-            None => 2,
         }
     }
+}
+
+/// Whether the display paces the frames by each beginning's wait for one before: then a picture goes out as soon as it is there. (Far enough back nothing waits for the display any more.)
+pub(super) fn tied() -> bool {
+    paced() && super::between::share() == 1 && SEEN.0.lock().back < MOST - 1
 }
 
 /// Waits until the present with this number is on the screen, or so long.
@@ -342,7 +381,14 @@ fn watch_shown(frame: u64, id: u64) {
                     let mut g = SEEN.0.lock();
                     g.id = g.id.max(id);
                     if there {
-                        g.frame(Instant::now(), Duration::from_secs_f64(1.0 / super::frame::display().unwrap_or(60.0).max(30.0)));
+                        // (With pictures between, and under a limit lower than the display's rate, they come so much farther apart.)
+                        let rate = super::frame::display().unwrap_or(60.0).max(30.0);
+                        let rate = super::frame::limit().map_or(rate, |l| l.min(rate)).max(1.0);
+                        let (before, needs) = (g.back, NEEDS.lock().all());
+                        g.frame(Instant::now(), Duration::from_secs_f64(super::between::share() as f64 / rate), needs);
+                        if g.back != before && measuring() {
+                            crate::info!("native: low latency: a frame begins once the one {} before it is on the screen, not {before} (it needs {needs:.1} ms by itself)", g.back);
+                        }
                     }
                     SEEN.1.notify_all();
                 }
@@ -376,6 +422,9 @@ pub(super) fn around_present(id: u64, before: bool) {
 
 /// The main thread has come to the end of `frame` and hands it over.
 pub(super) fn ended(frame: u64) {
+    if let Some(t) = begun(frame) {
+        needed(0, t.elapsed().as_secs_f32() * 1e3);
+    }
     if telling() {
         with_window(|w| w.mark(id_of(frame), Mark::Ended));
     }
@@ -502,7 +551,7 @@ pub(super) fn begin(frame: u64) {
                 }
                 // With V-Sync: once that, or the one before it, is on the screen.
                 if waits_for_display() && core().g.caps.present_wait {
-                    let back = SEEN.0.lock().back(Instant::now());
+                    let back = SEEN.0.lock().back;
                     let one = SHOWN.lock()[(frame.wrapping_sub(back)) as usize % 16];
                     if one.0 == frame.wrapping_sub(back) && one.1 != 0 {
                         let there = wait_seen(one.1, Duration::from_millis(50));
@@ -615,6 +664,7 @@ impl Own {
         while self.ends.front().is_some_and(|e| e.0 < self.first) {
             let (frame, end, busy) = self.ends.pop_front().unwrap();
             let begun = BEGUN.lock()[frame as usize % 64];
+            needed(2, (busy as f64 * ns / 1e6) as f32);
             if let (Some(b), Some(e), true) = (begun.1, g.when(end), begun.0 == frame) {
                 super::frame::card_time(frame, e, (busy as f64 * ns / 1e6) as f32);
                 note_latency(e.saturating_duration_since(b), begun.2 as f64, begun.3, (busy as f64 * ns / 1e6) as f32);
@@ -835,33 +885,52 @@ mod tests {
 
     #[test]
     fn less_waiting_where_frames_come_late() {
-        let (refresh, start) = (Duration::from_micros(16_667), Instant::now());
-        let mut s = Shown { id: 0, at: None, frames: 0, late: 0, loose: None, hold: 5 };
-        let mut now = start;
-        let mut run = |s: &mut Shown, n: u32, each: &dyn Fn(u32) -> u32| {
+        let (step, mut now) = (Duration::from_micros(6_060), Instant::now());
+        let mut s = Shown::new();
+        let mut run = |s: &mut Shown, n: u32, needs: f32, each: &dyn Fn(u32) -> u32| {
             for i in 0..n {
-                now += refresh * each(i);
-                s.frame(now, refresh);
+                now += step * each(i);
+                s.frame(now, step, needs);
             }
-            now
         };
-        // One to each refresh: the frame two before.
-        let t = run(&mut s, 200, &|_| 1);
-        assert_eq!(s.back(t), 2);
-        // Every second refresh: the one three before, for five seconds.
-        let t = run(&mut s, 130, &|_| 2);
-        assert_eq!((s.back(t), s.hold), (3, 10));
-        let t = run(&mut s, 310, &|_| 1);
-        assert_eq!(s.back(t), 2);
-        // It doesn't do again: longer this time. Then it does for a while, and what was learned fades.
-        let t = run(&mut s, 70, &|_| 2);
-        assert_eq!((s.back(t), s.hold), (3, 20));
-        let t = run(&mut s, 700, &|_| 1);
-        assert_eq!(s.back(t), 2);
-        let t = run(&mut s, 200, &|_| 1);
-        assert_eq!((s.back(t), s.hold), (2, 5));
-        // A loading screen between two frames is no late one.
-        run(&mut s, 58, &|i| if i % 5 == 0 { 400 } else { 1 });
-        assert_eq!((s.late, s.loose), (0, None));
+        // One to each refresh, one of them late now and then: the frame two before.
+        run(&mut s, 400, 5.0, &|i| if i % 30 == 7 { 2 } else { 1 });
+        assert_eq!((s.back, s.hold), (2, 1));
+        // Every second refresh: the one three before after a few, and four before if it goes on.
+        run(&mut s, 5, 8.0, &|_| 2);
+        assert_eq!(s.back, 3);
+        run(&mut s, 4, 8.0, &|_| 2);
+        assert_eq!(s.back, 4);
+        // As long as a frame needs as much it stays so for a while; with less to do it comes nearer second by second.
+        run(&mut s, 600, 8.0, &|_| 1);
+        assert_eq!(s.back, 4);
+        run(&mut s, 5, 5.0, &|_| 1);
+        assert_eq!(s.back, 3);
+        run(&mut s, 170, 5.0, &|_| 1);
+        assert_eq!((s.back, s.hold), (2, 1));
+        // It doesn't do at once: longer until the next time, and four times as long where a frame needs no less than then.
+        run(&mut s, 5, 5.0, &|_| 2);
+        assert_eq!((s.back, s.hold), (3, 2));
+        run(&mut s, 1300, 5.0, &|_| 1);
+        assert_eq!(s.back, 3);
+        run(&mut s, 40, 5.0, &|_| 1);
+        assert_eq!(s.back, 2);
+        // A loading screen between two frames is no late one, and a PC that can't keep up isn't held at all.
+        run(&mut s, 58, 5.0, &|i| if i % 5 == 0 { 400 } else { 1 });
+        assert_eq!((s.late, s.back), (0, 2));
+        run(&mut s, 60, 9.0, &|_| 2);
+        assert_eq!(s.back, MOST);
+    }
+
+    #[test]
+    fn what_a_frame_needs() {
+        let mut n = Needs([([0.0; 32], 0); 3]);
+        assert_eq!(n.all(), 0.0);
+        for i in 0..100 {
+            n.0[0].0[i % 32] = if i % 32 == 3 { 50.0 } else { 2.0 };
+            n.0[0].1 = i + 1;
+        }
+        n.0[2] = ([4.0; 32], 3);
+        assert_eq!(n.all(), 6.0);
     }
 }

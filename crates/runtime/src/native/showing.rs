@@ -141,9 +141,13 @@ pub fn take(n: usize) -> Vec<Free> {
     l
 }
 
+/// How long the last frame waited for an image of the window's (µs).
+pub static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The engine's frame, its `number`-th: its work goes to the card, and its picture into the window. Returns the submission's number. `timed`: what notes
 /// the card's times of it (`latency`).
 pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, timed: Option<[u32; 2]>) -> u64 {
+    let waits = Instant::now();
     let mut g = WINDOW.lock();
     let next = loop {
         let Some(w) = g.as_mut() else { break None };
@@ -164,6 +168,8 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
             }
         }
     };
+    // (For an image of the window's: no work of the frame's, `latency::needed`.)
+    WAITED.store(waits.elapsed().as_micros() as u64, Relaxed);
     let (Some(mut f), Some(w)) = (next, g.as_mut()) else {
         drop(g);
         let n = core().submit(l, &[], None);
@@ -465,7 +471,7 @@ impl Times {
             };
             q.busy = true;
             let step = super::frame::display().map_or(Duration::ZERO, |hz| Duration::from_secs_f64(1.0 / hz));
-            let paced = sync() == Present::Wait && q.rate.fills(step);
+            let paced = sync() == Present::Wait && (q.rate.fills(step) || super::latency::tied());
             let moment = c.moment.filter(|_| !paced);
             (c, moment)
         };
