@@ -186,7 +186,8 @@ impl Translations {
             Some(d) => parts(d).map(|(n, _, w)| (n, w.to_vec()))?,
             None => {
                 let k = self.kept.read();
-                let l = k.at.get(&key)?;
+                // (None where they were let go: `slim`.)
+                let l = k.at.get(&key).filter(|l| l.n > 0)?;
                 let mut d = vec![0u8; l.n as usize];
                 read_at(k.file.as_ref()?, &mut d, l.at).ok()?;
                 (l.count, d)
@@ -209,6 +210,38 @@ impl Translations {
         d.extend(&said);
         d.extend(miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1));
         self.new.lock().insert(key, Arc::new(d));
+    }
+
+    /// The words go out of the file, and what each translation says stays: all of it has been compiled, and that is kept. What is to be compiled once more, for another driver, is translated again
+    /// in some milliseconds. (They were 0.9 of the 3.4 GB that a player's folder held after the preparing, 2026-12-27.) The file's size before and after.
+    pub fn slim(&self) -> std::io::Result<(u64, u64)> {
+        let _one = self.saving.lock();
+        let mut k = self.kept.write();
+        if k.stale || k.unread {
+            return Ok((0, 0));
+        }
+        let (before, new) = (std::fs::metadata(&self.path)?.len(), self.path.with_extension("new"));
+        let (mut at, mut pos) = (HashMap::with_capacity(k.at.len()), HEAD);
+        {
+            let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&new)?);
+            f.write_all(&self.head)?;
+            for (key, l) in &k.at {
+                let long = l.said.len() as u32;
+                f.write_all(&key.to_le_bytes())?;
+                [8 + long, l.count, long].iter().try_for_each(|n| f.write_all(&n.to_le_bytes()))?;
+                f.write_all(&l.said)?;
+                pos += 20 + long as u64;
+                at.insert(*key, Lies { at: pos, n: 0, ..l.clone() });
+            }
+            f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        }
+        // (Closed first: Windows lets nothing take the place of a file that is open.)
+        k.file = None;
+        let r = std::fs::rename(&new, &self.path);
+        k.file = std::fs::File::open(&self.path).ok();
+        r?;
+        k.at = at;
+        Ok((before, pos))
     }
 
     /// Adds the new translations to the file; returns how many and its size.
@@ -332,6 +365,18 @@ mod tests {
         drop(t);
         assert_eq!(Translations::open(path.clone(), &o, false).len(), 4);
         assert_eq!(Translations::open(path.clone(), &Options { guard: false, ..o.clone() }, false).len(), 0);
+        // Without their words, in this start and the next; what comes behind them has its own.
+        let small = path.with_extension("small");
+        std::fs::copy(&path, &small).unwrap();
+        let t = Translations::open(small.clone(), &o, false);
+        let (before, after) = t.slim().unwrap();
+        assert_eq!((before, after, t.len()), (size, HEAD + 4 * 23, 4));
+        put(&t, 6);
+        t.save().unwrap();
+        for t in [t, Translations::open(small.clone(), &o, false)] {
+            assert_eq!((t.len(), raw(&t, 9), t.words(9), raw(&t, 6)), (5, Some(vec![]), None, Some(vec![6; 106])));
+        }
+        std::fs::remove_file(&small).unwrap();
         // A file that is there and can't be read (here: a folder in its place) isn't begun again; once it can, what is new goes behind what it holds.
         let away = path.with_extension("away");
         std::fs::rename(&path, &away).unwrap();

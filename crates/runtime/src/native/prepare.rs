@@ -90,6 +90,14 @@ pub fn tick() -> bool {
     p.hurry(false);
     gnm::gpu::CACHE_READ.store(1, Relaxed);
     super::prepared(true);
+    // (Nothing needs the translations' words any more, nor what an earlier driver left in its cache.)
+    if let Some(t) = p.translations.get() {
+        match t.save().and_then(|_| t.slim()) {
+            Ok((a, b)) => crate::info!("native: the translations' words are let go: {} MiB, now {}", a >> 20, b >> 20),
+            Err(e) => crate::warn!("native: the translations' words stay: {e}"),
+        }
+    }
+    crate::sweep_driver_cache();
     crate::info!("native: all {n} programs of the game are made for this card, {:.0} s after the start", crate::log::elapsed_ms() / 1e3);
     say("ready");
     true

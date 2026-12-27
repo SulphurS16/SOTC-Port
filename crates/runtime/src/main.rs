@@ -1344,6 +1344,29 @@ fn read_proc_param(m: &loader::LoadedModule) -> (u64, String, i32) {
 #[global_allocator]
 static ALLOCATOR: falloc::Falloc = falloc::Falloc;
 
+/// Where that is, once it is the port's own.
+static DRIVER_CACHE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// Everything was prepared for the driver there is now, which wrote into its folder last: what an older one left there goes, a gigabyte for each.
+pub fn sweep_driver_cache() {
+    fn all(d: &std::path::Path, l: &mut Vec<(std::time::SystemTime, std::path::PathBuf)>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => all(&e.path(), l),
+                Ok(m) => l.extend(m.modified().ok().map(|t| (t, e.path()))),
+                _ => {}
+            }
+        }
+    }
+    let Some(dir) = DRIVER_CACHE.get() else { return };
+    let mut l = Vec::new();
+    all(dir, &mut l);
+    // (It keeps two files of one name together.)
+    let Some(now) = l.iter().max().map(|x| x.1.with_extension("")) else { return };
+    let n: u64 = l.iter().filter(|x| x.1.with_extension("") != now).map(|x| std::fs::metadata(&x.1).map_or(0, |m| m.len() * std::fs::remove_file(&x.1).is_ok() as u64)).sum();
+    if n > 0 {
+        info!("the graphics driver's shader cache: {} MiB of an earlier driver deleted", n >> 20);
+    }
+}
 /// NVIDIA's driver keeps what it compiled in a disk cache that every program shares (a gigabyte or a few), which other games fill;
 /// the port's shaders then had to be compiled again at the next start, and the world waited (2026-12-22: with an empty driver cache
 /// a start held its loading screen 21.6 s, although the port's own pipeline cache, 592 MiB, was read: the driver doesn't put into it
@@ -1352,6 +1375,7 @@ static ALLOCATOR: falloc::Falloc = falloc::Falloc;
 /// What was done, for the log (made later).
 fn driver_cache(paths: &config::Paths) -> String {
     const VAR: &str = "__GL_SHADER_DISK_CACHE_PATH";
+    const MOST: &str = "__GL_SHADER_DISK_CACHE_SIZE";
     if std::env::var_os(VAR).is_some() {
         return format!("the graphics driver's shader cache: as given ({VAR})");
     }
@@ -1360,6 +1384,11 @@ fn driver_cache(paths: &config::Paths) -> String {
         // SAFETY: before the graphics driver is loaded and before the game's threads begin; nothing reads the environment meanwhile.
         Ok(()) => {
             unsafe { std::env::set_var(VAR, &dir) };
+            // (By itself it keeps to a gigabyte and lets the oldest go: with all prepared there is as much, and the oldest is what play needs first.)
+            if std::env::var_os(MOST).is_none() {
+                unsafe { std::env::set_var(MOST, (4u64 << 30).to_string()) };
+            }
+            let _ = DRIVER_CACHE.set(dir.clone());
             format!("the graphics driver's shader cache: {}", dir.display())
         }
         Err(e) => format!("the graphics driver's shader cache stays the shared one: {} can't be made ({e})", dir.display()),
