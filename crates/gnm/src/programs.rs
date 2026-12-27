@@ -261,6 +261,8 @@ fn topology(n: u8) -> Topology {
 pub struct Planned {
     key: Key,
     made: OnceLock<Option<Pipeline>>,
+    /// Who draws in its place for the whole session (`Planned::instead`).
+    instead: OnceLock<Option<&'static Planned>>,
     /// A draw has named it (not only the store of earlier runs).
     drawn: std::sync::atomic::AtomicBool,
     /// When one did last, in seconds since the start (`Programs::tick`).
@@ -334,14 +336,8 @@ impl Planned {
         if let Some(x) = self.made.get() {
             return x.as_ref();
         }
-        // (Its vertex program for just these formats is still being made, by a helper, who was told at the first draw: until then the draw takes the
-        // one that reads them while running, if that is there. A set nobody knew before would otherwise hold a frame up.)
-        if self.key.formats != 0 && !p.front_there(&self.key) && !p.front_kept(&self.key) {
-            let plain = Key { formats: 0, ..self.key };
-            if p.front_there(&plain) || p.front_kept(&plain) {
-                p.plain.fetch_add(1, Relaxed);
-                return p.plan(&plain, false).get(p);
-            }
+        if let Some(s) = self.instead(p) {
+            return s.get(p);
         }
         let t = std::time::Instant::now();
         URGENT.fetch_add(1, Relaxed);
@@ -349,6 +345,24 @@ impl Planned {
         URGENT.fetch_sub(1, Relaxed);
         p.note(t, || self.title());
         r
+    }
+    /// A mesh in a layout nobody has met (`Programs::formats`): its vertex program isn't there for just these formats, but the one that reads them while running is, prepared with all others. That one draws,
+    /// and for the whole session. The other is made at the next start, by when the layout is known: until 2026-12-27 a helper compiled it right away, and NVIDIA's driver kept whoever wanted the prepared
+    /// one waiting meanwhile, 15 to 65 ms (two of the same program).
+    fn instead(&self, p: &Programs) -> Option<&'static Planned> {
+        if self.key.formats == 0 {
+            return None;
+        }
+        *self.instead.get_or_init(|| {
+            if p.front_there(&self.key) || p.front_kept(&self.key) {
+                return None;
+            }
+            let plain = Key { formats: 0, ..self.key };
+            (p.front_there(&plain) || p.front_kept(&plain)).then(|| {
+                p.plain.fetch_add(1, Relaxed);
+                p.plan(&plain, false)
+            })
+        })
     }
 }
 
@@ -780,6 +794,7 @@ impl Programs {
                     let planned = self.slots.lock().pop_front();
                     if let Some(s) = planned {
                         drop(q);
+                        let s = s.instead(self).unwrap_or(s);
                         s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
                         q = self.queue.lock();
                         continue;
@@ -790,6 +805,9 @@ impl Programs {
                         if let Some(m) = if alone { self.variant(p, 0, POSITION, 0, record) } else { self.variant(p, p.edition(), 0, 0, record) } {
                             // (With a stage behind it that isn't known before its pixel program is: `corners`.)
                             if self.g.caps.parts && (pixel || alone || !self.options.corner_stage) {
+                                // (In a layout nobody has met: the general form, which was prepared, as the draws take it then, `Planned::instead`.)
+                                let kept = |f: u16| self.g.part_kept(&self.part_of(m, FRONT_PART, f, None), false);
+                                let formats = if formats != 0 && !kept(formats) && kept(0) { 0 } else { formats };
                                 self.part(m, if pixel { PIXEL_PART } else { FRONT_PART }, formats, None);
                             }
                         }
@@ -888,7 +906,7 @@ impl Programs {
                 _ if spare => {
                     let done = self.put_by(p, edition);
                     if NOBODY_PLAYS.load(Relaxed) && p.source.stage == Stage::Compute {
-                        self.put_by_forms(p, edition, resting);
+                        self.put_by_forms(p, edition);
                     }
                     done
                 }
@@ -1506,13 +1524,12 @@ impl Programs {
         }
         done
     }
-    /// The other forms play may want of a compute program that is known to be dispatched: for many dispatches at once, and one that notes how far things went for the pictures between frames.
+    /// The other forms play may want of a compute program: for many dispatches at once, and one that notes how far things went for the pictures between frames.
     /// Compiled and put by while nobody plays. (Asked for in play they were compiled beside it: some thirty in the first ten minutes, half a second to a second each.)
-    /// (`known`: to be dispatched; the first form is only made for those.)
-    fn put_by_forms(&self, p: &'static Program, edition: u8, known: bool) {
+    fn put_by_forms(&self, p: &'static Program, edition: u8) {
         let Some(s) = self.shader(p) else { return };
         let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
-        let mut l = if known { vec![edition] } else { vec![] };
+        let mut l = vec![edition];
         if let Some((how, _)) = crate::moves::HOW.get()
             && matches!(p.moves(how), Some(shaders::Movers::Sprites(_)))
             && p.registers <= shaders::MOVES_WORDS
@@ -1549,6 +1566,12 @@ impl Programs {
             let d = self.part_of(m, if pixel { PIXEL_PART } else { FRONT_PART }, f, None);
             !again && self.g.part_kept(&d, pixel) || if pixel { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).is_ok()
         };
+        // (Whose layouts are known from play, by its number.)
+        let met = |n: u64| self.sets.read().known.contains_key(&n);
+        // (The general form, which reads the formats while running, for all others: a mesh in a layout nobody foresaw takes that at once (`Planned::instead`); by the rules alone that was 66 of 2,398. It is
+        // the dearest of all to compile, four times as dear as an exact one. Until 2026-12-27 it was left out where a layout was foreseen, and such a mesh had to wait; another port
+        // found it the night before, 475582eb.)
+        let general = !pixel && !met(p.hash);
         let sets = self.likely_sets(p);
         // (Where nothing but the depth counts one program stands in for all that place their vertices alike.)
         let stand = Some(()).filter(|_| p.family.depth && !pixel && edition == 0).and_then(|_| self.depth_alone(p, None));
@@ -1563,14 +1586,12 @@ impl Programs {
                 let k = s.sets.iter().map(|x| x.load(Acquire)).take_while(|x| *x != 0).map(|x| x as u16).collect::<Vec<_>>();
                 let k = if k.is_empty() { s.formats.places().map(crate::rules::formats).unwrap_or_default().iter().map(|w| self.set(&s.sets, 0, w)).collect() } else { k };
                 if let Some(m) = self.variant(s.program, 0, POSITION, 0, record) {
-                    k.iter().chain(&[0]).for_each(|f| _ = one(m, *f));
+                    k.iter().chain(Some(&0).filter(|_| k.is_empty() || !met(s.number))).for_each(|f| _ = one(m, *f));
                     m.let_go();
                 }
             }
             // (With a stage behind it that isn't known here: it is made when it is drawn with.)
-            // (The general form too, which reads the formats while running: a mesh in one nobody has met takes that at once (`Planned::get`). Until 2026-12-27 it was left out where any
-            // was known, and such a mesh had to wait. Another port found it the night before, 475582eb.)
-            done &= if !pixel && self.options.corner_stage { true } else { sets.iter().all(|f| one(m, *f)) & one(m, 0) };
+            done &= if !pixel && self.options.corner_stage { true } else { sets.iter().all(|f| one(m, *f)) && (!(general || sets.is_empty()) || one(m, 0)) };
             m.let_go();
         }
         done
@@ -1890,7 +1911,7 @@ impl Programs {
             }
             return p;
         }
-        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), drawn: std::sync::atomic::AtomicBool::new(drawn), last: AtomicU32::new(self.now.load(Relaxed)) }));
+        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), instead: OnceLock::new(), drawn: std::sync::atomic::AtomicBool::new(drawn), last: AtomicU32::new(self.now.load(Relaxed)) }));
         l.insert(*k, s);
         drop(l);
         if drawn {
