@@ -273,6 +273,8 @@ struct Recent {
     dispatched: HashSet<u64>,
     /// What any start draws and dispatches in its first minutes, by the list the port carries (`know_first`): made before all else.
     first: HashSet<u64>,
+    /// What was drawn in this session's first two minutes.
+    early: HashSet<u64>,
     file: Option<std::path::PathBuf>,
     /// What was written last: how many of each.
     written: (usize, usize),
@@ -1559,18 +1561,30 @@ impl Programs {
         }
         let drawn: Vec<u64> = self.pipelines.read().values().filter(|p| p.drawn.load(Relaxed) && p.last.load(Relaxed) + 180 > seconds).map(|p| self.as_kept(&p.key).number()).collect();
         let dispatched: Vec<u64> = self.by_hash.lock().values().filter(|p| p.source.stage == Stage::Compute && p.seen.load(Relaxed)).map(|p| p.hash).collect();
-        let (n, file) = {
+        let (n, file, early) = {
             let mut r = self.recent.lock();
+            // (What was drawn in the first two minutes stays among them: the next start draws the same, logos, title and menus, however long this one is played. Until 2026-12-27 it was forgotten
+            // after three minutes, and every start waited for some ten of them while the logos were shown.)
+            if seconds < 135 {
+                let before = r.early.len();
+                r.early.extend(&drawn);
+                if r.early.len() != before {
+                    r.written = (0, 0);
+                }
+            }
             let n = (drawn.len(), dispatched.len());
             // (The title and its menus draw little: the place before them counts.)
             if drawn.len() < 200 || std::mem::replace(&mut r.written, n) == n {
                 return;
             }
-            (n, r.file.clone())
+            (n, r.file.clone(), {
+                let now: HashSet<u64> = drawn.iter().copied().collect();
+                r.early.difference(&now).copied().collect::<Vec<_>>()
+            })
         };
         let Some(file) = file else { return };
         std::thread::spawn(move || {
-            let text: String = drawn.iter().map(|h| format!("d {h:016x}\n")).chain(dispatched.iter().map(|h| format!("c {h:016x}\n"))).collect();
+            let text: String = drawn.iter().chain(&early).map(|h| format!("d {h:016x}\n")).chain(dispatched.iter().map(|h| format!("c {h:016x}\n"))).collect();
             let new = file.with_extension("new");
             if let Err(e) = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &file)) {
                 gpu::say(1, &format!("which programs are in use can't be kept ({} and {}): {e}", n.0, n.1));
