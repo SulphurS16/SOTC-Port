@@ -210,7 +210,8 @@ static SHARE: AtomicU32 = AtomicU32::new(0x3F80_0000);
 impl Path {
     /// The camera of a new frame, so long after the one before: how fast it was over the last 1/30 s against how fast in this frame, 1 at most; that share of its way in this frame, which
     /// is what the engine blurs by; and the way it went in so long a frame on average.
-    fn on(&mut self, now: &Rows, step: f32, by_mouse: bool) -> (f32, [f32; 6], [f32; 6]) {
+    /// `hand`: how far the mouse turned the view lately (radians), where it did; `off`: how far the camera stands from whom it follows.
+    fn on(&mut self, now: &Rows, step: f32, hand: Option<f32>, off: f32) -> (f32, [f32; 6], [f32; 6]) {
         const NONE: (f32, [f32; 6], [f32; 6]) = (1.0, [0.0; 6], [0.0; 6]);
         let Some(was) = self.last.replace(*now) else { return NONE };
         if !(step > 1e-4) {
@@ -219,7 +220,13 @@ impl Path {
         // (How it turned about its own three ways, and where it went.)
         let turned = |a: usize, b: usize| (0..3).map(|r| was[r][a] * now[r][b] - was[r][b] * now[r][a]).sum::<f32>() * 0.5;
         let way = [turned(1, 2), turned(2, 0), turned(0, 1), (now[0][3] - was[0][3]) * OFF, (now[1][3] - was[1][3]) * OFF, (now[2][3] - was[2][3]) * OFF];
-        self.ways.push_front((way, step, by_mouse));
+        let part = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        // (Further than the hand can have moved it: a cut in a scene, while somebody plays with the mouse, is one all the same.)
+        let leapt = match hand {
+            None => part(&way) > 0.6,
+            Some(h) => part(&way[..3]) > (1.6 * h + 0.1).max(0.6) || part(&way[3..]) > 1.6 * h * off * OFF + 0.6,
+        };
+        self.ways.push_front((way, step, leapt));
         let (mut sum, mut time, mut n) = ([0f32; 6], 0f32, 0);
         // (How fast it was on average, what lies in the middle of that time counting most: how many of a mouse's reports fall into it makes no difference then.)
         let (mut mean, mut counted) = ([0f32; 6], 0f32);
@@ -240,8 +247,7 @@ impl Path {
         let fast = long(&way) / step;
         let share = if fast > 1e-5 { (long(&sum) / time / fast).clamp(0.0, 1.0) } else { 1.0 };
         // (A cut among them, or somebody put elsewhere: no way at all. But a quick hand turns the view by as much in a long frame, 35 degrees and more, and those smeared all over the picture.)
-        let leapt = self.ways.iter().any(|(w, _, by_mouse)| !by_mouse && long(w) > 0.6);
-        if leapt {
+        if self.ways.iter().any(|w| w.2) {
             return (share, [0.0; 6], [0.0; 6]);
         }
         (share, way.map(|w| w * share), mean.map(|m| m / counted.max(1e-3) * step))
@@ -287,7 +293,8 @@ pub fn seen(now: &Rows, step: f32, sees: [f32; 2]) {
         *s = if BY_MOUSE.swap(false, Relaxed) || crate::mouse::turns() { (0.0, 0) } else { ((s.0 + step).min(1.0), (s.1 + 1).min(99)) };
         s.0 < CONSOLE || s.1 <= 2
     };
-    let (share, has, went) = PATH.lock().on(now, step, by_mouse);
+    let hand = by_mouse.then(|| crate::mouse::turned((step as f64 * 3000.0).clamp(150.0, 600.0)));
+    let (share, has, went) = PATH.lock().on(now, step, hand, f32::from_bits(BEHIND.load(Relaxed)));
     let some = by_mouse && EVEN.load(Relaxed) && has.iter().chain(&went).all(|x| x.is_finite()) && has.iter().chain(&went).any(|x| x.abs() > 1e-5);
     *LACK.lock() = some.then(|| {
         let own = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|c| (0..3).map(|r| now[r][c] * v[r]).sum::<f32>()) };
@@ -462,7 +469,7 @@ mod tests {
             let mut turn = 0.0;
             for k in 0..80 {
                 turn += if k % every == 0 { 0.007 * every as f32 } else { 0.0 };
-                let (share, has, went) = p.on(&at(turn, 0.0), step, true);
+                let (share, has, went) = p.on(&at(turn, 0.0), step, Some(0.1), 4.0);
                 if k >= 20 {
                     assert!((has[1] - share * p.ways[0].0[1]).abs() < 1e-6);
                     assert!((went[1].abs() / 0.007 - 1.0).abs() < 0.03, "{} in frame {k} of {every}", went[1]);
@@ -482,7 +489,7 @@ mod tests {
         let mut p = Path { last: None, ways: VecDeque::new() };
         let mut last = Default::default();
         for k in 0..40 {
-            last = p.on(&place(k as f32 * 0.01), 0.004, true);
+            last = p.on(&place(k as f32 * 0.01), 0.004, Some(0.1), 4.0);
         }
         let (now, went) = (place(0.39), last.2);
         let o = orbit(&now, [went[0], went[1], went[2]], 4.0);
@@ -494,18 +501,20 @@ mod tests {
     #[test]
     fn somebody_put_elsewhere_blurs_nothing() {
         let mut p = Path { last: None, ways: VecDeque::new() };
-        p.on(&at(0.0, 0.0), 0.004, false);
-        p.on(&at(0.0, 40.0), 0.004, false);
-        assert_eq!(p.on(&at(0.0, 40.0), 0.004, false).1, [0.0; 6]);
+        p.on(&at(0.0, 0.0), 0.004, None, 4.0);
+        p.on(&at(0.0, 40.0), 0.004, None, 4.0);
+        assert_eq!(p.on(&at(0.0, 40.0), 0.004, None, 4.0).1, [0.0; 6]);
     }
 
     #[test]
     fn a_flick_of_the_mouse_is_no_cut() {
-        // (45 degrees in a frame of 88 ms.)
-        for (by_mouse, known) in [(true, true), (false, false)] {
+        // (45 degrees in a frame of 88 ms, four metres and fifteen behind whom it follows; and the same where the hand only turned by a few: a cut in a scene, while somebody plays with the mouse.)
+        for (hand, off, known) in [(Some(0.78), 4.0, true), (Some(0.78), 15.0, true), (Some(0.1), 4.0, false), (None, 4.0, false)] {
             let mut p = Path { last: None, ways: VecDeque::new() };
-            p.on(&at(0.0, 0.0), 0.088, by_mouse);
-            assert_eq!(p.on(&at(0.78, 0.0), 0.088, by_mouse).2[1].abs() > 0.6, known);
+            p.on(&at(0.0, 0.0), 0.088, hand, off);
+            let mut then = at(0.78, 0.0);
+            (0..3).for_each(|r| then[r][3] = -off * (then[r][2] - if r == 2 { 1.0 } else { 0.0 }));
+            assert_eq!(p.on(&then, 0.088, hand, off).2[1].abs() > 0.6, known, "{hand:?} {off}");
         }
     }
 }

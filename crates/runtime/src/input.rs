@@ -525,6 +525,7 @@ fn mouse_sample(s: &Bindings, m: &mut MouseState, in_menu: bool) -> ((f32, f32),
             m.rs = ((dx as f32 * k * sx).clamp(-1.0, 1.0), (dy as f32 * k * sy).clamp(-1.0, 1.0));
             // (What it turns there blurs as little as in play.)
             if m.rs != (0.0, 0.0) {
+                crate::mouse::took(((dx as f32 * sx).powi(2) + (dy as f32 * sy).powi(2)).sqrt() * rad);
                 crate::native::camera::BY_MOUSE.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         } else if !in_menu && (dx != 0 || dy != 0) {

@@ -181,6 +181,7 @@ extern "sysv64" fn integrate(x: f32, y: f32, a: f32, b: f32, c: f32, d: f32, e: 
         (own as Step)(x, y, a, b, c, d, e, f, who, s, t, u);
     }
     if turn != [0; 2] {
+        took(turn.map(|v| v as f32 * UNIT).iter().map(|v| v * v).sum::<f32>().sqrt());
         crate::native::camera::BY_MOUSE.store(true, Ordering::Relaxed);
     }
     if turn != [0; 2] && who != CAMERA.load(Ordering::Relaxed) {
@@ -251,10 +252,26 @@ pub fn mirrored() -> bool {
     }
 }
 
-/// The hand moves just now, and the game's camera is there to follow it.
+/// The hand moves just now, and a camera went with it. (In a scene the player's camera goes on behind the scene's own, and takes nothing.)
 pub fn turns() -> bool {
-    let (now, g) = (crate::log::elapsed_ms(), GIVEN.lock());
-    now - g.last.1 < 80.0 && now - g.steps.1 < GONE
+    let now = crate::log::elapsed_ms();
+    let last = GIVEN.lock().last.1;
+    now - last < 80.0 && turned(300.0) > 0.0
+}
+
+/// What a camera took of the mouse lately: when (ms), and how far it turned (radians).
+static TOOK: parking_lot::Mutex<std::collections::VecDeque<(f64, f32)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+pub fn took(by: f32) {
+    let (now, mut t) = (crate::log::elapsed_ms(), TOOK.lock());
+    while t.front().is_some_and(|p| now - p.0 > GONE) {
+        t.pop_front();
+    }
+    t.push_back((now, by));
+}
+/// How far the mouse turned the view in the last so many milliseconds (radians, there and back both counted).
+pub fn turned(ms: f64) -> f32 {
+    let now = crate::log::elapsed_ms();
+    TOOK.lock().iter().filter(|p| now - p.0 < ms).map(|p| p.1).sum()
 }
 
 /// Adds a turn (radians; yaw right positive, pitch up positive, as the picture is seen) for the
