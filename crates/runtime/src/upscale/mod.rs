@@ -768,7 +768,8 @@ pub fn ready_for(size: (u32, u32), output: (u32, u32)) -> bool {
                 return;
             }
             let t = std::time::Instant::now();
-            let r = make(m, k);
+            // (The device is made for them only where their folder has any: a library beside the program alone isn't enough.)
+            let r = if has_device() { make(m, k) } else { Err("the renderer started without the upscalers".into()) };
             crate::info!("upscaler: {} made in {} ms on a thread of its own{}", m.name_for(k), t.elapsed().as_millis(), if r.is_err() { " (failed)" } else { "" });
             if let Err(std::sync::mpsc::SendError(Some(Ok(b)))) = send.send(Some(r)) {
                 // (Nobody waits for it any more.)

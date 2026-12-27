@@ -56,7 +56,15 @@ pub fn close() {
 pub fn in_front() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
-pub static RESIZED: AtomicBool = AtomicBool::new(false);
+static RESIZED: Mutex<Option<&'static str>> = Mutex::new(None);
+/// The window's images are to be made anew with the next frame, and why (for the log).
+pub fn resized(why: &'static str) {
+    *RESIZED.lock() = Some(why);
+}
+/// Whether they are, once.
+pub fn to_make_anew() -> Option<&'static str> {
+    RESIZED.lock().take()
+}
 pub static CLIENT_W: AtomicU32 = AtomicU32::new(1280);
 pub static CLIENT_H: AtomicU32 = AtomicU32::new(720);
 /// Virtual-key states (true = down). Shift, Ctrl and Alt are recorded as
@@ -1183,7 +1191,7 @@ unsafe fn apply_mode(hwnd: HWND, mode: DisplayMode) {
         }
     }
     crate::info!("display: {mode:?}");
-    RESIZED.store(true, Ordering::SeqCst);
+    resized("another display mode");
 }
 
 fn mode_name(m: DisplayMode) -> &'static str {
@@ -1217,7 +1225,7 @@ unsafe fn refit(hwnd: HWND) {
             SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
-    RESIZED.store(true, Ordering::SeqCst);
+    resized("fitted to its monitor");
 }
 
 /// Records the windowed client size in settings.txt (after a resize by the user).
@@ -1259,7 +1267,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if w > 0 && h > 0 {
                 CLIENT_W.store(w, Ordering::Relaxed);
                 CLIENT_H.store(h, Ordering::Relaxed);
-                RESIZED.store(true, Ordering::SeqCst);
+                resized("its size changed");
                 // (While its edge is dragged the picture is only scaled: the game draws for the new size when it is let go.)
                 if !DRAGGED.load(Ordering::Relaxed) {
                     sizes_changed();
@@ -1280,7 +1288,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let m = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as i64;
             let was = ON.swap(m, Ordering::Relaxed);
             if was != 0 && was != m {
-                RESIZED.store(true, Ordering::SeqCst);
+                resized("another monitor");
             }
             if CAPTURED.load(Ordering::Relaxed) {
                 unsafe { clip(hwnd) };
@@ -1315,7 +1323,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { refit(hwnd) };
             // (Windows' HDR switched on or off comes this way as well.)
             look_at_white();
-            RESIZED.store(true, Ordering::SeqCst);
+            resized("the monitor's mode changed");
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_ACTIVATEAPP => {

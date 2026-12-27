@@ -56,7 +56,7 @@ pub fn set_hdr(on: Option<bool>, white: Option<u32>) {
     if let Some(w) = white {
         HDR_WHITE_NITS.store(w, Relaxed);
     }
-    crate::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::window::resized("HDR");
 }
 
 /// The anisotropy the player wants of the game's texture filtering (settings.txt `texture_filtering`; 0: the game's own), and `tune aniso` for tests.

@@ -26,10 +26,14 @@ own! {
     draw(also): 0x23b870, fn(u64, u64, u64), draw;
 }
 
-/// The record's place in the UI manager, its size, and what of it only the drawing changes (its stacks of clips and colours, the side pictures).
+/// The record's place in the UI manager and its size.
 const RECORD: u64 = 0x90;
 const SIZE: usize = 0x4B0;
-const DRAWS: std::ops::Range<usize> = 0x180..0x480;
+/// What of it the drawing changes: its stacks of clips (pushed by 0x23c7c0), side pictures (0x23d5b0) and what is mirrored (0x23e820), each where it begins, ends and may grow to, and the three
+/// side pictures' targets as the drawing holds them (0x2394d0). Between those lies what the next frame's layout changes meanwhile: its own two stacks (+0x1a0, +0x1c0), and for each side picture the
+/// targets it goes by, which are others after a change of size (0x23ae20). (Until 2026-12-27 all from 0x180 to 0x480 was put back after the drawing: the layout's references to the old size's
+/// targets with it, which it had just let go, and the game ended there a frame or a minute later. Found by the release's own tour.)
+const DRAWS: [std::ops::Range<usize>; 6] = [0x180..0x198, 0x1E0..0x1F8, 0x200..0x218, 0x2D8..0x2F0, 0x398..0x3B0, 0x458..0x470];
 /// The two lists being filled.
 const LISTS: [u64; 2] = [0x30, 0xD8];
 /// Where the engine keeps the safe part once more.
@@ -299,7 +303,9 @@ extern "sysv64" fn draw(record: u64, list: u64, r: u64) {
                 c.moved = shift(&n, if is_hud { at.unwrap_or(canvas) } else { canvas });
             }
             f(own, list, r);
-            std::ptr::copy_nonoverlapping((own as *const u8).add(DRAWS.start), (record as *mut u8).add(DRAWS.start), DRAWS.len());
+            for d in DRAWS {
+                std::ptr::copy_nonoverlapping((own as *const u8).add(d.start), (record as *mut u8).add(d.start), d.len());
+            }
         }
         if let Some(c) = c {
             c.moved = None;

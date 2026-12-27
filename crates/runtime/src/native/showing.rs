@@ -115,7 +115,7 @@ pub(super) fn converted(c: &mut Commands, picture: &Arc<Image>, hdr: bool, out: 
     Some(to.0)
 }
 
-/// How pictures wait for the display, by the player's choice as it stands (`RESIZED` after a change).
+/// How pictures wait for the display, by the player's choice as it stands (`window::resized` after a change).
 fn sync() -> Present {
     match crate::config::vsync() {
         crate::config::VSync::On => Present::Wait,
@@ -134,7 +134,7 @@ pub struct Free {
 
 /// The window's images made anew if it changed; false: there is nothing to show on now.
 fn fits(w: &mut Window) -> bool {
-    use crate::window::{CLIENT_H, CLIENT_W, RESIZED};
+    use crate::window::{CLIENT_H, CLIENT_W};
     let size = (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed));
     if w.chain.lost && size.0 > 0 && size.1 > 0 {
         // (Where none is to be had yet, the next frame asks again.)
@@ -151,8 +151,9 @@ fn fits(w: &mut Window) -> bool {
         }
     }
     let better = w.calm.may(w.chain.hinted, crate::title_patches::in_menu() == Some(true), crate::window::came_lately());
-    let changed = RESIZED.swap(false, SeqCst) || size != (w.chain.width, w.chain.height) || better;
-    if changed && size.0 > 0 && size.1 > 0 {
+    let why = crate::window::to_make_anew().or((size != (w.chain.width, w.chain.height)).then_some("another size")).or(better.then_some("the driver could show others better"));
+    if let Some(why) = why.filter(|_| size.0 > 0 && size.1 > 0) {
+        crate::info!("native: the window's images are made anew: {why}");
         w.made += 1;
         screen();
         if let Err(e) = w.chain.resize(size, sync(), crate::picture::hdr_wanted(), super::between::images()) {
@@ -204,11 +205,17 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
             break None;
         }
         // (While pictures wait for their moments another thread shows them: it needs the window too.)
-        match w.chain.acquire(if TIMES.waiting() { 0 } else { 1_000_000_000 }) {
+        // (Looked at once: a picture shown between the question and a second look had "none is free yet" taken for a window that changed, and its images made anew.)
+        let waits = TIMES.waiting();
+        match w.chain.acquire(if waits { 0 } else { 1_000_000_000 }) {
             Ok(Next::Image(n)) => break Some(Free { next: n, made: w.made, number: 0 }),
-            Ok(Next::NoneFree) if TIMES.waiting() => MutexGuard::unlocked(&mut g, || std::thread::sleep(Duration::from_micros(200))),
+            Ok(Next::NoneFree) if waits => MutexGuard::unlocked(&mut g, || std::thread::sleep(Duration::from_micros(200))),
+            Ok(Next::NoneFree) => {
+                crate::window::resized("none became free");
+                break None;
+            }
             Ok(_) => {
-                crate::window::RESIZED.store(true, SeqCst);
+                crate::window::resized("the driver gives none for it any more");
                 break None;
             }
             Err(e) => {
@@ -301,7 +308,7 @@ fn show(w: &mut Window, f: Free) {
     }
     match w.chain.present(f.next) {
         Ok(true) => {}
-        Ok(false) => crate::window::RESIZED.store(true, SeqCst),
+        Ok(false) => crate::window::resized("the driver takes none for it any more"),
         Err(e) => crate::error!("native: {e}"),
     }
     super::latency::around_present(id, false);

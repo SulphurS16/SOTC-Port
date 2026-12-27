@@ -68,7 +68,7 @@ pub fn set(n: u32) {
         particles::set(n > 0);
         crate::info!("native: between: {} pictures between two frames from now on", if n == AUTO { "as many as there is room for".into() } else { n.to_string() });
         // (The window needs more images, or fewer.)
-        crate::window::RESIZED.store(true, SeqCst);
+        crate::window::resized("more or fewer pictures in between");
     }
 }
 pub fn on() -> bool {

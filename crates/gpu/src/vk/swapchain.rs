@@ -103,6 +103,7 @@ impl Swapchain {
     /// now (minimized).
     pub fn resize(&mut self, size: (u32, u32), mode: Present, hdr: bool, more: u32) -> Result<bool, String> {
         let g = self.gpu;
+        let t0 = Instant::now();
         // SAFETY: the old swapchain is retired by the new one and freed once unused.
         unsafe {
             let caps = match g.surface.get_physical_device_surface_capabilities(g.pdev, self.surface.raw) {
@@ -148,6 +149,7 @@ impl Swapchain {
             // (A window over the whole screen: the driver may take that for itself and change its mode, as NVIDIA's did, only where that is wanted.)
             let mut own = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if g.screen.load(Relaxed) { vk::FullScreenExclusiveEXT::DEFAULT } else { vk::FullScreenExclusiveEXT::DISALLOWED });
             let info = if g.caps.exclusive { info.push_next(&mut own) } else { info };
+            let asked = t0.elapsed();
             let raw = {
                 use vk::Handle;
                 let _l = g.swap_calls.lock();
@@ -161,6 +163,7 @@ impl Swapchain {
                 self.shared.raw.store(raw.as_raw(), Release);
                 raw
             };
+            let made = t0.elapsed();
             self.views.clear();
             for i in self.images.drain(..) {
                 std::mem::forget(i); // (the swapchain's own)
@@ -170,6 +173,7 @@ impl Swapchain {
                 self.forget_asked();
                 g.retire(Garbage::Swapchain(self.raw, sems));
             }
+            let forgotten = t0.elapsed();
             self.raw = raw;
             let d = ImageDesc { kind: ImageKind::D2, format: match f.format { vk::Format::R8G8B8A8_UNORM => Format::RGBA8, vk::Format::A2B10G10R10_UNORM_PACK32 => Format(24), vk::Format::R16G16B16A16_SFLOAT => Format::RGBA16F, _ => Format::BGRA8 }, width: e.width, height: e.height, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::COLOR, cube: false };
             for i in err("swapchain images", g.swap.get_swapchain_images(raw))? {
@@ -183,7 +187,8 @@ impl Swapchain {
             }
             (self.width, self.height, self.mode, self.hdr) = (e.width, e.height, mode, wide.map(|w| w.1));
             self.hinted = false;
-            gpu_log!(0, "swapchain {}x{} {:?} {:?}, {} images, {pm:?}", e.width, e.height, f.format, f.color_space, self.images.len());
+            let ms = |a: Duration, b: Duration| (b - a).as_secs_f64() * 1e3;
+            gpu_log!(0, "swapchain {}x{} {:?} {:?}, {} images, {pm:?}; asked {:.1} ms, made {:.1}, the last one let go {:.1}, its images {:.1}", e.width, e.height, f.format, f.color_space, self.images.len(), ms(Duration::ZERO, asked), ms(asked, made), ms(made, forgotten), ms(forgotten, t0.elapsed()));
             if g.caps.reflex {
                 self.latency().apply();
             }

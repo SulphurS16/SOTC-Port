@@ -823,7 +823,7 @@ fn command(line: &str) {
             match v {
                 Some(v) => {
                     config::set_vsync(v);
-                    window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    window::resized("V-Sync");
                     Ok(())
                 }
                 None => Err("vsync on|off|fast".to_string()),

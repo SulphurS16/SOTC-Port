@@ -353,6 +353,7 @@ pub fn control(line: &str) {
         Some("window") => match w.next() {
             Some("waits") => super::showing::waits(),
             Some(p @ ("poorly" | "lose")) => super::showing::pretends(p == "lose"),
+            Some("anew") => crate::window::resized("a test asks for it"),
             name => {
                 if let Some(d) = crate::run_dir() {
                     *super::showing::WINDOW_SHOT.lock() = Some(d.join(format!("window_{}.png", name.unwrap_or("shot"))));

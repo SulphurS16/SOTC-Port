@@ -736,7 +736,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
                 _ => VSync::On,
             });
             // (The swapchain is made again with the new present mode.)
-            crate::window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::window::resized("V-Sync");
         }
         "scaling" => crate::config::set_scaling(if setting == "stretch" { Scaling::Stretch } else { Scaling::Fit }),
         "filter" => crate::config::set_filter(match setting {
