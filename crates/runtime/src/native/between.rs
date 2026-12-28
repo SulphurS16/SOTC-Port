@@ -730,6 +730,7 @@ pub struct Between {
     onward: Option<Pipeline>,
     waves: super::waves::Waves,
     room: super::room::Room,
+    leaves: super::room::Leaves,
     /// How far the camera turned from the frame before to the last one (degrees).
     turned: f32,
 }
@@ -817,7 +818,7 @@ impl Between {
             let n = match MODE.load(Relaxed) {
                 _ if crate::title_patches::in_menu() == Some(true) => 0,
                 AUTO => room,
-                n => (n as usize).min(super::room::allowed(super::frame::held(), MOST as usize)),
+                n => self.leaves.frame(showing::work(), (n as usize).min(super::room::allowed(super::frame::held(), MOST as usize))),
             };
             // (Those that will really be made: on a loading screen, behind a frame whose camera nobody told there are none, and the next frame needn't leave room for any. Until 2026-12-26
             // it did, and those came at half the display's rate or a third with nothing between. After another port.)

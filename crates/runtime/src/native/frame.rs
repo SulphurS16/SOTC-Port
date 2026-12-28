@@ -311,7 +311,13 @@ fn pace() {
     // (With pictures between the engine's frames the limit is theirs together. Where V-Sync holds them each has its time on the display as well, whatever the limit; without it nothing but the limit
     // holds them. Until 2026-12-28 the display's rate always did: without any limit, too, all that was shown was held to it.)
     let share = super::between::share();
-    let least = super::room::least_apart(share as usize - 1, display().filter(|_| super::latency::waits_for_display())).as_secs_f64();
+    let least = match (super::latency::waits_for_display(), share as usize - 1) {
+        (true, n) => super::room::least_apart(n, display()).as_secs_f64(),
+        (_, 0) => 0.0,
+        // (The card gets its time for all of them. The engine went on with its next frame as soon as it could, frames stood in line, the window had no image left, and a number the player chose brought
+        // none at all where the game alone was faster than the display.)
+        (_, n) => super::room::whole(super::showing::work(), n) / 1e3,
+    };
     // (Under V-Sync the display's step paces the frames: `latency::paced`.)
     let every = limit().filter(|_| share > 1 || !super::latency::paced()).map_or(0.0, |rate| share as f64 / rate).max(least);
     if every <= 0.0 || super::hold::loading() {

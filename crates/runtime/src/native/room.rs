@@ -63,8 +63,7 @@ impl Room {
         self.frames += 1;
         self.each = if self.each == 0.0 { gap } else { self.each * 0.95 + gap * 0.05 };
         self.held = self.held * 0.95 + held.min(gap) * 0.05;
-        // (Where none was made lately: two thirds of what the frame takes.)
-        let work = (work.0, if work.1 > 0.0 { work.1 } else { work.0 * 0.66 });
+        let work = (work.0, whole(work, 1) - work.0);
         // (What the engine needs is what it didn't wait for anything. Until 2026-12-26 only the wait for its pace was known, not the one for the display: with V-Sync and one between, a frame lasts two of the
         // display's steps and seemed to need them, so that one stayed for good where the engine makes as many frames as the display takes by itself. After other ports.)
         self.own = (self.each - self.held).max(0.5);
@@ -103,10 +102,55 @@ fn room(now: usize, own: f64, work: (f64, f64), limit: f64, most: usize) -> usiz
     (1..=most).take_while(|n| right(*n)).last().unwrap_or(0)
 }
 
+/// The milliseconds the card takes for a frame with `n` pictures behind it. `work`: for a frame, and for a picture between (0: none was made lately, taken for two thirds of a frame's).
+pub fn whole(work: (f64, f64), n: usize) -> f64 {
+    work.0 + n as f64 * if work.1 > 0.0 { work.1 } else { work.0 * 0.66 }
+}
+
 /// How many a number of the player's own choice may bring. What holds the frames, a limit or the display with V-Sync (`held`, pictures a second), holds all pictures together, and the game is to keep
 /// thirty frames a second of its own under it: with four times as many at 60 it had fifteen, and moved and answered like that. (The owner, 2026-12-28; the rule is their another port's.)
 pub fn allowed(held: Option<f64>, most: usize) -> usize {
     held.map_or(most, |l| ((l / 29.5) as usize).saturating_sub(1).min(most))
+}
+
+/// The same by what the card can do: a number of the player's own choice, `most` at most, brings as many as leave the game thirty frames a second of its own on this card. (On one that takes 17 ms for a
+/// frame and as long for each between, 4x left it fifteen.)
+#[derive(Default)]
+pub struct Leaves {
+    number: Option<usize>,
+    other: Option<Instant>,
+    more: More,
+}
+impl Leaves {
+    /// A frame is over: how many behind it. `work` as in `whole`.
+    pub fn frame(&mut self, work: (f64, f64), most: usize) -> usize {
+        let is = self.number.unwrap_or(most).min(most);
+        if work.0 == 0.0 {
+            return is;
+        }
+        let (right, now) = (leaves(is, work, most), Instant::now());
+        self.more.holds(now);
+        let is = if right == is {
+            self.other = None;
+            is
+        } else if self.other.get_or_insert(now).elapsed() >= if right > is { self.more.after() } else { Duration::from_millis(250) } {
+            self.more.changes(right > is, now);
+            self.other = None;
+            right
+        } else {
+            is
+        };
+        self.number = Some(is);
+        is
+    }
+}
+/// With `is` of them now. (More only where they surely leave the game its thirty. What one between costs isn't known while none is made: taken for as much as a frame.)
+fn leaves(is: usize, work: (f64, f64), most: usize) -> usize {
+    if is > 0 && whole(work, is) > 34.0 {
+        return (1..is).rev().find(|n| whole(work, *n) <= 34.0).unwrap_or(0);
+    }
+    let one = if is > 0 && work.1 > 0.0 { work.1 } else { work.1.max(work.0) };
+    (is + 1..=most).take_while(|n| whole((work.0, one), *n) <= 30.0).last().unwrap_or(is)
 }
 
 /// The least time from one of the engine's frames to the next with `n` pictures behind each: so long that the display can show them all.
@@ -174,6 +218,24 @@ mod tests {
         assert_eq!([30.0, 50.0, 59.94, 60.0, 90.0, 120.0, 144.0, 165.0, 1000.0].map(l), [0, 0, 1, 1, 2, 3, 3, 3, 3]);
         assert!([60.0, 90.0, 100.0, 120.0, 165.0].iter().all(|h| h / (l(*h) + 1) as f64 >= 29.9));
         assert_eq!(allowed(None, 3), 3);
+    }
+
+    #[test]
+    fn thirty_of_its_own_on_any_card() {
+        assert_eq!([(5.0, 4.0), (8.0, 8.0), (16.7, 16.0), (16.7, 8.0), (25.0, 24.0), (40.0, 30.0)].map(|w| leaves(3, w, 3)), [3, 3, 1, 2, 0, 0]);
+        // Whatever the card takes, the number comes to rest, and the game has thirty with it or nothing is between.
+        for own in (2..80).map(|x| x as f64) {
+            for share in [0.5, 0.66, 0.8, 1.0, 1.2] {
+                let mut n = 3;
+                let mut last = vec![];
+                for _ in 0..20 {
+                    n = leaves(n, (own, if n > 0 { own * share } else { 0.0 }), 3);
+                    last.push(n);
+                }
+                assert!(last[10..].iter().all(|x| *x == n), "{own} ms, {share}: {last:?}");
+                assert!(n == 0 || whole((own, own * share), n) <= 34.0, "{own} ms, {share}: {n}");
+            }
+        }
     }
 
     #[test]

@@ -136,6 +136,14 @@ const ENABLE_DEPTH_INVERTED: u32 = 1 << 3;
 const ENABLE_DEPTH_INFINITE: u32 = 1 << 4;
 const ENABLE_AUTO_EXPOSURE: u32 = 1 << 5;
 
+/// Its own picture of what it was handed and makes of it, in nine fields: the way to see whether it takes the mask (green, in the middle of the bottom row).
+const DRAW_DEBUG_VIEW: u32 = 1 << 0;
+/// (`SOTC_FSR_SEES=1`, for tests.)
+fn sees() -> bool {
+    static SEES: OnceLock<bool> = OnceLock::new();
+    *SEES.get_or_init(|| std::env::var("SOTC_FSR_SEES").is_ok_and(|v| v == "1"))
+}
+
 const RESOURCE_TYPE_TEXTURE2D: u32 = 2;
 const USAGE_READ_ONLY: u32 = 0;
 const USAGE_UAV: u32 = 1 << 1;
@@ -287,7 +295,7 @@ impl Backend for Fsr {
             camera_far: f32::MAX,
             camera_fov_vertical: 0.9,
             view_space_to_meters: 1.0,
-            flags: 0,
+            flags: if sees() { DRAW_DEBUG_VIEW } else { 0 },
         };
         let r = unsafe { (a.dispatch)(&mut self.ctx, &d.header) };
         if r != 0 {
