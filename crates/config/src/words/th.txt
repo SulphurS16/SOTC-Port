@@ -282,6 +282,7 @@ Full Width	เต็มความกว้าง
 Original (PS4)	ต้นฉบับ (PS4)
 {} (Original)	{} (ต้นฉบับ)
 {} % (Original)	{} % (ต้นฉบับ)
+{} %	{} %
 {} (Ultrawide)	{} (Ultrawide)
 {} (Super Ultrawide)	{} (Super Ultrawide)
 {} % (Supersampling)	{} % (ซูเปอร์แซมปลิง)

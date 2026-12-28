@@ -282,6 +282,7 @@ Full Width	Toute la largeur
 Original (PS4)	D'origine (PS4)
 {} (Original)	{} (d'origine)
 {} % (Original)	{} % (d'origine)
+{} %	{} %
 {} (Ultrawide)	{} (ultrawide)
 {} (Super Ultrawide)	{} (super ultrawide)
 {} % (Supersampling)	{} % (supersampling)

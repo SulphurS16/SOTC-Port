@@ -282,6 +282,7 @@ Full Width	Tam Genişlik
 Original (PS4)	Orijinal (PS4)
 {} (Original)	{} (Orijinal)
 {} % (Original)	%{} (Orijinal)
+{} %	%{}
 {} (Ultrawide)	{} (Ultra Geniş)
 {} (Super Ultrawide)	{} (Süper Ultra Geniş)
 {} % (Supersampling)	%{} (Supersampling)

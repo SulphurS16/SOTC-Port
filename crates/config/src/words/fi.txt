@@ -282,6 +282,7 @@ Full Width	Koko leveys
 Original (PS4)	Alkuperäinen (PS4)
 {} (Original)	{} (PS4)
 {} % (Original)	{} % (PS4)
+{} %	{} %
 {} (Ultrawide)	{} (Ultrawide)
 {} (Super Ultrawide)	{} (Super Ultrawide)
 {} % (Supersampling)	{} % (supersampling)

@@ -307,6 +307,7 @@ Full Width
 Original (PS4)
 {} (Original)
 {} % (Original)
+{} %
 {} (Ultrawide)
 {} (Super Ultrawide)
 {} % (Supersampling)

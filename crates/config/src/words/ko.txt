@@ -282,6 +282,7 @@ Full Width	전체 너비
 Original (PS4)	원본 (PS4)
 {} (Original)	{} (원본)
 {} % (Original)	{}% (원본)
+{} %	{}%
 {} (Ultrawide)	{} (울트라와이드)
 {} (Super Ultrawide)	{} (슈퍼 와이드)
 {} % (Supersampling)	{}% (슈퍼샘플링)
@@ -337,13 +338,13 @@ Check Files	파일 검사
 Stop	중지
 Cancel	취소
 Close	닫기
-Checking the game's files, {} %	게임 파일 검사 중 ({} %)
+Checking the game's files, {} %	게임 파일 검사 중 ({}%)
 The game is in the folder of an older version.	게임이 이전 버전의 폴더에 있습니다.
 Move It Here	여기로 이동
 The game can't be moved. {}	게임을 이동할 수 없습니다. {}
 Shaders	Shader
 Not prepared yet, takes a few minutes	준비되지 않음 (몇 분 걸림)
-Preparing shaders, {} %	Shader 준비 중 ({} %)
+Preparing shaders, {} %	Shader 준비 중 ({}%)
 Ready	준비 완료
 Ready, except for some shaders	일부 Shader는 준비할 수 없음
 Prepare Shaders	Shader 준비
@@ -370,7 +371,7 @@ All keys and buttons are back to default.	모든 키와 버튼을 기본값으�
 Download	다운로드
 License	라이선스
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS를 쓰려면 NVIDIA 파일이 필요합니다. NVIDIA 라이선스에 동의하고 다운로드하시겠습니까?
-Downloading DLSS, {} %	DLSS 다운로드 중 ({} %)
+Downloading DLSS, {} %	DLSS 다운로드 중 ({}%)
 DLSS is ready.	DLSS를 사용할 수 있습니다.
 The file can't be saved. {}	파일을 저장할 수 없습니다. {}
 Settings and saves were carried over from {}.	{}에서 설정과 저장 데이터를 가져왔습니다.
@@ -382,7 +383,7 @@ The port is removed. Delete the rest by hand. {}	PC 버전을 제거했습니다
 There are no logs yet.	아직 로그가 없습니다.
 The launcher can't open its window. Unzip the whole download again.	런처 창을 열 수 없습니다. 다운로드한 파일 전체의 압축을 다시 푸십시오.
 Version {} is out.	{} 버전이 나왔습니다.
-Downloading version {}, {} %	{} 버전 다운로드 중 ({} %)
+Downloading version {}, {} %	{} 버전 다운로드 중 ({}%)
 Installing...	설치 중...
 Version {} is installed.	{} 버전을 설치했습니다.
 The download stopped. {}	다운로드가 중단되었습니다. {}

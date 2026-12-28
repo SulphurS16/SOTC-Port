@@ -25,6 +25,8 @@ const SET: u32 = 0xa2e620;
 const KEPT: [u32; 2] = [0x548567, 0x54868d];
 const CHOSEN: u32 = 0x558ed6;
 const TEXTS: u32 = 0;
+/// Where the game keeps its manager.
+const MANAGER: u64 = 0x32f4fe0;
 /// Of the manager's part for one of the four: those offered.
 const PART: u64 = 0x3b0;
 const OFFERS: u64 = 0x10;
@@ -98,6 +100,20 @@ extern "sysv64" fn kept(manager: u64, which: u32, language: u32) {
         crate::info!("languages: {} in {} as set, not in {}", if which == TEXTS { "texts" } else { "subtitles" }, languages::numbered(to).map_or("?", |l| l.code), languages::numbered(language).map_or("?", |l| l.code));
     }
     set(manager, which, to);
+}
+/// The language that is set, from now on, while the game runs: as a choice on the game's own page does it, which has the only row for it (control `set language ja`). On a thread of the game's.
+pub fn live() {
+    // SAFETY: the game's own manager, there from its start on.
+    let manager: u64 = unsafe { rd(crate::native::patch::base() + MANAGER) };
+    if manager == 0 {
+        return;
+    }
+    for which in [TEXTS, TEXTS + 1] {
+        if let Some(n) = number(manager, which) {
+            set(manager, which, n);
+        }
+    }
+    crate::info!("languages: {} from now on, as set", wanted().code);
 }
 /// The player chose another one on the game's own page.
 extern "sysv64" fn chosen(manager: u64, which: u32, language: u32) {

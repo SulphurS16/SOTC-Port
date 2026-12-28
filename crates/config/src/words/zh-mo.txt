@@ -282,6 +282,7 @@ Full Width	全宽
 Original (PS4)	原版（PS4）
 {} (Original)	{}（原版）
 {} % (Original)	{}%（原版）
+{} %	{}%
 {} (Ultrawide)	{}（超宽屏）
 {} (Super Ultrawide)	{}（极宽屏）
 {} % (Supersampling)	{}%（超采样）

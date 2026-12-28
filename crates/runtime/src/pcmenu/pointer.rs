@@ -768,10 +768,42 @@ extern "sysv64" fn text(scale: f32, canvas: u64, place: u64, colour: u64, what: 
         }
     }
     // SAFETY: as above; the title reads the place, where to is ours for as long as the call takes.
-    let at = unsafe { kept_in(rd(place), rd(layout + 0x2C), crate::native::menu_units()) };
+    let mut at = unsafe { kept_in(rd(place), rd(layout + 0x2C), crate::native::menu_units()) };
+    let k = unsafe { narrower(scale, what, font, layout) };
+    if k < 1.0 {
+        // (In the middle of its line, as the larger letters would be.)
+        let [x, y]: [f32; 2] = at.unwrap_or(unsafe { rd(place) });
+        at = Some([x, y + (1.0 - k) * VALUE.1 / 2.0]);
+    }
     let place = at.as_ref().map_or(place, |p| std::ptr::from_ref(p) as u64);
     if let Some(own) = own::text() {
-        own(scale, canvas, place, colour, what, font, layout);
+        own(scale * k, canvas, place, colour, what, font, layout);
+    }
+}
+/// What a row's value lies in, between its two arrows.
+const VALUE: (f32, f32) = (300.0, 37.0);
+/// How much smaller such a value has to be to fit there (1: it does as it is). The game's own are short; the port's "Automatic (2560 x 1440)" is a quarter wider than the place in Russian and lay over the
+/// arrows, as others did in other languages.
+///
+/// # Safety
+/// What the title hands to its painting of a text.
+unsafe fn narrower(scale: f32, what: u64, font: u64, layout: u64) -> f32 {
+    // SAFETY: by the caller's word.
+    unsafe {
+        // (Its height isn't a whole number.)
+        let as_value = |(w, h): (f32, f32)| (w - VALUE.0).abs() < 1.0 && (h - VALUE.1).abs() < 2.0;
+        if what == 0 || layout == 0 || !as_value(rd(layout + 0x2C)) || rd::<u32>(layout + 8) & 1 == 0 {
+            return 1.0;
+        }
+        // (The game's own measure breaks a text into lines where its layout ends, +0x34, though it is painted in one: asked with a layout that ends nowhere.)
+        let mut endless = [0u64; 0x1C];
+        std::ptr::copy_nonoverlapping(layout as *const u8, endless.as_mut_ptr().cast(), std::mem::size_of_val(&endless));
+        let to = endless.as_mut_ptr() as u64;
+        wr(to + 0x2C, 1e6f32);
+        wr(to + 0x34, 1e6f32);
+        let measure: extern "sysv64" fn(f32, u64, u64, u64) -> Size = std::mem::transmute(base() + 0x170990);
+        let wide = measure(scale, font, rd(what), to).0;
+        if wide > VALUE.0 { (VALUE.0 / wide).max(0.6) } else { 1.0 }
     }
 }
 /// Where the help line of the settings' pages goes instead, in a picture `high` units high: it hangs below the paper in the middle, and large menus have nothing below that. (Known by what it

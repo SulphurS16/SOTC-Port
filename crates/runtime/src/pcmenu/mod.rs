@@ -849,6 +849,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
             _ => sotc_config::settings::LowLatency::Off,
         }),
         "monitor" => crate::window::set_monitor(setting),
+        table::LANGUAGE => crate::regions::live(),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(sotc_config::settings::FOV)),
         "camera_distance" => crate::native::camera::set_distance(setting.parse().unwrap_or(100)),
         "hud_size" | "menu_size" | "edge_distance" | "hud_width" | "cutscene_bars" => crate::native::hud::set(id, setting),

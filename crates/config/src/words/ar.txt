@@ -282,6 +282,7 @@ Full Width	بعرض الشاشة
 Original (PS4)	الأصلي (PS4)
 {} (Original)	{} (الأصلي)
 {} % (Original)	{} % (الأصلي)
+{} %	{} %
 {} (Ultrawide)	{} (Ultrawide)
 {} (Super Ultrawide)	{} (Super Ultrawide)
 {} % (Supersampling)	{} % (أخذ عينات فائق)
