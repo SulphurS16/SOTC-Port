@@ -726,6 +726,10 @@ pub fn renew(f: &mut KvFile) {
     if let Some(l) = languages::of(&of(f, "language")) {
         f.set("language", l.code);
     }
+    // (On was what every file began with; off is now.)
+    if of(f, "vsync") == "on" {
+        f.set("vsync", "off");
+    }
 }
 
 impl Settings {
