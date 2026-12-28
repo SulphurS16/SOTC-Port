@@ -60,23 +60,23 @@ pub fn lacks() -> Vec<&'static str> {
 pub fn said(code: u32) -> Option<&'static str> {
     Some(match code {
         FINE => return None,
-        ENDED => "The game was ended from outside.",
-        ARGUMENTS => "The game was started in a way it doesn't know.",
-        CARD_LOST => "The graphics card stopped answering. A current driver may help.",
+        ENDED => "The game was closed by another program.",
+        ARGUMENTS => "The game was started the wrong way. Use the launcher.",
+        CARD_LOST => "The graphics driver stopped responding. Updating it may help.",
         RUNNING => "The game is already running.",
         NO_GAME => "The game's files weren't found.",
-        GAME_UNUSABLE => "The game's files aren't right.",
+        GAME_UNUSABLE => "The game's files are incomplete or damaged.",
         GAME_VERSION => "The port needs Shadow of the Colossus with update 1.01.",
-        GRAPHICS => "The game needs Vulkan 1.3. A current graphics driver may help.",
+        GRAPHICS => "The game needs Vulkan 1.3. Updating your graphics driver may help.",
         FOLDER => "The port can't write to its folder. The disk may be full.",
-        ADDRESSES => "Another program is in the way of the game. Close overlays and try again.",
-        PROCESSOR => "This PC's processor is too old for the game.",
-        MEMORY => "The PC ran out of memory. Close other programs and try again.",
+        ADDRESSES => "Another program is blocking the game. Close overlays and try again.",
+        PROCESSOR => "Your processor is too old for the game.",
+        MEMORY => "Your PC ran out of memory. Close other programs and try again.",
         START => "The game couldn't start. The logs show what happened.",
-        OTHER_PROGRAM => "The port doesn't know this release's program yet. Please report it.",
+        OTHER_PROGRAM => "This version of the game isn't supported yet. Please report it.",
         CRASH => "The game crashed. The logs show what happened.",
         // (The game's own giving up, numbers of the system's.)
-        _ => "The game stopped because of a fault. The logs show what happened.",
+        _ => "The game stopped because of an error. The logs show what happened.",
     })
 }
 

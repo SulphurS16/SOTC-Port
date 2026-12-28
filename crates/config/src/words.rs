@@ -2,8 +2,8 @@
 //! it (a number, a name). What has no line stays English. The languages go by the names of the game's text files (`ui.<language>.ctxt`); in them `zh` is traditional Chinese and
 //! `zh-mo` simplified.
 //!
-//! (After another port, `crates/config/src/words.rs`. What another port says too stands here in its words, English and translated, so that both read alike; but for what
-//! the game's own menus call otherwise, such as film grain.)
+//! (After another port, `crates/config/src/words.rs`. What another port says too stands here in its words, English and translated, so that all of their ports read alike:
+//! docs/WORDS.md, `tools/words.py`.)
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -80,6 +80,16 @@ fn fill(pieces: &[&str], to: &str, text: &str) -> Option<String> {
 pub fn say(language: &str, text: &str) -> String {
     let Some(w) = words(language) else { return text.to_string() };
     w.whole.get(text).map(|t| t.to_string()).or_else(|| w.parts.iter().find_map(|(pieces, to)| fill(pieces, to, text))).unwrap_or_else(|| text.to_string())
+}
+
+/// Whether there are words in a language.
+pub fn has(language: &str) -> bool {
+    FILES.iter().any(|f| f.0 == language)
+}
+/// Whether a text is one of the port's, whatever stands in it for what changes.
+#[cfg(test)]
+pub(crate) fn listed(text: &str) -> bool {
+    include_str!("words/en.txt").lines().any(|l| l == text || l.contains("{}") && fill(&l.split("{}").collect::<Vec<_>>(), l, text).is_some())
 }
 
 /// Every letter of a language's texts that isn't on an English keyboard, for whoever has to see that its font has them.
@@ -267,9 +277,9 @@ mod tests {
     #[test]
     fn what_changes_in_a_text_stays_in_place() {
         assert_eq!(fill(&["", " of ", " earned"], "{} von {} erhalten", "3 of 24 earned").as_deref(), Some("3 von 24 erhalten"));
-        assert_eq!(fill(&["Display (", ")"], "Bildschirm ({})", "Display (165)").as_deref(), Some("Bildschirm (165)"));
-        assert_eq!(fill(&["Display (", ")"], "x", "Unlimited"), None);
-        assert_eq!(say("en", "Display (165)"), "Display (165)");
+        assert_eq!(fill(&["Match Screen (", ")"], "Wie Bildschirm ({})", "Match Screen (165)").as_deref(), Some("Wie Bildschirm (165)"));
+        assert_eq!(fill(&["Match Screen (", ")"], "x", "Unlimited"), None);
+        assert_eq!(say("en", "Match Screen (165)"), "Match Screen (165)");
         speak("nowhere");
         assert_eq!((spoken(), t("On").as_str()), ("en", "On"));
     }
@@ -312,9 +322,15 @@ mod tests {
         assert_eq!(l("（保存）しました。 DLSS 2倍"), "|（保|存）|し|ま|し|た。_DLSS_2|倍");
     }
 
-    /// Every list: known lines only and all of them, as many `{}` on both sides, no colon or semicolon in any script, and no longer than there is room for.
+    /// Every list: known lines only and all of them, as many `{}` on both sides, no colon or semicolon in any script, no longer than there is room for, and in English what every player knows by its
+    /// English name (docs/WORDS.md; `tools/words.py --check` says the same).
     #[test]
     fn every_word_list_is_whole_and_fits() {
+        const STAYS: [&str; 18] = [
+            "Frames In Between", "Upscaling", "Render Scale", "V-Sync", "Low Latency", "Ray-Traced", "Ray Tracing", "Anti-Aliasing", "HDR", "HUD", "Overlay", "Shader", "FPS", "DLSS", "FSR", "XeSS", "Native AA",
+            "Ultra Performance",
+        ];
+        let plain = |t: &str| t.to_lowercase().replace('-', " ");
         let known: std::collections::HashSet<&str> = include_str!("words/en.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect();
         let mut bad = Vec::new();
         for (language, file) in FILES {
@@ -326,18 +342,21 @@ mod tests {
                 if to.trim() != to || to.is_empty() { bad.push(format!("{language}: blanks around it, or nothing: {from}")); }
                 if to.contains([':', ';', '\u{FF1A}', '\u{FF1B}', '\u{61B}']) || from.contains([':', ';']) { bad.push(format!("{language}: a colon or a semicolon: {to}")); }
                 if from.matches("{}").count() != to.matches("{}").count() { bad.push(format!("{language}: other {{}}: {to}")); }
-                // (A sentence stays one, in the language's own signs; Thai has none.)
-                let ends = |t: &str, l: [char; 3]| t.ends_with(l) && !t.ends_with("...");
-                let (stop, asks) = (['.', '\u{3002}', '.'], ['?', '\u{FF1F}', '\u{61F}']);
-                if language != "th" && (ends(from, stop) && !ends(to, stop) || ends(from, asks) != ends(to, asks)) { bad.push(format!("{language}: ends otherwise: {to}")); }
                 // (Letters of Chinese, Japanese and Korean are as wide as two; Thai's marks take no room.)
                 let wide = |s: &str| s.chars().map(|c| match c as u32 { 0xE31 | 0xE34..=0xE3A | 0xE47..=0xE4E => 0, 0xE00..=0xE7F | 0x2010..=0x205F | 0xFE70..=0xFEFF => 1, 0x1100.. => 2, _ => 1 }).sum::<usize>();
+                // (A sentence stays one, in the language's own signs; Thai has none, and in the East menus go without. A word cut short ends with a dot in some.)
+                let ends = |t: &str| t.ends_with(['.', '?', '!', '\u{3002}', '\u{FF1F}', '\u{FF01}', '\u{61F}']) && !t.ends_with("...") && wide(t) > 5;
+                if !matches!(language, "th" | "ja" | "ko" | "zh" | "zh-mo") && !from.ends_with("{}") && ends(from) != ends(to) { bad.push(format!("{language}: ends otherwise: {to}")); }
                 // (Sentences, and what is said of how far something is, have a line of their own.)
-                let most = if from.ends_with(['.', '?']) || from.contains(". ") || from.ends_with(", {} %") { 126 } else { 34 };
+                let most = if ends(from) || from.contains("{}") || from.ends_with("PC...") { 100 } else { 40 };
                 if wide(to) > most { bad.push(format!("{language}: {} wide, {most} fit: {to}", wide(to))); }
+                for t in STAYS {
+                    // (In a sentence they may be said in the language.)
+                    if plain(from).contains(&plain(t)) && !(t == "Frames In Between" && ends(from)) && !plain(to).contains(&plain(t).replace("traced", "trac").replace("tracing", "trac")) { bad.push(format!("{language}: {t} stays English: {to}")); }
+                }
             }
             bad.extend(known.iter().filter(|k| !seen.contains(**k)).map(|k| format!("{language}: missing: {k}")));
         }
-        assert!(bad.is_empty(), "{} faults:\n{}", bad.len(), bad.iter().filter(|b| !b.contains(": missing: ")).take(80).cloned().collect::<Vec<_>>().join("\n"));
+        assert!(bad.is_empty(), "{} faults:\n{}", bad.len(), bad.iter().take(80).cloned().collect::<Vec<_>>().join("\n"));
     }
 }

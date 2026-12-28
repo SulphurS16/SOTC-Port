@@ -1,8 +1,7 @@
 //! The PC menu's Saves page: the save folder chosen (the saves copied along),
-//! the folders opened in Explorer, and saves imported -- decrypted PS4 saves
-//! or the port's own backups -- put in place at the next start (the title
-//! holds its profile from its start on). How many backups are kept is a
-//! setting (`savedata::set_backups`).
+//! a backup restored and decrypted PS4 saves imported, both put in place at
+//! the next start (the title holds its profile from its start on). How many
+//! backups are kept is a setting (`savedata::set_backups`).
 //!
 //! The system's folder dialog runs on the game window's thread, owned by the
 //! window (`window::run_on_window`): modal there, and the window keeps its
@@ -20,24 +19,12 @@ pub fn action(id: &str) {
     let f: fn(isize) = match id {
         "save_folder" => choose_folder,
         "import_saves" => import,
-        "open_saves" => {
-            let saves = savedata::root();
-            let own = saves.join(crate::hle::libs::app::USER_ID.to_string()).join(sotc_config::saves::TITLE);
-            open(if own.is_dir() { &own } else { &saves });
-            return;
-        }
+        "restore" => restore,
         "trophy_names" => |hwnd| {
             if let Some(d) = pick_folder(hwnd, "Choose the folder with your decrypted trophy files.", None) {
                 crate::achievements::names_from(&d);
             }
         },
-        "open_backups" => {
-            if let Some(b) = savedata::backups_root() {
-                let _ = std::fs::create_dir_all(&b);
-                open(&b);
-            }
-            return;
-        }
         _ => return,
     };
     if BUSY.swap(true, Ordering::AcqRel) {
@@ -49,13 +36,6 @@ pub fn action(id: &str) {
     });
     if !crate::window::run_on_window(run) {
         BUSY.store(false, Ordering::Release);
-    }
-}
-
-fn open(dir: &Path) {
-    crate::info!("PC menu: opening {}", dir.display());
-    if let Err(e) = std::process::Command::new("explorer.exe").arg(dir).spawn() {
-        crate::warn!("PC menu: explorer: {e}");
     }
 }
 
@@ -124,7 +104,7 @@ pub fn control(what: &str, path: &Path) -> Result<(), String> {
 fn choose_folder(hwnd: isize) {
     let old = savedata::root();
     let base = old.parent().map(Path::to_path_buf).unwrap_or_else(|| crate::config::paths().user.clone());
-    if let Some(picked) = pick_folder(hwnd, "Choose the folder for your saves.", Some(&base)) {
+    if let Some(picked) = pick_folder(hwnd, "Choose a folder for your saves.", Some(&base)) {
         set_folder(hwnd, picked);
     }
 }
@@ -148,7 +128,7 @@ fn set_folder(hwnd: isize, mut picked: PathBuf) {
         // (The title holds its profile from its start on: another one's saves count from the next.)
         Ok(Moved::Others) => {
             crate::config::persist("save_dir", &setting);
-            tell(hwnd, "The saves in that folder are used from the next start on.");
+            tell(hwnd, "Restart the game to use these saves.");
         }
         Ok(Moved::Copied) => {
             crate::info!("PC menu: the saves were copied from {} to {}", old.display(), saves.display());
@@ -164,7 +144,14 @@ fn set_folder(hwnd: isize, mut picked: PathBuf) {
 }
 
 fn import(hwnd: isize) {
-    if let Some(src) = pick_folder(hwnd, "Choose a decrypted PS4 save or a backup.", None) {
+    if let Some(src) = pick_folder(hwnd, "Choose a decrypted PS4 save.", None) {
+        import_from(hwnd, &src);
+    }
+}
+/// A backup is a folder named by the time it was made (`sotc_config::saves`), among the others.
+fn restore(hwnd: isize) {
+    let all = savedata::backups_root().filter(|d| d.is_dir());
+    if let Some(src) = pick_folder(hwnd, "Choose a backup.", all.as_deref()) {
         import_from(hwnd, &src);
     }
 }
@@ -190,7 +177,7 @@ fn import_from(hwnd: isize, src: &Path) {
         }
     }
     if staged.is_empty() {
-        return tell(hwnd, "The saves can't be copied.");
+        return tell(hwnd, "The saves can't be copied there.");
     }
-    tell(hwnd, &if staged.len() == 1 { "One save is imported at the next start.".to_string() } else { format!("{} saves are imported at the next start.", staged.len()) });
+    tell(hwnd, "Restart the game to use these saves.");
 }

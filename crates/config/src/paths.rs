@@ -167,8 +167,8 @@ impl Paths {
     /// (Each by its name: the folder may hold the settings and the saves too.)
     pub fn made(&self) -> Vec<PathBuf> {
         // (From the pipeline cache on: what earlier versions kept, which nothing reads any more.)
-        const NAMES: [&str; 11] =
-            ["nvcache", "runtime", "preparing", "trophies", "running.txt", "this-pc.txt", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built"];
+        const NAMES: [&str; 12] =
+            ["nvcache", "runtime", "preparing", "trophies", "upscalers", "running.txt", "this-pc.txt", "pipeline-cache.bin", "translation-cache.bin", "analysis-cache.bin", "pipeline-manifest.bin", "pipeline-manifest.built"];
         let mut l: Vec<PathBuf> = std::fs::read_dir(&self.cache)
             .into_iter()
             .flatten()
@@ -190,8 +190,10 @@ impl Paths {
     }
 
     /// Where the vendor upscalers' libraries are looked for (DLSS, FSR,
-    /// XeSS: the runtime's `upscale`): beside the program, then the
-    /// cache folder's (development: `local\upscalers`).
+    /// XeSS: the runtime's `upscale`): beside the program, then among the
+    /// player's things (development: `local\upscalers`), where NVIDIA's file
+    /// goes that they fetched: every later version finds it there. (Beside the
+    /// program until 2026-12-28: a version unzipped elsewhere had to fetch it again.)
     pub fn upscalers(&self) -> Vec<PathBuf> {
         vec![self.exe_dir.join("upscalers"), self.cache.join("upscalers")]
     }

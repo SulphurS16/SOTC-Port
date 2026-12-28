@@ -324,6 +324,17 @@ fn table(path: &Path) -> Option<bpdata::psarc::Toc> {
     f.read_exact(&mut head[32..]).ok()?;
     bpdata::psarc::Toc::parse(&head).ok()
 }
+/// The languages the player's copy holds texts in, by the names of their files: what its archives' own tables say. Nothing: that can't be told.
+pub fn languages(dir: &Path) -> Vec<&'static str> {
+    let dirs = find(dir);
+    let there = |p: &str| dirs.iter().map(|d| d.join(p)).find(|p| p.is_file());
+    let names: Vec<[u8; 16]> = crate::languages::ALL.iter().map(|l| bpdata::md5::md5(format!("text/common/_cmn/ui.{}.ctxt", l.code).as_bytes())).collect();
+    let mut found = [false; crate::languages::ALL.len()];
+    for t in WANTS.iter().filter(|w| w.what == What::Data).filter_map(|w| table(&there(w.path)?)) {
+        names.iter().zip(&mut found).for_each(|(n, f)| *f |= t.find(n).is_some());
+    }
+    crate::languages::ALL.iter().zip(found).filter(|x| x.1).map(|x| x.0.code).collect()
+}
 /// Whether an archive is as long as its own table says.
 fn is_whole(path: &Path, long: u64) -> bool {
     table(path).and_then(|t| t.length()) == Some(long)
@@ -393,11 +404,11 @@ fn looked(dir: &Path, whole: Option<Told>, quick: Told) -> Vec<Part> {
     l.push(match () {
         _ if known && t.id.is_empty() => part(GAME, State::Odd, "sce_sys/param.sfo is missing."),
         _ if known && ours => part(GAME, State::Right, ""),
-        _ if !t.id.is_empty() && !RELEASES.contains(&t.id.as_str()) => part(GAME, State::Wrong, format!("It holds {}. The port needs Shadow of the Colossus.", format_args!("{} {}", t.name, t.id).to_string().trim())),
-        _ if known => part(GAME, State::Odd, format!("{} is untested but should play.", t.id)),
+        _ if !t.id.is_empty() && !RELEASES.contains(&t.id.as_str()) => part(GAME, State::Wrong, format!("This is {}. The port needs Shadow of the Colossus.", format_args!("{} {}", t.name, t.id).to_string().trim())),
+        _ if known => part(GAME, State::Odd, format!("{} is untested but should work.", t.id)),
         // (Of those the program decides as it starts: every place the port changes is looked at first, `places`.)
         _ if !t.version.is_empty() && t.version.as_str() < VERSION && !updated => {
-            part(GAME, if sure { State::Wrong } else { State::Odd }, format!("The update {VERSION} is missing. It goes in a folder named {}.", format_args!("{}-patch", if t.id.is_empty() { TITLE_ID } else { &t.id })))
+            part(GAME, if sure { State::Wrong } else { State::Odd }, format!("Update {VERSION} is missing. Put it in a folder named {}.", format_args!("{}-patch", if t.id.is_empty() { TITLE_ID } else { &t.id })))
         }
         _ if !t.version.is_empty() && t.version != VERSION => part(GAME, if sure { State::Wrong } else { State::Odd }, format!("The update is version {}. The port needs {VERSION}.", t.version)),
         _ => part(GAME, if t.id.is_empty() { State::Odd } else { State::Right }, if t.id.is_empty() { "sce_sys/param.sfo is missing." } else { "" }),
@@ -569,7 +580,7 @@ mod tests {
         let d = Folder::new("said");
         d.copy("CUSA08034", GAME_CARD, true);
         let l = check(&d.0, None);
-        assert_eq!((code(&l), problems(&l)), (crate::exit::GAME_VERSION, vec!["The update 1.01 is missing. It goes in a folder named CUSA08034-patch.".to_string()]));
+        assert_eq!((code(&l), problems(&l)), (crate::exit::GAME_VERSION, vec!["Update 1.01 is missing. Put it in a folder named CUSA08034-patch.".to_string()]));
         d.copy("CUSA08034-patch", UPDATE_CARD, false);
         d.put("CUSA08034-patch/eboot.bin", b"nothing");
         let l = check(&d.0, None);
@@ -583,7 +594,7 @@ mod tests {
         let d = Folder::new("another");
         d.copy("x", &[("TITLE_ID", "CUSA03627"), ("TITLE", "Another port\u{2122}"), ("CATEGORY", "gd"), ("VERSION", "01.03")], true);
         let l = check(&d.0, None);
-        assert_eq!((code(&l), problems(&l)), (crate::exit::GAME_VERSION, vec!["It holds Another port CUSA03627. The port needs Shadow of the Colossus.".to_string()]));
+        assert_eq!((code(&l), problems(&l)), (crate::exit::GAME_VERSION, vec!["This is Another port CUSA03627. The port needs Shadow of the Colossus.".to_string()]));
         // A program the port doesn't know: of another release that is all there is to say of it.
         let l = [part(GAME, State::Right, ""), part(PROGRAM, State::Wrong, crate::exit::said(crate::exit::OTHER_PROGRAM).unwrap())];
         assert_eq!(code(&l), crate::exit::OTHER_PROGRAM);

@@ -1,192 +1,151 @@
-# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
-# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
-# What another port says too is worded as there, in every language it has (its crates/config/src/words).
-# Pages
 PC Settings	PC設定
-Display	表示
-Graphics	グラフィック
-Image	映像
-Effects	エフェクト
-Controls	操作
-Controller	コントローラー
-Keys and Buttons	キーとボタン
-General	全般
-Saves	セーブ
-Trophies	トロフィー
 Game	ゲーム
-Frame rate, resolution, screen and window.	フレームレート、解像度、画面とウィンドウ。
-Quality, ray tracing and the camera.	画質、レイトレーシング、カメラ。
-Anti-aliasing, upscaling, HUD and menus.	アンチエイリアス、アップスケーリング、HUDとメニュー。
-Blur, glow and other effects.	ブラー、輝きなどのエフェクト。
-Mouse, button prompts, keys and buttons.	マウス、ボタン表示、キーとボタン。
-Sound, logos and more.	サウンド、ロゴなど。
-Save folder, backups and PS4 saves.	セーブフォルダー、バックアップ、PS4のセーブ。
-{} of {} trophies earned.	トロフィー {} / {} 獲得。
-# Settings and what they are for
-Frame Rate Limit	フレームレート上限
-The most frames per second.	毎秒の最大フレーム数。
-V-Sync	V-Sync
-Stops tearing. Off has the least delay.	ティアリングを防ぎます。OFFは遅延が最小です。
-Low Latency	低遅延
-Starts each frame as late as possible for faster response.	各フレームの開始をできるだけ遅らせ、反応を速くします。
-Frames In Between	中間フレーム
-Draws more frames for smoother motion when the card has time.	GPUに余裕があるとき、追加のフレームを描画して動きを滑らかにします。
-Resolution	解像度
-The size of the picture.	映像の解像度。
-Aspect Ratio	アスペクト比
-The shape of the picture.	映像の縦横比。
-Window Mode	ウィンドウモード
-Alt+Enter switches between a window and the whole screen.	Alt+Enterでウィンドウと全画面を切り替えます。
-Window Size	ウィンドウサイズ
-The size of the window.	ウィンドウの大きさ。
-Image Fit	画面への合わせ方
-How the picture fits a window of another shape.	形の違うウィンドウへの映像の収め方。
+Display	ディスプレイ
+Graphics	グラフィック
+Effects	エフェクト
+Audio	サウンド
+Interface	UI
+Controls	操作設定
+Key Bindings	キーコンフィグ
+Controller Buttons	コントローラーのボタン
+Saves	セーブデータ
+Trophies	トロフィー
+Window, resolution, frame rate and HDR.	画面モード、解像度、FPS、HDRを設定します。
+Upscaling, quality, ray tracing and the camera.	Upscaling、画質、Ray Tracing、カメラを設定します。
+Sharpening, blur, glow and other effects.	シャープネス、ブラー、ブルームなどを設定します。
+Volume and speakers.	音量とスピーカーを設定します。
+HUD, menus and overlay.	HUD、メニュー、Overlayを設定します。
+Mouse and button prompts.	マウスとボタンアイコンを設定します。
+Save folder, backups and PS4 saves.	保存先、バックアップ、PS4セーブデータを管理します。
+{} of {} trophies earned.	トロフィー獲得数は{} / {}です。
+Window Mode	画面モード
+Alt+Enter switches between a window and the whole screen.	Alt+Enterでもウィンドウと全画面を切り替えられます。
 Monitor	モニター
-The screen the game is on.	ゲームを表示する画面。
+The screen the game is on.	ゲームを表示するモニターを選びます。
+You have only one screen.	モニターが1台しかありません。
+Resolution	解像度
+Automatic matches your screen.	「自動」はモニターの解像度に合わせます。
 Refresh Rate	リフレッシュレート
-The screen's rate in fullscreen.	フルスクリーン時の画面の周波数。
-Performance Overlay	パフォーマンス表示
-Shows the frame rate and more in the corner.	隅にフレームレートなどを表示します。
+How often your screen shows a new picture.	モニターが1秒間に画面を更新する回数です。
+Only used in Fullscreen.	フルスクリーンでのみ有効です。
+Frame Rate Limit	FPS制限
+The highest FPS the game may reach, frames in between included.	FPSの上限です。Frames In Betweenの分も含みます。
+V-Sync	V-Sync
+Stops screen tearing. Off reacts fastest.	ティアリングを防ぎます。OFFが最も低遅延です。
+Frames In Between	Frames In Between
+Extra real frames drawn by the graphics card. Automatic adds them when it has power to spare.	GPUが実際に描画する追加フレームです。「自動」は余裕があるときだけ追加します。
+Low Latency	Low Latency
+Makes the game react faster to what you press.	操作に対するゲームの反応を速くします。
+HDR	HDR
+Brighter lights and richer colors on an HDR screen.	HDRモニターで光と色をより鮮やかに表示します。
+Turn on HDR in your system's display settings first.	先にOSのディスプレイ設定でHDRをONにしてください。
+HDR Brightness	HDRの明るさ
+The brightness of white in HDR.	HDRでの白の明るさを調整します。
+Only used with HDR.	HDRがONのときのみ有効です。
+Upscaling	Upscaling
+Raises the FPS by rendering fewer pixels and filling in the rest. Also smooths edges.	低解像度で描画して補完し、FPSを上げます。輪郭も滑らかになります。
+Upscaling Quality	Upscaling品質
+Native AA renders at full resolution and looks best. Ultra Performance is fastest.	Native AAはフル解像度で描画し、最も高画質です。Ultra Performanceは最も高速です。
+Only used with Upscaling.	Upscaling使用時のみ有効です。
+Render Scale	Render Scale
+Higher is sharper, lower is faster.	高いほど鮮明に、低いほど高速になります。
+Only used without Upscaling.	Upscalingを使用しないときのみ有効です。
 Quality Preset	画質プリセット
-Sets filtering, shadows and detail together.	フィルタリング、影、細部をまとめて設定します。
+Sets textures, shadows and detail together.	テクスチャ、影、ディテールをまとめて設定します。
+Texture Quality	テクスチャ品質
+Low uses less VRAM.	「低」にするとVRAMの使用量が減ります。
 Texture Filtering	テクスチャフィルタリング
 Keeps textures sharp at an angle.	斜めのテクスチャも鮮明に保ちます。
-Texture Memory	テクスチャメモリ
-How much video memory textures may use.	テクスチャに使えるビデオメモリの量。
-Shadow Quality	影の品質
-How sharp shadows are.	影の鮮明さ。
-Shadow Distance	影の描画距離
-How far shadows reach.	影が届く距離。
+Shadow Quality	シャドウ品質
+How sharp shadows are.	影の鮮明さを設定します。
+Shadow Distance	シャドウ距離
+How far away shadows are drawn.	影を描画する距離を設定します。
 Detail Distance	ディテール距離
-How far away models keep their detail.	モデルが細部を保つ距離。
+How far away objects keep their detail.	物体の細部を描画する距離を設定します。
 Foliage Distance	草木の描画距離
-How far away grass and small plants grow.	草や小さな植物が見える距離。
-Ray-Traced AO	レイトレースAO
-Truer shading in corners.	隅の陰影がよりリアルになります。
-Ray-Traced Shadows	レイトレースシャドウ
-Truer shadows of the sun.	太陽の影がよりリアルになります。
-This graphics card has no ray tracing.	このグラフィックカードはレイトレーシングに対応していません。
-Field of View	視野角
-How much you see at once.	一度に見える範囲。
+How far away grass and plants are drawn.	草や植物を表示する距離です。
+Ray-Traced Shadows	Ray Tracing シャドウ
+More realistic shadows from the sun. Needs a fast graphics card.	太陽の影がよりリアルになります。高性能なGPUが必要です。
+Ray-Traced AO	Ray Tracing AO
+More realistic shading in corners. Needs a fast graphics card.	隅の陰影がよりリアルになります。高性能なGPUが必要です。
+This graphics card has no ray tracing.	このGPUはRay Tracingに対応していません。
+Field of View	視野角 (FOV)
+How much you see at once.	画面に映る範囲の広さを調整します。
 Camera Distance	カメラ距離
-How far the camera stays behind you.	カメラが後ろに離れる距離。
-Anti-Aliasing	アンチエイリアス
-Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	輪郭を滑らかにします。DLSS、FSR、XeSSは低いレンダースケールから拡大もします。
-Render Scale	レンダースケール
-Lower is faster. Higher is smoother.	低いと高速、高いと滑らか。
+How far the camera stays behind you.	キャラクターとカメラの距離を調整します。
 Sharpening	シャープネス
 Makes the picture crisper.	映像をくっきりさせます。
-Window Scaling	ウィンドウ拡大方式
-How the picture is enlarged to the window. Bicubic is sharper.	映像をウィンドウに拡大する方式。バイキュービックのほうが鮮明です。
-HDR	HDR
-Needs HDR turned on in the system.	システム側でHDRをONにしてください。
-HDR Brightness	HDRの輝度
-How bright white is in HDR.	HDRでの白の明るさ。
-HUD Size	HUDのサイズ
-The size of the HUD.	HUDの大きさ。
-HUD Edge Distance	HUDの端からの距離
-How far the HUD stays from the screen's edges.	HUDを画面の端から離す量。
-HUD Width	HUDの幅
-Where the HUD sits on wide screens.	横長の画面でのHUDの位置。
-Menu Size	メニューのサイズ
-The size of the menus.	メニューの大きさ。
-Cutscene Bars	ムービーの黒帯
-Black bars in cutscenes. Automatic leaves them out on wide screens.	ムービー中に黒帯を表示します。自動は横長の画面では表示しません。
 Motion Blur	モーションブラー
 Blurs fast movement.	速い動きをぼかします。
 Depth of Field	被写界深度
-Blurs what is out of focus.	ピントの外をぼかします。
+Blurs what is out of focus.	ピントが合っていない部分をぼかします。
 Bloom	ブルーム
-A glow around bright lights.	明るい光のまわりの輝き。
+A glow around bright lights.	明るい光のまわりをにじませます。
 Vignette	ビネット
-Darker corners of the picture.	映像の四隅を暗くします。
-Film Grain	フィルム粒子
+Darker corners of the picture.	画面の四隅を暗くします。
+Film Grain	フィルムグレイン
 Fine noise over the picture.	映像に細かいノイズを加えます。
-Mouse Look	マウスでカメラ操作
-The mouse turns the camera.	マウスでカメラを回します。
+Volume	音量
+How loud the game is.	ゲーム全体の音量を調整します。
+Audio Device	出力デバイス
+Where the sound comes out.	音声を出力するデバイスを選びます。
+Speaker Setup	スピーカー設定
+Automatic matches your audio device.	「自動」は出力デバイスに合わせます。
+Mute in Background	非アクティブ時にミュート
+Mutes the game while another window is in front.	他のウィンドウを使用中はゲームの音を消します。
+The game already pauses in the background.	非アクティブ時はゲームが一時停止します。
+HUD Size	HUDサイズ
+The size of the HUD.	HUDの大きさを調整します。
+HUD Width	HUDの幅
+How far the HUD spreads out on an ultrawide screen.	ウルトラワイドモニターでのHUDの横幅を調整します。
+Only used on an ultrawide screen.	ウルトラワイドモニターでのみ有効です。
+HUD Edge Distance	HUDの余白
+How far the HUD stays from the edges of the screen.	画面の端とHUDの間隔を調整します。
+Menu Size	メニューサイズ
+The size of the menus.	メニューの大きさを調整します。
+Cutscene Bars	ムービーの黒帯
+Black bars in cutscenes. Automatic hides them on an ultrawide screen.	ムービーの上下の黒帯です。自動はウルトラワイドモニターで非表示にします。
+Performance Overlay	パフォーマンスOverlay
+Shows the FPS and more in the corner.	画面の隅にFPSなどを表示します。
+Language	言語
+The language of the menus and texts.	メニューとテキストの言語を選びます。
+Skip Intro Logos	起動ロゴをスキップ
+Starts at the title screen.	タイトル画面から始まります。
+Pause in Background	非アクティブ時に一時停止
+Pauses the game while another window is in front.	他のウィンドウを使用中はゲームを一時停止します。
+Needs a game restart.	ゲームの再起動後に反映されます。
 Mouse Sensitivity	マウス感度
-How fast the mouse turns the camera.	マウスでカメラが回る速さ。
-Vertical Sensitivity	上下の感度
-How fast the mouse turns the camera up and down.	マウスでカメラが上下する速さ。
-Invert Mouse X	マウス左右反転
+How fast the mouse turns the camera.	マウスで視点を動かす速さを調整します。
+Vertical Sensitivity	垂直感度
+How fast the mouse looks up and down.	マウスで視点を上下に動かす速さを調整します。
+Invert Mouse X	マウスX軸反転
 Moving the mouse right looks left.	マウスを右に動かすと左を向きます。
-Invert Mouse Y	マウス上下反転
+Invert Mouse Y	マウスY軸反転
 Moving the mouse forward looks down.	マウスを前に動かすと下を向きます。
-Mouse in Menus	マウスでメニュー操作
-Left click selects. Right click goes back.	左クリックで選択し、右クリックで戻ります。
-Button Prompts	ボタン表示
-The buttons the game shows. Automatic follows the last device used.	ゲームが表示するボタン。自動は最後に使った機器に合わせます。
+Button Prompts	ボタンアイコン
+The buttons the game shows. Automatic follows what you play with.	ゲーム内のボタン表示を選びます。「自動」は使用中の機器に合わせます。
+Keyboard & Mouse	キーボードとマウス
+Controller	コントローラー
 Vibration	振動
 How strongly the controller vibrates.	コントローラーの振動の強さ。
 Stick Dead Zone	スティックのデッドゾーン
-How far a worn stick may rest from its middle.	摩耗したスティックの中心からのずれを無視する範囲。
-Rebind Keys	キー設定の変更
-Choose an action, then press its new key or mouse button.	操作を選び、新しいキーかマウスボタンを押します。
-Rebind Controller	コントローラー設定の変更
-Choose an action, then press its new controller button.	操作を選び、新しいコントローラーボタンを押してください。
-Reset Bindings	操作設定の初期化
-Puts all keys and mouse buttons back to default.	すべてのキーとマウスボタンを初期設定に戻します。
-Puts all controller buttons back to default.	すべてのコントローラーボタンを初期設定に戻します。
-Speaker Setup	スピーカー構成
-Automatic follows the audio device.	自動は音声機器の設定に合わせます。
-Audio Device	音声デバイス
-The device that plays the sound.	音を出力する機器。
-Volume	音量
-How loud the game is.	ゲームの音量。
-Mute in Background	非アクティブ時に消音
-Mutes the game while another window is in front.	別のウィンドウが前面にある間はゲームを消音します。
-Pause in Background	非アクティブ時に一時停止
-Pauses the game while another window is in front.	別のウィンドウが前面にある間はゲームを一時停止します。
-Skip Intro Logos	起動ロゴをスキップ
-Starts at the title screen.	タイトル画面から始めます。
-Save Backups	セーブのバックアップ
-How many backups to keep.	残すバックアップの数。
-Hidden Trophies	隠しトロフィーの表示
-Shows the names of hidden trophies.	隠しトロフィーの名前を表示します。
-# What they can be set to
-On	ON
-Off	OFF
-Fast	高速
-Low	低
-High	高
-Max	最高
-Same	左右と同じ
-Custom	カスタム
-Custom...	指定...
-{} (Custom)	{}（指定値）
-Automatic	自動
-Automatic ({})	自動（{}）
-Unlimited	無制限
-Display ({})	画面に合わせる（{}）
-Windowed	ウィンドウ
-Borderless	ボーダーレス
-Fullscreen	フルスクリーン
-Black Bars	黒帯
-Stretch	引き伸ばす
-Same as Desktop	デスクトップと同じ
-Centred	中央
-Full Width	画面全幅
-Bicubic	バイキュービック
-Bilinear	バイリニア
-Sharp Pixels	シャープピクセル
-Game's Filter	ゲーム標準フィルター
-{} % (Supersampling)	{} %（スーパーサンプリング）
-{} % (Native)	{} %（ネイティブ）
-{} % (Ultra Quality)	{} %（最高品質）
-{} % (Quality)	{} %（品質）
-{} % (Balanced)	{} %（バランス）
-{} % (Performance)	{} %（パフォーマンス）
-{} % (Ultra Performance)	{} %（最高パフォーマンス）
-Keyboard & Mouse	キーボードとマウス
-Stereo	ステレオ
-{} Surround	{}chサラウンド
-Enter a number from 20 to 1000.	20から1000の数値を入力してください。
-# Actions, keys and buttons
+How far a stick has to move before the game reacts.	スティックをどこまで倒すとゲームが反応するかです。
+Choose an action, then press its new key or mouse button.	操作を選び、割り当てたいキーかマウスボタンを押してください。
+Choose an action, then press its new controller button.	操作を選び、割り当てたいコントローラーのボタンを押してください。
+Press left or right, then the new key. Esc cancels.	左か右を押してから新しいキーを押します。Escでキャンセル。
+Press left or right, then the new button. Wait to cancel.	左か右を押してから新しいボタンを押します。待つとキャンセル。
+Change Key...	キーを変更...
+Change Button...	ボタンを変更...
+Reset Bindings	割り当てをリセット
+Puts all keys and mouse buttons back to default.	キーとマウスボタンをすべてデフォルトに戻します。
+Puts all controller buttons back to default.	コントローラーのボタンをすべてデフォルトに戻します。
+Press a key	キーを押してください
+Press a button	ボタンを押してください
 Move Forward	前進
 Move Back	後退
 Move Left	左移動
 Move Right	右移動
-Walk (Hold)	歩く（長押し）
+Walk	歩く
 Jump, Confirm	ジャンプ、決定
 Attack	攻撃
 Grab	つかまる
@@ -195,8 +154,8 @@ Call and Ride Agro	アグロを呼ぶ、乗る
 Roll, Back	前転避け、戻る
 Focus Camera	カメラリセット
 Look at Colossus	巨像注視
-Right Stick (Press)	右スティック（押し込み）
-Left Stick (Press)	左スティック（押し込み）
+Right Stick (Press)	右スティック押し込み
+Left Stick (Press)	左スティック押し込み
 Put Weapon Away	武器をしまう
 D-pad Up	方向キー上
 D-pad Down	方向キー下
@@ -214,16 +173,246 @@ World Map	ワールドマップ
 Photo Mode	フォトモード
 Free Camera	フリーカメラ
 Screenshot	スクリーンショット
-Press a key	キーを押してください
-Press a button	ボタンを押してください
-Left or right, then the new key. Escape keeps the old one.	左か右を押してから、新しいキーを押します。Escapeで元のキーのままにします。
-Left or right, then the new button. Waiting keeps the old one.	左か右を押してから、新しいボタンを押します。何も押さずに待つと元のボタンのままです。
-Press the new key for {}. Escape keeps {}.	{}に割り当てる新しいキーを押してください。Escで{}のままにします。
-Press the new button for {}. Escape keeps {}.	{}に割り当てる新しいボタンを押してください。Escで{}のままにします。
-All keys and buttons are back to default.	すべてのキーとボタンを初期状態に戻しました。
+Save Folder	保存先フォルダー
+Where your saves are kept.	セーブデータを保存する場所です。
+Backups to Keep	バックアップ
+How many backups to keep.	残しておくバックアップの数です。
+Restore a Backup	バックアップを復元
+Restores your saves from a backup.	バックアップからセーブデータを復元します。
+Import PS4 Save	PS4セーブの取り込み
+Choose a decrypted PS4 save.	復号済みのPS4セーブデータを選んでください。
+Choose a folder for your saves.	セーブデータを保存するフォルダーを選んでください。
+Choose a backup.	バックアップを選んでください。
+There is no PS4 save in that folder.	そのフォルダーにPS4セーブデータがありません。
+There are too many folders in there. Choose one closer to the saves.	フォルダーが多すぎます。セーブデータにもっと近いフォルダーを選んでください。
+{} is imported.	{}を取り込みました。
+{} saves are imported.	{}個のセーブデータを取り込みました。
+The save can't be imported. {}	セーブデータを取り込めません。{}
+Restart the game to use these saves.	ゲームを再起動すると、これらのセーブデータが使われます。
+Import these saves? The ones they replace are backed up first.	これらのセーブを取り込みますか？置き換えられるセーブは先にバックアップします。
+Import	取り込む
+Backups	バックアップ
+No Backup	バックアップなし
+Location	場所
+Backup of {}	{}のバックアップ
+While Playing	プレイ中
+By Hand	手動
+Before an Import	取り込み前
+Before a Restore	復元前
+Restore	復元
+Back Up Now	今すぐバックアップ
+All saves are backed up.	すべてのセーブをバックアップしました。
+There are no saves.	セーブデータがありません。
+Restored the backup of {}.	{}のバックアップを復元しました。
+The backup can't be restored. Nothing was changed. {}	バックアップを復元できません。変更はされていません。{}
+The saves are there already.	セーブはすでにそのフォルダにあります。
+The saves were copied there.	そのフォルダにセーブをコピーしました。
+The saves in that folder are used from now on.	今後はそのフォルダのセーブを使います。
+The saves can't be copied there.	そのフォルダにセーブをコピーできません。
+Save the game?	ゲームをセーブしますか？
+Load this save?	このセーブデータをロードしますか？
+Overwrite this save?	このセーブデータに上書きしますか？
+Restore this backup?	このバックアップを復元しますか？
+There isn't enough space to save.	空き容量が足りないため、セーブできません。
+This save is damaged.	このセーブデータは破損しています。
+There is a problem with your saves.	セーブデータに問題があります。
+The game was loaded.	ロードしました。
+The save was deleted.	セーブデータを削除しました。
+The game was saved.	セーブしました。
+The save was damaged. A new one was made.	セーブデータが破損していたため、新しく作成しました。
+Something went wrong ({}).	エラーが発生しました ({})。
+PS4 Trophy Key (optional)	PS4トロフィーキー（任意）
+Saved	保存済み
+Clear	消去
+Shows the real names of the trophies. The key has 32 digits.	トロフィーの本当の名前を表示します。キーは32桁です。
+This isn't a trophy key. It has 32 digits from 0 to F.	トロフィーキーではありません。キーは0からFの32桁です。
+The trophy key doesn't fit this game's trophies.	このキーはこのゲームのトロフィーに合いません。
+The game's files hold no trophies.	ゲームのファイルにトロフィーがありません。
+The trophy key is saved.	トロフィーキーを保存しました。
+The trophy key can't be saved. {}	トロフィーキーを保存できません。{}
+Hidden Trophies	隠しトロフィーの表示
+Shows the names of hidden trophies.	隠しトロフィーの名前を表示します。
+Trophy Names	トロフィーの名前
+Choose the folder with your decrypted trophy files.	復号済みトロフィーファイルのあるフォルダーを選んでください。
+There is no TROPCONF.SFM in that folder.	そのフォルダーにTROPCONF.SFMがありません。
+These files are still encrypted.	これらのファイルは暗号化されたままです。
+The files can't be read.	ファイルを読み込めません。
+The files can't be copied.	ファイルをコピーできません。
+Restart the game to see the names.	ゲームを再起動すると名前が表示されます。
+Trophy {}	トロフィー{}
+Its name needs your PS4 trophy key.	名前の表示にはPS4のトロフィーキーが必要です。
+Hidden Trophy	隠しトロフィー
+Its name shows once you earn it.	獲得すると名前が表示されます。
+Locked	未獲得
+Unlocked	獲得済み
+Trophy Earned	トロフィー獲得
+Platinum Trophy Earned	プラチナトロフィー獲得
+Gold Trophy Earned	ゴールドトロフィー獲得
+Silver Trophy Earned	シルバートロフィー獲得
+Bronze Trophy Earned	ブロンズトロフィー獲得
+Platinum	プラチナ
+Gold	ゴールド
+Silver	シルバー
+Bronze	ブロンズ
+On	ON
+Off	OFF
+Fast	高速
+Low	低
+High	高
+Max	最高
+FPS Only	FPSのみ
+Detailed	詳細
+Custom	カスタム
+Custom...	カスタム...
+Enter a number from 20 to 1000.	20から1000までの数値を入力してください。
+{} (Custom)	{} (カスタム)
+Same as Above	上と同じ
+Automatic	自動
+Automatic ({})	自動 ({})
+Default	デフォルト
+Unlimited	無制限
+Match Screen	モニターに合わせる
+Match Screen ({})	モニターに合わせる ({})
+Match Desktop	デスクトップに合わせる
+Windowed	ウィンドウ
+Borderless	ボーダーレス
+Fullscreen	フルスクリーン
+Centered	中央寄せ
+Full Width	画面全体
+Original (PS4)	標準 (PS4)
+{} (Original)	{} (標準)
+{} % (Original)	{}% (標準)
+{} (Ultrawide)	{} (ウルトラワイド)
+{} (Super Ultrawide)	{} (スーパーワイド)
+{} % (Supersampling)	{}% (スーパーサンプリング)
+{} % (Native)	{}% (ネイティブ)
+Native AA	Native AA
+Quality	Quality
+Balanced	Balanced
+Performance	Performance
+Ultra Performance	Ultra Performance
+Stereo	ステレオ
+{} Surround	{}chサラウンド
+Quit Game	ゲームを終了
+Yes	はい
+No	いいえ
+OK	OK
+Not Now	今はしない
+{} can't be used here.	このPCでは{}を使えません。
+It stays off for now.	今はオフのままです。
+This version of the game is unknown.	このゲームのバージョンは不明です。
+Some PC settings may not work.	一部のPC設定が機能しないことがあります。
+Start once with default settings?	標準の設定で一度だけ起動しますか？
+Game found, version {}	ゲームが見つかりました (バージョン {})
+Every file is intact.	すべてのファイルは正常です。
+Choose the folder that holds the game and its update.	ゲーム本体とアップデートが入ったフォルダーを選んでください。
+The game isn't in this folder.	このフォルダーにゲームがありません。
+Update {} is missing. Put it in a folder named {}.	アップデート{}がありません。「{}」という名前のフォルダーに入れてください。
+The update is version {}. The port needs {}.	アップデートのバージョンは{}です。{}が必要です。
+This is {}. The port needs Shadow of the Colossus.	これは{}です。Shadow of the Colossusが必要です。
+{} is untested but should work.	{}は動作未確認ですが、問題なく動くはずです。
+DLC found. {}	DLCが見つかりました。{}
+{} is missing.	{}がありません。
+{} is missing. Trophies have no pictures without it.	{}がありません。このままではトロフィーの画像が表示されません。
+{} is damaged.	{}が破損しています。
+{} files are missing.	{}個のファイルがありません。
+{} files are damaged.	{}個のファイルが破損しています。
+The logs list all of them.	すべてのファイル名はログで確認できます。
+{} is still encrypted. The port needs decrypted files.	{}は暗号化されたままです。復号済みのファイルが必要です。
+{} was changed. The port needs the original file.	{}は変更されています。元のファイルが必要です。
+{} is from another version, or was changed.	{}は別のバージョンのものか、変更されています。
+Play	プレイ
+Open Logs	ログを開く
+Join the Discord	Discordに参加
+Uninstall	アンインストール
+Uninstall...	アンインストール...
+Update	アップデート
+Undo Update	前のバージョンに戻す
+Reset	リセット
+Reset Settings...	設定をリセット...
+Game Folder	ゲームフォルダー
+Choose...	参照...
+Open	開く
+Check Files	ファイルを確認
+Stop	中止
+Cancel	キャンセル
+Close	閉じる
+Checking the game's files, {} %	ゲームファイルを確認中 ({} %)
+The game is in the folder of an older version.	ゲームは以前の版のフォルダーにあります。
+Move It Here	ここに移動
+The game can't be moved. {}	ゲームを移動できません。{}
+Shaders	Shader
+Not prepared yet, takes a few minutes	未準備 (数分かかります)
+Preparing shaders, {} %	Shaderを準備中 ({} %)
+Ready	準備完了
+Ready, except for some shaders	一部のShaderは準備できません
+Prepare Shaders	Shaderを準備
+The shaders are ready.	Shaderの準備ができました。
+The shaders aren't prepared yet. The game may stutter without them.	Shaderの準備がまだです。準備しないと、ゲームがカクつくことがあります。
+Play Anyway	このままプレイ
+Safe Mode	セーフモード
+Starts once in a window with default settings.	デフォルト設定のウィンドウ表示で、一度だけ起動します。
+Check for Updates	アップデートを確認
+Looks for a new version when the launcher starts.	ランチャーの起動時に新しいバージョンを確認します。
+Desktop Shortcut	デスクトップにショートカットを作成
+Start Menu Shortcut	スタートメニューに追加
+App Menu Shortcut	アプリメニューに追加
+The shortcut can't be changed. {}	ショートカットを変更できません。{}
+Choosing settings for this PC...	このPCに合わせて設定中...
+Settings chosen for your {}.	{}に合わせて設定しました。
+Put all settings back to default?	すべての設定をデフォルトに戻しますか？
+All settings are back to default.	すべての設定をデフォルトに戻しました。
+The settings can't be read.	設定を読み込めません。
+The settings can't be saved. {}	設定を保存できません。{}
+Press the new key for {}. Esc keeps {}.	「{}」に割り当てるキーを押してください。Escで{}のままにします。
+Press the new button for {}. Esc keeps {}.	「{}」に割り当てるボタンを押してください。Escで{}のままにします。
+All keys and buttons are back to default.	すべてのキーとボタンをデフォルトに戻しました。
+Download	ダウンロード
+License	ライセンス
+DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSSにはNVIDIAのファイルが必要です。NVIDIAのライセンスに同意してダウンロードしますか？
+Downloading DLSS, {} %	DLSSをダウンロード中 ({} %)
+DLSS is ready.	DLSSの準備ができました。
+The file can't be saved. {}	ファイルを保存できません。{}
+Settings and saves were carried over from {}.	{}から設定とセーブデータを引き継ぎました。
+Some settings or saves weren't carried over. {}	一部の設定やセーブデータを引き継げませんでした。{}
+Remove the port from this PC? The game's files stay.	PC版をアンインストールしますか？ゲームのファイルは残ります。
+Delete saves too	セーブデータも削除する
+The port is removed.	PC版をアンインストールしました。
+The port is removed. Delete the rest by hand. {}	PC版をアンインストールしました。残りは手動で削除してください。{}
+There are no logs yet.	ログはまだありません。
+The launcher can't open its window. Unzip the whole download again.	ランチャーの画面を開けません。ダウンロードしたファイルをもう一度すべて展開してください。
+Version {} is out.	バージョン{}が公開されました。
+Downloading version {}, {} %	バージョン{}をダウンロード中 ({} %)
+Installing...	インストール中...
+Version {} is installed.	バージョン{}をインストールしました。
+The download stopped. {}	ダウンロードが中断しました。{}
+The download is damaged. Nothing was changed.	ダウンロードしたファイルが破損しています。変更はされていません。
+The update can't be installed. {}	アップデートをインストールできません。{}
+The new version didn't start. The old one is back.	新しいバージョンが起動しなかったため、前のバージョンに戻しました。
+The update was interrupted. The old version is back.	アップデートが中断されたため、前のバージョンに戻しました。
+Close the game first.	先にゲームを終了してください。
+The game is running.	ゲームを実行中です。
+The game can't be started. {}	ゲームを起動できません。{}
+The game didn't close properly last time. Safe Mode may help.	前回、ゲームが正常に終了しませんでした。セーフモードをお試しください。
+The game was closed by another program.	別のプログラムがゲームを終了させました。
+The game was started the wrong way. Use the launcher.	ゲームの起動方法が正しくありません。ランチャーから起動してください。
+The graphics driver stopped responding. Updating it may help.	GPUドライバーが応答を停止しました。ドライバーの更新をお試しください。
+The game is already running.	ゲームはすでに起動しています。
+The game's files weren't found.	ゲームのファイルが見つかりません。
+The game's files are incomplete or damaged.	ゲームのファイルが不足しているか、破損しています。
+The port needs Shadow of the Colossus with update 1.01.	Shadow of the Colossusとアップデート1.01が必要です。
+The game needs Vulkan 1.3. Updating your graphics driver may help.	Vulkan 1.3が必要です。GPUドライバーの更新をお試しください。
+The port can't write to its folder. The disk may be full.	PC版のフォルダーに書き込めません。ディスクの空き容量をご確認ください。
+Another program is blocking the game. Close overlays and try again.	別のプログラムがゲームを妨げています。Overlayを閉じてもう一度お試しください。
+Your processor is too old for the game.	お使いのCPUは古いため、このゲームを実行できません。
+Your PC ran out of memory. Close other programs and try again.	PCのメモリが不足しています。他のプログラムを閉じてもう一度お試しください。
+This version of the game isn't supported yet. Please report it.	このバージョンにはまだ対応していません。ご報告をお願いします。
+The game couldn't start. The logs show what happened.	ゲームを起動できませんでした。詳細はログをご確認ください。
+The game stopped because of an error. The logs show what happened.	エラーが発生し、ゲームが停止しました。詳細はログをご確認ください。
+The game crashed. The logs show what happened.	ゲームがクラッシュしました。詳細はログをご確認ください。
 Left Mouse Button	マウス左ボタン
 Right Mouse Button	マウス右ボタン
-Middle Mouse Button	マウス中央ボタン
+Middle Mouse Button	マウス中ボタン
 Mouse Button 4	マウスボタン4
 Mouse Button 5	マウスボタン5
 Wheel Up	ホイール上
@@ -234,10 +423,10 @@ Left Ctrl	左Ctrl
 Right Ctrl	右Ctrl
 Left Alt	左Alt
 Right Alt	右Alt
-Up Arrow	上矢印キー
-Down Arrow	下矢印キー
-Left Arrow	左矢印キー
-Right Arrow	右矢印キー
+Up Arrow	↑キー
+Down Arrow	↓キー
+Left Arrow	←キー
+Right Arrow	→キー
 Space	スペース
 Enter	Enter
 Backspace	Backspace
@@ -261,207 +450,3 @@ Triangle	△ボタン
 Touchpad	タッチパッド
 Microphone	マイクボタン
 Share	シェアボタン
-# Saves
-Save Folder	セーブ先フォルダー
-Where saves are kept.	セーブを保存する場所。
-Open Save Folder	セーブ先フォルダーを開く
-Shows your saves.	保存されているセーブを表示します。
-Open Backup Folder	バックアップフォルダーを開く
-Shows the backups. Import one to go back to it.	バックアップを表示します。取り込むとその時点に戻せます。
-Import PS4 Save	PS4セーブを取り込む
-A decrypted PS4 save, or a backup, for the next start.	復号済みのPS4セーブかバックアップを次回起動時に取り込みます。
-Choose the folder for your saves.	セーブ先のフォルダーを選んでください。
-Choose a decrypted PS4 save or a backup.	復号済みのPS4セーブかバックアップを選んでください。
-The saves are there already.	セーブはすでにそのフォルダーにあります。
-The saves in that folder are used from the next start on.	次回の起動からそのフォルダーのセーブを使います。
-The saves in that folder are used from now on.	今後はそのフォルダーのセーブを使います。
-The saves were copied there.	そのフォルダーにセーブをコピーしました。
-The saves can't be copied there.	そのフォルダーにセーブをコピーできません。
-The saves can't be copied there. {}	そこにセーブをコピーできません。{}
-The saves can't be copied.	セーブをコピーできません。
-One save is imported at the next start.	次回起動時にセーブを1個取り込みます。
-{} saves are imported at the next start.	次回起動時にセーブを{}個取り込みます。
-There is no PS4 save in that folder.	そのフォルダーにPS4のセーブはありません。
-There are too many folders in there. Choose one nearer to the saves.	中のフォルダーが多すぎます。セーブにもっと近いフォルダーを選んでください。
-{} holds a save of another game.	{}にあるのは別のゲームのセーブです。
-{} is still encrypted. The port needs decrypted saves.	{}は暗号化されたままです。移植版には復号済みセーブが必要です。
-There is no save.	セーブがありません。
-Save the game?	セーブしますか？
-Load this save?	このセーブデータをロードしますか？
-Write over this save?	このセーブに上書きしますか？
-The disk is too full to save.	ディスクの空きが足りず保存できません。
-This save is damaged.	このセーブは破損しています。
-Saved.	セーブしました。
-Loaded.	ロードしました。
-The damaged save was deleted.	破損したセーブデータを削除しました。
-The save was damaged. A new one was made.	セーブデータが破損していたため、新しく作成しました。
-The save is damaged. Restore its backup?	セーブデータが破損しています。バックアップから復元しますか？
-There are too many saves.	セーブデータが多すぎます。
-Something is wrong with the saves.	セーブに問題があります。
-Something went wrong, error {}.	問題が発生しました（エラー {}）。
-# Trophies
-Trophy Key	トロフィーキー
-Saved	保存済み
-Clear	消去
-Your PS4 trophy key, 32 digits. With it the game names its trophies.	32桁のPS4トロフィーキー。入力するとトロフィーの名前が表示されます。
-That is no trophy key. One has 32 digits from 0 to F.	トロフィーキーではありません。0からFの32桁です。
-The trophy key doesn't open this game's trophies.	このキーではゲームのトロフィーを開けません。
-The game's files hold no trophies.	ゲームのファイルにトロフィーがありません。
-The trophy key is saved.	トロフィーキーを保存しました。
-The trophy key can't be written. {}	トロフィーキーを保存できません。{}
-Trophy Names	トロフィーの名前
-Choose the folder with your decrypted trophy files.	復号済みトロフィーファイルのあるフォルダーを選んでください。
-There is no TROPCONF.SFM in that folder.	そのフォルダーにTROPCONF.SFMがありません。
-These files are still encrypted.	これらのファイルは暗号化されたままです。
-The files can't be read.	ファイルを読み込めません。
-The files can't be copied.	ファイルをコピーできません。
-The trophies have their names from the next start on.	次回の起動からトロフィーの名前が表示されます。
-Trophy {}	トロフィー{}
-Its name needs your PS4 trophy key.	名前の表示にはPS4のトロフィーキーが必要です。
-Hidden Trophy	隠しトロフィー
-Its name shows once you earn it.	獲得すると名前が表示されます。
-Locked	未獲得
-Unlocked	獲得済み
-Trophy Earned	トロフィー獲得
-Platinum Trophy Earned	プラチナトロフィー獲得
-Gold Trophy Earned	ゴールドトロフィー獲得
-Silver Trophy Earned	シルバートロフィー獲得
-Bronze Trophy Earned	ブロンズトロフィー獲得
-Platinum	プラチナ
-Gold	ゴールド
-Silver	シルバー
-Bronze	ブロンズ
-# What the port says over the game
-Quit Game	ゲームの終了
-This is needed once after an update.	更新後に一度だけ必要な処理です。
-{} can't be used here.	このPCでは{}を使えません。
-The game's own filter takes its place.	代わりにゲーム標準フィルターを使います。
-Keys	キー
-The keys can't be saved now.	今はキーの設定を保存できません。
-This is another version of the game.	ゲームのバージョンが異なります。
-Some PC settings may not work.	一部のPC設定が機能しないことがあります。
-# Starting, and how the game ended
-The game didn't end properly last time.	前回ゲームが正常に終了しませんでした。
-Start once with default settings?	標準の設定で一度だけ起動しますか？
-The game was ended from outside.	ゲームが外部から強制終了されました。
-The game was started in a way it doesn't know.	ゲームが不明な方法で起動されました。
-The graphics card stopped answering. A current driver may help.	グラフィックカードが応答しなくなりました。最新ドライバーをお試しください。
-The game is already running.	ゲームはすでに実行中です。
-The game's files weren't found.	ゲームのファイルが見つかりません。
-The game's files aren't right.	ゲームのファイルが正しくありません。
-The port needs Shadow of the Colossus with update 1.01.	Shadow of the Colossusとアップデート1.01が必要です。
-The game needs Vulkan 1.3. A current graphics driver may help.	Vulkan 1.3が必要です。最新のグラフィックドライバーで直ることがあります。
-The port can't write to its folder. The disk may be full.	移植版のフォルダーに書き込めません。ディスクの空き容量がない可能性があります。
-Another program is in the way of the game. Close overlays and try again.	他のプログラムがゲームを妨げています。オーバーレイを閉じて再試行してください。
-This PC's processor is too old for the game.	このPCのプロセッサは古すぎて、このゲームを動かせません。
-The PC ran out of memory. Close other programs and try again.	メモリが不足しました。他のプログラムを閉じて再試行してください。
-The port doesn't know this release's program yet. Please report it.	この版のプログラムにはまだ対応していません。ご報告ください。
-The game couldn't start. The logs show what happened.	ゲームを起動できませんでした。ログに原因があります。
-The game stopped because of a fault. The logs show what happened.	エラーでゲームが止まりました。ログに原因があります。
-The game crashed. The logs show what happened.	ゲームがクラッシュしました。ログに原因があります。
-# The game's files
-The game's files are fine.	ゲームのファイルは正常です。
-Every file is undamaged.	すべてのファイルは正常です。
-Choose the folder that holds the game and its update.	ゲームとアップデートが入ったフォルダーを選んでください。
-The game isn't in this folder.	このフォルダーにゲームがありません。
-The update {} is missing. It goes in a folder named {}.	アップデート{}がありません。{}という名前のフォルダーに入れてください。
-The update is version {}. The port needs {}.	更新データのバージョンは{}です。移植版には{}が必要です。
-It holds {}. The port needs Shadow of the Colossus.	中身は{}です。Shadow of the Colossusが必要です。
-{} is untested but should play.	{}は未検証ですが、動作するはずです。
-DLC found. {}	DLCが見つかりました。{}
-{} is missing.	{}がありません。
-{} is missing. Trophies have no pictures without it.	{}がありません。このままではトロフィーの画像が表示されません。
-{} is damaged.	{}が破損しています。
-{} files are missing.	{}個のファイルがありません。
-{} files are damaged.	{}個のファイルが破損しています。
-All of them are in the logs.	すべてログにあります。
-{} is still encrypted. The port needs decrypted files.	{}は暗号化されたままです。移植版には復号済みファイルが必要です。
-{} was changed. The port needs the original file.	{}は変更されています。元のファイルが必要です。
-{} is from another version, or was changed.	{}は別のバージョンのものか、変更されています。
-# The launcher
-Play	プレイ
-Reset Settings...	設定をリセット...
-Open Logs	ログを開く
-Uninstall	アンインストール
-Uninstall...	アンインストール...
-Update	更新
-Undo Update	更新を取り消す
-Join the Discord	Discordに参加
-Game Folder	ゲームのフォルダー
-Choose...	選択...
-Open	開く
-Check Files	ファイルを確認
-Stop	中止
-Checking the game's files, {} %	ゲームのファイルを確認中、{} %
-The game is in the folder of an older version.	ゲームは以前の版のフォルダーにあります。
-Move It Here	ここに移動
-The game can't be moved. {}	ゲームを移動できません。{}
-Safe Mode	セーフモード
-Starts once in a window with default settings.	初期設定のウィンドウで一度だけ起動します。
-Check for Updates	更新を確認
-Looks for a new version at every start.	起動のたびに新しい版を確認します。
-Desktop Shortcut	デスクトップショートカット
-Start Menu Shortcut	スタートメニューに追加
-Menu Entry	メニュー項目
-The shortcut can't be changed. {}	ショートカットを変更できません。{}
-Choosing settings for this PC...	このPC向けの設定を選んでいます...
-Settings are chosen for {}.	{}向けの設定になっています。
-Preparing for your graphics card, {} %	グラフィックカード用に準備中、{} %
-Play now? The game may stutter until your graphics card is prepared.	今すぐ遊びますか？準備が終わるまで動きが途切れることがあります。
-Wait	待つ
-Play Now	今すぐプレイ
-The game starts when your graphics card is prepared, {} %	グラフィックカードの準備が終わると始まります、{} %
-The settings can't be read now.	今は設定を読み込めません。
-The settings can't be written. {}	設定を保存できません。{}
-Put all settings back to default?	すべての設定を初期状態に戻しますか？
-All settings are back to default.	すべての設定を初期状態に戻しました。
-Reset	初期化
-Cancel	キャンセル
-Default	標準
-No Backup	バックアップなし
-Backup of {}	{}のバックアップ
-Place	場所
-While Playing	プレイ中
-By Hand	手動
-Before an Import	取り込み前
-Before a Restore	復元前
-Restore	復元
-Back Up Now	今すぐバックアップ
-All saves are backed up.	すべてのセーブをバックアップしました。
-There are no saves yet.	セーブはまだありません。
-Restored the backup of {}.	{}のバックアップを復元しました。
-The backup can't be put back. Nothing was changed. {}	バックアップを復元できません。何も変更していません。{}
-Import these saves? The ones they replace are backed up first.	これらのセーブを取り込みますか？置き換えられるセーブは先にバックアップします。
-Import	取り込む
-{} is imported.	{}を読み込みました。
-{} saves are imported.	{}個のセーブを読み込みました。
-The save can't be imported. {}	セーブを読み込めません。{}
-The game is running.	ゲームは実行中です。
-The launcher can't open its window. {}	ランチャーを表示できません。{}
-The game didn't end properly last time. Safe Mode may help.	前回正常に終了しませんでした。セーフモードをお試しください。
-The game can't be started. {}	ゲームを起動できません。{}
-There are no logs yet.	ログはまだありません。
-Close	閉じる
-OK	OK
-Download DLSS	DLSSをダウンロード
-Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	DLSSをNVIDIAからダウンロードしますか？これによりNVIDIAのライセンスに同意したことになります。
-Download	ダウンロード
-License	ライセンス
-Downloading DLSS, {} %	DLSSをダウンロード中、{} %
-DLSS is ready.	DLSSの準備ができました。
-Remove the port from this PC? The game's files stay.	このPCから移植版を削除しますか？ゲームのファイルは残ります。
-Delete saves too	セーブも削除
-The port is removed.	移植版を削除しました。
-The port is removed. Delete what is left by hand. {}	移植版を削除しました。残りは手動で削除してください。{}
-Settings and saves came along from {}.	{}から設定とセーブを引き継ぎました。
-Settings and saves didn't all come along. {}	一部の設定とセーブを引き継げませんでした。{}
-Version {} is out.	バージョン{}が公開されています。
-Downloading version {}, {} %	バージョン{}をダウンロード中、{} %
-Installing...	インストールしています...
-Version {} is installed.	バージョン{}をインストールしました。
-The update was interrupted. The old version is back.	更新が中断されました。元の版に戻しました。
-The new version didn't start. The old one is back.	新しい版が起動しないため、元の版に戻しました。
-Close the game first.	先にゲームを終了してください。
-The download stopped. {}	ダウンロードが中断しました。{}
-The download isn't right. Nothing was changed.	ダウンロードが正しくありません。何も変更していません。
-The disk can't take the update. {}	ディスクに更新を書き込めません。{}

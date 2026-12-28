@@ -191,7 +191,7 @@ pub fn opens(dirs: &[&Path], key: &[u8; 16]) -> Result<(), &'static str> {
     for d in dirs {
         let Ok(trp) = std::fs::read(d.join("sce_sys").join("trophy").join("trophy00.trp")) else { continue };
         let npbind = dirs.iter().find_map(|d| std::fs::read(d.join("sce_sys").join("npbind.dat")).ok());
-        return decrypt_set(&trp, npbind.as_deref(), key).map(|_| ()).map_err(|_| "The trophy key doesn't open this game's trophies.");
+        return decrypt_set(&trp, npbind.as_deref(), key).map(|_| ()).map_err(|_| "The trophy key doesn't fit this game's trophies.");
     }
     Err("The game's files hold no trophies.")
 }

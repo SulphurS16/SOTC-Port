@@ -9,6 +9,8 @@ pub struct Hardware {
     /// PCI vendor id (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel).
     pub gpu_vendor: u32,
     pub discrete: bool,
+    /// NVIDIA's DLSS can run: an RTX card, and NVIDIA's own file for it is there (it doesn't come with the port).
+    pub dlss: bool,
     /// The largest device-local memory heap, MiB.
     pub vram_mib: u64,
     /// A step of work of the kind the game's frames are made of, milliseconds.
@@ -65,7 +67,7 @@ pub fn first_file<'a>(values: impl IntoIterator<Item = (&'a str, &'a str)>, summ
 
 /// The settings.txt values for the hardware (key, value), and a summary line.
 pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
-    use crate::settings::Upscaling;
+    use crate::settings::UpscalingQuality;
     let slow = slower(h);
     let (dw, dh, _) = h.display.unwrap_or((1920, 1080, 60));
     // Drawn as large as the screen where the card can; else smaller and brought up to it; on the slowest, up to less than the screen.
@@ -77,14 +79,14 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
         _ => u32::MAX,
     };
     let screens = [if dh > most { lines(most) } else { (dw, dh) }, lines(1080), lines(720)];
-    let scales = [Upscaling::Native, Upscaling::UltraQuality, Upscaling::Quality, Upscaling::Balanced, Upscaling::Performance];
+    let scales = [UpscalingQuality::Native, UpscalingQuality::Quality, UpscalingQuality::Balanced, UpscalingQuality::Performance];
     let ms = |(w, hh): (u32, u32), s: f32| {
         let points = (w * hh) as f32 / 1e6;
         frame_ms(points * s * s, slow) + if s < 1.0 { upscaled_ms(points, slow) } else { 0.0 }
     };
     // (Too slow for that at any size: 1080 lines brought up from half of them while that stays above 40 a second, a smaller picture for slower ones still.)
     let small = if dh <= 1080 { screens[0] } else { screens[1] };
-    let mut picked = (if ms(small, 0.5) <= 25.0 { small } else { screens[2] }, Upscaling::Performance);
+    let mut picked = (if ms(small, 0.5) <= 25.0 { small } else { screens[2] }, UpscalingQuality::Performance);
     'all: for &screen in screens[..2].iter().filter(|s| s.1 <= dh) {
         for u in scales {
             if ms(screen, u.scale()) <= GOAL {
@@ -96,22 +98,21 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
     let (screen, scale) = picked;
     let mut v: Vec<(&'static str, String)> = vec![("display_mode", "borderless".into())];
     v.push(("render_resolution", if screen == (dw, dh) { "display".into() } else { format!("{}x{}", screen.0, screen.1) }));
-    v.push(("upscaling", scale.key().into()));
-    if scale != Upscaling::Native {
-        // (Each maker's own where the card has what it needs, AMD's elsewhere.)
+    if scale != UpscalingQuality::Native {
+        // (Each maker's own where the card has what it needs, AMD's elsewhere. DLSS once the player has fetched it.)
         let by = match h.gpu_vendor {
-            0x10de if h.gpu_name.contains("RTX") => "dlss",
+            0x10de if h.dlss => "dlss",
             0x8086 => "xess",
             _ => "fsr",
         };
-        v.push(("anti_aliasing", by.into()));
+        v.extend([("upscaling", by.to_string()), ("upscaling_quality", scale.key().to_string())]);
     }
     // Finer than the PS4 where there is room for it, coarser where the picture is brought up from half its size.
     let whole = ms(screen, 1.0);
     let level = match scale {
-        Upscaling::Native if whole <= 5.5 && most > 1440 => "ultra",
-        Upscaling::Native if whole <= 9.0 && most > 1080 => "high",
-        Upscaling::Performance => "low",
+        UpscalingQuality::Native if whole <= 5.5 && most > 1440 => "ultra",
+        UpscalingQuality::Native if whole <= 9.0 && most > 1080 => "high",
+        UpscalingQuality::Performance => "low",
         _ => "ps4",
     };
     v.extend(crate::presets::sets(level));
@@ -134,7 +135,7 @@ mod tests {
     use super::*;
 
     fn hw(slow: f32, vendor: u32, name: &str, display: (u32, u32)) -> Hardware {
-        Hardware { gpu_name: name.into(), gpu_vendor: vendor, discrete: slow < 30.0, vram_mib: 8192, step_ms: Some(STEP * slow), threads: 12, ram_mib: 16384, display: Some((display.0, display.1, 60)) }
+        Hardware { gpu_name: name.into(), gpu_vendor: vendor, discrete: slow < 30.0, dlss: name.contains("RTX 20"), vram_mib: 8192, step_ms: Some(STEP * slow), threads: 12, ram_mib: 16384, display: Some((display.0, display.1, 60)) }
     }
     fn of(v: &[(&'static str, String)], k: &str) -> String {
         v.iter().find(|x| x.0 == k).map_or(String::new(), |x| x.1.clone())
@@ -145,17 +146,19 @@ mod tests {
         // (How many times as slow: by the makers' figures for each card's arithmetic.)
         let on = |slow: f32, vendor: u32, name: &str, display: (u32, u32)| {
             let (v, _) = choose(&hw(slow, vendor, name, display));
-            [of(&v, "render_resolution"), of(&v, "upscaling"), of(&v, "detail"), of(&v, "anti_aliasing")]
+            [of(&v, "render_resolution"), of(&v, "upscaling_quality"), of(&v, "detail"), of(&v, "upscaling")]
         };
         // This card on a 1440p screen: everything. Half and a fifth of it: the whole screen, no finer than it bears.
-        assert_eq!(on(1.0, 0x10de, "RTX 4090", (2560, 1440)), ["display", "native", "ultra", ""]);
-        assert_eq!(on(2.8, 0x10de, "RTX 4070", (2560, 1440)), ["display", "native", "high", ""]);
-        assert_eq!(on(6.5, 0x10de, "RTX 3060", (1920, 1080)), ["display", "native", "ps4", ""]);
+        assert_eq!(on(1.0, 0x10de, "RTX 4090", (2560, 1440)), ["display", "", "ultra", ""]);
+        assert_eq!(on(2.8, 0x10de, "RTX 4070", (2560, 1440)), ["display", "", "high", ""]);
+        assert_eq!(on(6.5, 0x10de, "RTX 3060", (1920, 1080)), ["display", "", "ps4", ""]);
         // Slower ones draw smaller, each with what it has to bring the picture up.
         assert_eq!(on(11.0, 0x10de, "RTX 2070", (2560, 1440)), ["display", "balanced", "ps4", "dlss"]);
         assert_eq!(on(13.4, 0x1002, "RX 580", (1920, 1080)), ["display", "quality", "ps4", "fsr"]);
         assert_eq!(on(27.7, 0x10de, "GTX 1650", (1920, 1080)), ["display", "performance", "low", "fsr"]);
         assert_eq!(on(16.4, 0x10de, "GTX 1660", (3440, 1440))[0], "2576x1080");
+        // (An RTX card whose player hasn't fetched NVIDIA's file.)
+        assert_eq!(on(11.0, 0x10de, "RTX 3050", (2560, 1440))[3], "fsr");
         // Those in the processor.
         assert_eq!(on(37.0, 0x8086, "Iris Xe", (1920, 1080)), ["display", "performance", "low", "xess"]);
         assert_eq!(on(70.0, 0x8086, "UHD 770", (1920, 1080)), ["1280x720", "performance", "low", "xess"]);

@@ -820,6 +820,26 @@ pub fn screen_size() -> Option<(u32, u32)> {
     let m = unsafe { find_monitor(&crate::config::now().monitor) }?;
     Some(((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32))
 }
+/// The sizes it can show.
+pub fn screen_sizes() -> Vec<(u32, u32)> {
+    let mut l = Vec::new();
+    // SAFETY: plain questions, into a record of ours.
+    unsafe {
+        let Some(m) = find_monitor(&crate::config::now().monitor) else { return l };
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        for i in 0.. {
+            if EnumDisplaySettingsW(m.device.as_ptr(), i, &mut dm) == 0 {
+                break;
+            }
+            let z = (dm.dmPelsWidth, dm.dmPelsHeight);
+            if dm.dmBitsPerPel == 32 && !l.contains(&z) {
+                l.push(z);
+            }
+        }
+    }
+    l
+}
 /// The rates it can show, the highest first.
 pub fn screen_rates() -> Vec<u32> {
     let mut l = Vec::new();
@@ -1042,32 +1062,40 @@ pub fn set_sizes(s: Sizes) {
 }
 
 /// The sizes by the settings as they are now. The picture's: the setting `render_resolution`, or the display's -- the exclusive mode, the monitor (borderless) or the window's client
-/// area (windowed) -- in the shape of the setting `aspect_ratio` (the display's own by default). For test runs `SOTC_RENDER_SIZE`, `SOTC_DISPLAY_SCALE`, `SOTC_RENDER_SCALE` and
-/// `SOTC_SHADOW_MAPS` stand for what the file says, until the menu changes it.
+/// area (windowed) -- in the shape of `aspect_ratio` (the display's own by default). The scene's: by the upscaler's quality, or without one by the render scale. For test runs `SOTC_RENDER_SIZE`,
+/// `SOTC_DISPLAY_SCALE`, `SOTC_RENDER_SCALE` and `SOTC_SHADOW_MAPS` stand for what the file says, until the menu changes it.
 fn wanted_sizes() -> Sizes {
-    use sotc_config::settings::{render_size_ok, render_size_shaped, scaled_render_size};
+    use sotc_config::settings::{Upscaling, render_scale_max, render_size_ok, render_size_shaped, scaled_render_size};
     let (s, file) = (crate::config::now(), crate::config::settings());
     let number = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<f32>().ok());
     let told = std::env::var("SOTC_RENDER_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))).filter(|&r| render_size_ok(r));
     let told = told.filter(|_| s.render_resolution == file.render_resolution);
-    let scale = number("SOTC_DISPLAY_SCALE").filter(|_| s.render_scale == file.render_scale).map(|v| v as u32);
-    let output = told.or(s.render_resolution.filter(|_| scale.is_none())).unwrap_or_else(|| {
-        let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
-        let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
-        let (w, h) = match s.display_mode {
-            _ if WINDOW.get().is_some() => (CLIENT_W.load(Ordering::Relaxed), CLIENT_H.load(Ordering::Relaxed)),
-            DisplayMode::Fullscreen => exclusive_size(&s).unwrap_or(full),
-            DisplayMode::Borderless => full,
-            DisplayMode::Windowed => {
-                let (w, h) = windowed_client(&m);
-                (w as u32, h as u32)
-            }
-        };
-        // (Drawn larger than it is shown, as far as the accepted sizes go.)
-        let k = scale.unwrap_or(s.render_scale).min(sotc_config::settings::render_scale_max(h)).max(100);
-        render_size_shaped(w * k / 100, h * k / 100, s.aspect.ratio())
-    });
-    let k = number("SOTC_RENDER_SCALE").filter(|k| (0.25..=1.0).contains(k) && s.upscaling == file.upscaling).unwrap_or_else(|| s.upscaling.scale());
+    let as_filed = (s.upscaling, s.upscaling_quality, s.render_scale) == (file.upscaling, file.upscaling_quality, file.render_scale);
+    let scale = number("SOTC_DISPLAY_SCALE").filter(|_| as_filed).map(|v| v as u32);
+    // (An upscaler has its own quality in the place of the render scale.)
+    let percent = if s.upscaling == Upscaling::Off { s.render_scale } else { 100 };
+    // (Drawn larger than it is shown, as far as the accepted sizes go.)
+    let larger = |h: u32| scale.unwrap_or(percent).min(render_scale_max(h)).max(100);
+    let output = match told.or(s.render_resolution.filter(|_| scale.is_none())) {
+        Some((w, h)) if larger(h) > 100 => render_size_shaped(w * larger(h) / 100, h * larger(h) / 100, None),
+        Some(z) => z,
+        None => (|| {
+            let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
+            let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
+            let (w, h) = match s.display_mode {
+                _ if WINDOW.get().is_some() => (CLIENT_W.load(Ordering::Relaxed), CLIENT_H.load(Ordering::Relaxed)),
+                DisplayMode::Fullscreen => exclusive_size(&s).unwrap_or(full),
+                DisplayMode::Borderless => full,
+                DisplayMode::Windowed => {
+                    let (w, h) = windowed_client(&m);
+                    (w as u32, h as u32)
+                }
+            };
+            render_size_shaped(w * larger(h) / 100, h * larger(h) / 100, s.aspect.ratio())
+        })(),
+    };
+    let own = if s.upscaling == Upscaling::Off { percent.min(100) as f32 / 100.0 } else { s.upscaling_quality.scale() };
+    let k = number("SOTC_RENDER_SCALE").filter(|k| (0.25..=1.0).contains(k) && as_filed).unwrap_or(own);
     let shadows = number("SOTC_SHADOW_MAPS").filter(|_| s.shadow_maps == file.shadow_maps).map_or(s.shadow_maps, |v| v as u32);
     Sizes { render: if k < 0.999 { scaled_render_size(output, k) } else { output }, output, shadows }
 }

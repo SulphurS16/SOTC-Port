@@ -1,5 +1,5 @@
-//! The game's temporal anti-aliasing replaced by a maker's upscaler (settings.txt `anti_aliasing`: `dlss`, `fsr`, `xess`), at the size the game draws at
-//! (`upscaling = native`: DLAA, FSR Native AA, XeSS Native AA) or from below the screen's size up to it (the other `upscaling` modes).
+//! The game's temporal anti-aliasing replaced by a maker's upscaler (settings.txt `upscaling`: `dlss`, `fsr`, `xess`), at the size the game draws at
+//! (`upscaling_quality = native`: DLAA, FSR Native AA, XeSS Native AA) or from below the screen's size up to it (the other qualities).
 //!
 //! The game's TAA (marker `TemporalAA`: one compute dispatch) reads the lit scene (RGBA16F, before exposure), the stencil copy (bits 2 to 5: marks of each point), the
 //! reversed depth, the exposure its ComputeExposure pass wrote (a buffer's first float), the motion vectors (RG16F in UV units: its history at uv - mv) and its history; it
@@ -84,7 +84,7 @@ impl gnm::gpu::Extras for Extras {
 
 /// Whether a vendor's upscaler is chosen in the settings (the renderer's device is then made for them).
 pub fn chosen() -> bool {
-    Method::from_setting(crate::config::settings().anti_aliasing) != Method::Game || std::env::var("SOTC_UPSCALER").is_ok()
+    Method::from_setting(crate::config::settings().upscaling) != Method::Game || std::env::var("SOTC_UPSCALER").is_ok()
 }
 
 /// Whether any vendor's library lies in the upscalers folders: the renderer's device is made for them then (a quarter of a
@@ -133,13 +133,13 @@ impl Method {
         }
     }
 
-    pub fn from_setting(a: sotc_config::settings::AntiAliasing) -> Method {
-        use sotc_config::settings::AntiAliasing;
+    pub fn from_setting(a: sotc_config::settings::Upscaling) -> Method {
+        use sotc_config::settings::Upscaling;
         match a {
-            AntiAliasing::Game => Method::Game,
-            AntiAliasing::Dlss => Method::Dlss,
-            AntiAliasing::Fsr => Method::Fsr,
-            AntiAliasing::Xess => Method::Xess,
+            Upscaling::Off => Method::Game,
+            Upscaling::Dlss => Method::Dlss,
+            Upscaling::Fsr => Method::Fsr,
+            Upscaling::Xess => Method::Xess,
         }
     }
 
@@ -221,7 +221,7 @@ pub fn set_method(m: Method) {
 /// the picture).
 fn mark_failed(m: Method) {
     if FAILED.fetch_or(1 << m as u8, Ordering::Relaxed) & (1 << m as u8) == 0 {
-        crate::achievements::notice(&format!("{} can't be used here.", m.vendor_name()), "The game's own filter takes its place.");
+        crate::achievements::notice(&format!("{} can't be used here.", m.vendor_name()), "It stays off for now.");
     }
     update_jitter();
 }
@@ -253,6 +253,11 @@ pub fn rtx() -> bool {
         let p = unsafe { c.instance.get_physical_device_properties(c.pdev) };
         is_rtx(p.vendor_id, &p.device_name_as_c_str().unwrap_or_default().to_string_lossy())
     }
+}
+
+/// Whether nothing but NVIDIA's own file is wanting for DLSS here: it stands in the list all the same, and whoever comes to it is asked whether to fetch that (`pcmenu::fetch`).
+pub fn lacks_only_the_file() -> bool {
+    rtx() && dlss::has_ngx() && !dlss::NO_ROOM.load(Ordering::Relaxed) && available(Method::Dlss).is_err()
 }
 
 /// Whether `m` can run on this PC as far as can be told before its first

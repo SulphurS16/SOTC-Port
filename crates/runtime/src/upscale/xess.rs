@@ -162,8 +162,15 @@ struct InitParams {
     pipeline_cache: vk::PipelineCache,
 }
 
+/// So many of its pictures may be under way. It keeps what its programs are told (sets of descriptors) for ten and then writes over the oldest, whether the card is through with it or not (watched in the
+/// another port, 2026-12-28); a frame with three pictures between has four, and up to three frames are under way.
+const UNDER_WAY: usize = 8;
+
 pub struct Xess {
     ctx: Context,
+    /// Behind its last pictures' recordings, and how many there were.
+    sent: [Option<gnm::gpu::Point>; UNDER_WAY],
+    pictures: usize,
 }
 
 // (Used by one thread at a time: `upscale::STATE`'s lock.)
@@ -224,7 +231,7 @@ impl Xess {
             unsafe { (a.destroy)(x) };
             return Err(format!("xessVKInit returned {r}"));
         }
-        Ok(Xess { ctx: x })
+        Ok(Xess { ctx: x, sent: [const { None }; UNDER_WAY], pictures: 0 })
     }
 }
 
@@ -272,6 +279,18 @@ impl Backend for Xess {
             reserved: [0; 2],
             output_base: [0; 2],
         };
+        if let Some(g) = crate::native::card() {
+            // (The one before those under way was handed over frames ago. Should it ever not have been, nobody waits for it for good.)
+            let i = self.pictures % UNDER_WAY;
+            if let Some(mut p) = self.sent[i].take() {
+                let t = std::time::Instant::now();
+                while !g.passed(&mut p) && t.elapsed() < std::time::Duration::from_millis(250) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            }
+            self.sent[i] = Some(g.point());
+            self.pictures += 1;
+        }
         let inputs = [f.color.image, f.mv.image, f.depth.image, f.mask.image];
         transition(cb, &inputs, true);
         let r = unsafe { (a.execute)(self.ctx, cb, &p) };

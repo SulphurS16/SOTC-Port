@@ -1,97 +1,91 @@
-# The port's own texts, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
-# Short, and without colons and semicolons, in every language. {} stands for what changes: a number, a name, a folder.
-# What another port says too is worded as there, in every language it has (its crates/config/src/words).
-# Pages
+# The port's own texts, a line each, as the word lists of the other languages have them on their left side (words.rs; a test holds them against this list, `tools/texts.py` looks for texts that aren't in it).
+# Short, without colons and semicolons, and like any PC game's, in every language: docs/WORDS.md. {} stands for what changes: a number, a name, a time, a folder.
+# Whatever another port says too is worded as there, in every language it has; Arabic and Thai are another port's (`tools/words.py`).
+
+# Pages, in the game and in the launcher
 PC Settings
+Game
 Display
 Graphics
-Image
 Effects
+Audio
+Interface
 Controls
-Controller
-Keys and Buttons
-General
+Key Bindings
+Controller Buttons
 Saves
 Trophies
-Game
-Frame rate, resolution, screen and window.
-Quality, ray tracing and the camera.
-Anti-aliasing, upscaling, HUD and menus.
-Blur, glow and other effects.
-Mouse, button prompts, keys and buttons.
-Sound, logos and more.
+Window, resolution, frame rate and HDR.
+Upscaling, quality, ray tracing and the camera.
+Sharpening, blur, glow and other effects.
+Volume and speakers.
+HUD, menus and overlay.
+Mouse and button prompts.
 Save folder, backups and PS4 saves.
 {} of {} trophies earned.
-# Settings and what they are for
-Frame Rate Limit
-The most frames per second.
-V-Sync
-Stops tearing. Off has the least delay.
-Low Latency
-Starts each frame as late as possible for faster response.
-Frames In Between
-Draws more frames for smoother motion when the card has time.
-Resolution
-The size of the picture.
-Aspect Ratio
-The shape of the picture.
+
+# Display
 Window Mode
 Alt+Enter switches between a window and the whole screen.
-Window Size
-The size of the window.
-Image Fit
-How the picture fits a window of another shape.
 Monitor
 The screen the game is on.
+You have only one screen.
+Resolution
+Automatic matches your screen.
 Refresh Rate
-The screen's rate in fullscreen.
-Performance Overlay
-Shows the frame rate and more in the corner.
+How often your screen shows a new picture.
+Only used in Fullscreen.
+Frame Rate Limit
+The highest FPS the game may reach, frames in between included.
+V-Sync
+Stops screen tearing. Off reacts fastest.
+Frames In Between
+Extra real frames drawn by the graphics card. Automatic adds them when it has power to spare.
+Low Latency
+Makes the game react faster to what you press.
+HDR
+Brighter lights and richer colors on an HDR screen.
+Turn on HDR in your system's display settings first.
+HDR Brightness
+The brightness of white in HDR.
+Only used with HDR.
+
+# Graphics
+Upscaling
+Raises the FPS by rendering fewer pixels and filling in the rest. Also smooths edges.
+Upscaling Quality
+Native AA renders at full resolution and looks best. Ultra Performance is fastest.
+Only used with Upscaling.
+Render Scale
+Higher is sharper, lower is faster.
+Only used without Upscaling.
 Quality Preset
-Sets filtering, shadows and detail together.
+Sets textures, shadows and detail together.
+Texture Quality
+Low uses less VRAM.
 Texture Filtering
 Keeps textures sharp at an angle.
-Texture Memory
-How much video memory textures may use.
 Shadow Quality
 How sharp shadows are.
 Shadow Distance
-How far shadows reach.
+How far away shadows are drawn.
 Detail Distance
-How far away models keep their detail.
+How far away objects keep their detail.
 Foliage Distance
-How far away grass and small plants grow.
-Ray-Traced AO
-Truer shading in corners.
+How far away grass and plants are drawn.
 Ray-Traced Shadows
-Truer shadows of the sun.
+More realistic shadows from the sun. Needs a fast graphics card.
+Ray-Traced AO
+More realistic shading in corners. Needs a fast graphics card.
 This graphics card has no ray tracing.
 Field of View
 How much you see at once.
 Camera Distance
 How far the camera stays behind you.
-Anti-Aliasing
-Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.
-Render Scale
-Lower is faster. Higher is smoother.
+
+# Effects
 Sharpening
 Makes the picture crisper.
-Window Scaling
-How the picture is enlarged to the window. Bicubic is sharper.
-HDR
-Needs HDR turned on in the system.
-HDR Brightness
-How bright white is in HDR.
-HUD Size
-The size of the HUD.
-HUD Edge Distance
-How far the HUD stays from the screen's edges.
-HUD Width
-Where the HUD sits on wide screens.
-Menu Size
-The size of the menus.
-Cutscene Bars
-Black bars in cutscenes. Automatic leaves them out on wide screens.
 Motion Blur
 Blurs fast movement.
 Depth of Field
@@ -102,91 +96,75 @@ Vignette
 Darker corners of the picture.
 Film Grain
 Fine noise over the picture.
-Mouse Look
-The mouse turns the camera.
+
+# Audio
+Volume
+How loud the game is.
+Audio Device
+Where the sound comes out.
+Speaker Setup
+Automatic matches your audio device.
+Mute in Background
+Mutes the game while another window is in front.
+The game already pauses in the background.
+
+# Interface
+HUD Size
+The size of the HUD.
+HUD Width
+How far the HUD spreads out on an ultrawide screen.
+Only used on an ultrawide screen.
+HUD Edge Distance
+How far the HUD stays from the edges of the screen.
+Menu Size
+The size of the menus.
+Cutscene Bars
+Black bars in cutscenes. Automatic hides them on an ultrawide screen.
+Performance Overlay
+Shows the FPS and more in the corner.
+Language
+The language of the menus and texts.
+Skip Intro Logos
+Starts at the title screen.
+Pause in Background
+Pauses the game while another window is in front.
+Needs a game restart.
+
+# Controls
 Mouse Sensitivity
 How fast the mouse turns the camera.
 Vertical Sensitivity
-How fast the mouse turns the camera up and down.
+How fast the mouse looks up and down.
 Invert Mouse X
 Moving the mouse right looks left.
 Invert Mouse Y
 Moving the mouse forward looks down.
-Mouse in Menus
-Left click selects. Right click goes back.
 Button Prompts
-The buttons the game shows. Automatic follows the last device used.
+The buttons the game shows. Automatic follows what you play with.
+Keyboard & Mouse
+Controller
 Vibration
 How strongly the controller vibrates.
 Stick Dead Zone
-How far a worn stick may rest from its middle.
-Rebind Keys
+How far a stick has to move before the game reacts.
 Choose an action, then press its new key or mouse button.
-Rebind Controller
 Choose an action, then press its new controller button.
+Press left or right, then the new key. Esc cancels.
+Press left or right, then the new button. Wait to cancel.
+Change Key...
+Change Button...
 Reset Bindings
 Puts all keys and mouse buttons back to default.
 Puts all controller buttons back to default.
-Speaker Setup
-Automatic follows the audio device.
-Audio Device
-The device that plays the sound.
-Volume
-How loud the game is.
-Mute in Background
-Mutes the game while another window is in front.
-Pause in Background
-Pauses the game while another window is in front.
-Skip Intro Logos
-Starts at the title screen.
-Save Backups
-How many backups to keep.
-Hidden Trophies
-Shows the names of hidden trophies.
-# What they can be set to
-On
-Off
-Fast
-Low
-High
-Max
-Same
-Custom
-Custom...
-{} (Custom)
-Automatic
-Automatic ({})
-Unlimited
-Display ({})
-Windowed
-Borderless
-Fullscreen
-Black Bars
-Stretch
-Same as Desktop
-Centred
-Full Width
-Bicubic
-Bilinear
-Sharp Pixels
-Game's Filter
-{} % (Supersampling)
-{} % (Native)
-{} % (Ultra Quality)
-{} % (Quality)
-{} % (Balanced)
-{} % (Performance)
-{} % (Ultra Performance)
-Keyboard & Mouse
-Stereo
-{} Surround
-Enter a number from 20 to 1000.
-# Actions, keys and buttons
+Press a key
+Press a button
+
+# What the player does
 Move Forward
 Move Back
 Move Left
 Move Right
-Walk (Hold)
+Walk
 Jump, Confirm
 Attack
 Grab
@@ -214,13 +192,261 @@ World Map
 Photo Mode
 Free Camera
 Screenshot
-Press a key
-Press a button
-Left or right, then the new key. Escape keeps the old one.
-Left or right, then the new button. Waiting keeps the old one.
-Press the new key for {}. Escape keeps {}.
-Press the new button for {}. Escape keeps {}.
+
+# Saves
+Save Folder
+Where your saves are kept.
+Backups to Keep
+How many backups to keep.
+Restore a Backup
+Restores your saves from a backup.
+Import PS4 Save
+Choose a decrypted PS4 save.
+Choose a folder for your saves.
+Choose a backup.
+There is no PS4 save in that folder.
+There are too many folders in there. Choose one closer to the saves.
+{} is imported.
+{} saves are imported.
+The save can't be imported. {}
+Restart the game to use these saves.
+Import these saves? The ones they replace are backed up first.
+Import
+Backups
+No Backup
+Location
+Backup of {}
+While Playing
+By Hand
+Before an Import
+Before a Restore
+Restore
+Back Up Now
+All saves are backed up.
+There are no saves.
+Restored the backup of {}.
+The backup can't be restored. Nothing was changed. {}
+The saves are there already.
+The saves were copied there.
+The saves in that folder are used from now on.
+The saves can't be copied there.
+Save the game?
+Load this save?
+Overwrite this save?
+Restore this backup?
+There isn't enough space to save.
+This save is damaged.
+There is a problem with your saves.
+The game was loaded.
+The save was deleted.
+The game was saved.
+The save was damaged. A new one was made.
+Something went wrong ({}).
+
+# Trophies
+PS4 Trophy Key (optional)
+Saved
+Clear
+Shows the real names of the trophies. The key has 32 digits.
+This isn't a trophy key. It has 32 digits from 0 to F.
+The trophy key doesn't fit this game's trophies.
+The game's files hold no trophies.
+The trophy key is saved.
+The trophy key can't be saved. {}
+Hidden Trophies
+Shows the names of hidden trophies.
+Trophy Names
+Choose the folder with your decrypted trophy files.
+There is no TROPCONF.SFM in that folder.
+These files are still encrypted.
+The files can't be read.
+The files can't be copied.
+Restart the game to see the names.
+Trophy {}
+Its name needs your PS4 trophy key.
+Hidden Trophy
+Its name shows once you earn it.
+Locked
+Unlocked
+Trophy Earned
+Platinum Trophy Earned
+Gold Trophy Earned
+Silver Trophy Earned
+Bronze Trophy Earned
+Platinum
+Gold
+Silver
+Bronze
+
+# What a setting is at
+On
+Off
+Fast
+Low
+High
+Max
+FPS Only
+Detailed
+Custom
+Custom...
+Enter a number from 20 to 1000.
+{} (Custom)
+Same as Above
+Automatic
+Automatic ({})
+Default
+Unlimited
+Match Screen
+Match Screen ({})
+Match Desktop
+Windowed
+Borderless
+Fullscreen
+Centered
+Full Width
+Original (PS4)
+{} (Original)
+{} % (Original)
+{} (Ultrawide)
+{} (Super Ultrawide)
+{} % (Supersampling)
+{} % (Native)
+Native AA
+Quality
+Balanced
+Performance
+Ultra Performance
+Stereo
+{} Surround
+
+# What the port says over the game
+Quit Game
+Yes
+No
+OK
+Not Now
+{} can't be used here.
+It stays off for now.
+This version of the game is unknown.
+Some PC settings may not work.
+Start once with default settings?
+
+# The game's files
+Game found, version {}
+Every file is intact.
+Choose the folder that holds the game and its update.
+The game isn't in this folder.
+Update {} is missing. Put it in a folder named {}.
+The update is version {}. The port needs {}.
+This is {}. The port needs Shadow of the Colossus.
+{} is untested but should work.
+DLC found. {}
+{} is missing.
+{} is missing. Trophies have no pictures without it.
+{} is damaged.
+{} files are missing.
+{} files are damaged.
+The logs list all of them.
+{} is still encrypted. The port needs decrypted files.
+{} was changed. The port needs the original file.
+{} is from another version, or was changed.
+
+# The launcher
+Play
+Open Logs
+Join the Discord
+Uninstall
+Uninstall...
+Update
+Undo Update
+Reset
+Reset Settings...
+Game Folder
+Choose...
+Open
+Check Files
+Stop
+Cancel
+Close
+Checking the game's files, {} %
+The game is in the folder of an older version.
+Move It Here
+The game can't be moved. {}
+Shaders
+Not prepared yet, takes a few minutes
+Preparing shaders, {} %
+Ready
+Ready, except for some shaders
+Prepare Shaders
+The shaders are ready.
+The shaders aren't prepared yet. The game may stutter without them.
+Play Anyway
+Safe Mode
+Starts once in a window with default settings.
+Check for Updates
+Looks for a new version when the launcher starts.
+Desktop Shortcut
+Start Menu Shortcut
+App Menu Shortcut
+The shortcut can't be changed. {}
+Choosing settings for this PC...
+Settings chosen for your {}.
+Put all settings back to default?
+All settings are back to default.
+The settings can't be read.
+The settings can't be saved. {}
+Press the new key for {}. Esc keeps {}.
+Press the new button for {}. Esc keeps {}.
 All keys and buttons are back to default.
+Download
+License
+DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.
+Downloading DLSS, {} %
+DLSS is ready.
+The file can't be saved. {}
+Settings and saves were carried over from {}.
+Some settings or saves weren't carried over. {}
+Remove the port from this PC? The game's files stay.
+Delete saves too
+The port is removed.
+The port is removed. Delete the rest by hand. {}
+There are no logs yet.
+The launcher can't open its window. Unzip the whole download again.
+
+# Updates
+Version {} is out.
+Downloading version {}, {} %
+Installing...
+Version {} is installed.
+The download stopped. {}
+The download is damaged. Nothing was changed.
+The update can't be installed. {}
+The new version didn't start. The old one is back.
+The update was interrupted. The old version is back.
+Close the game first.
+
+# How the game ended
+The game is running.
+The game can't be started. {}
+The game didn't close properly last time. Safe Mode may help.
+The game was closed by another program.
+The game was started the wrong way. Use the launcher.
+The graphics driver stopped responding. Updating it may help.
+The game is already running.
+The game's files weren't found.
+The game's files are incomplete or damaged.
+The port needs Shadow of the Colossus with update 1.01.
+The game needs Vulkan 1.3. Updating your graphics driver may help.
+The port can't write to its folder. The disk may be full.
+Another program is blocking the game. Close overlays and try again.
+Your processor is too old for the game.
+Your PC ran out of memory. Close other programs and try again.
+This version of the game isn't supported yet. Please report it.
+The game couldn't start. The logs show what happened.
+The game stopped because of an error. The logs show what happened.
+The game crashed. The logs show what happened.
+
+# Keys, mouse buttons and buttons
 Left Mouse Button
 Right Mouse Button
 Middle Mouse Button
@@ -261,207 +487,3 @@ Triangle
 Touchpad
 Microphone
 Share
-# Saves
-Save Folder
-Where saves are kept.
-Open Save Folder
-Shows your saves.
-Open Backup Folder
-Shows the backups. Import one to go back to it.
-Import PS4 Save
-A decrypted PS4 save, or a backup, for the next start.
-Choose the folder for your saves.
-Choose a decrypted PS4 save or a backup.
-The saves are there already.
-The saves in that folder are used from the next start on.
-The saves in that folder are used from now on.
-The saves were copied there.
-The saves can't be copied there.
-The saves can't be copied there. {}
-The saves can't be copied.
-One save is imported at the next start.
-{} saves are imported at the next start.
-There is no PS4 save in that folder.
-There are too many folders in there. Choose one nearer to the saves.
-{} holds a save of another game.
-{} is still encrypted. The port needs decrypted saves.
-There is no save.
-Save the game?
-Load this save?
-Write over this save?
-The disk is too full to save.
-This save is damaged.
-Saved.
-Loaded.
-The damaged save was deleted.
-The save was damaged. A new one was made.
-The save is damaged. Restore its backup?
-There are too many saves.
-Something is wrong with the saves.
-Something went wrong, error {}.
-# Trophies
-Trophy Key
-Saved
-Clear
-Your PS4 trophy key, 32 digits. With it the game names its trophies.
-That is no trophy key. One has 32 digits from 0 to F.
-The trophy key doesn't open this game's trophies.
-The game's files hold no trophies.
-The trophy key is saved.
-The trophy key can't be written. {}
-Trophy Names
-Choose the folder with your decrypted trophy files.
-There is no TROPCONF.SFM in that folder.
-These files are still encrypted.
-The files can't be read.
-The files can't be copied.
-The trophies have their names from the next start on.
-Trophy {}
-Its name needs your PS4 trophy key.
-Hidden Trophy
-Its name shows once you earn it.
-Locked
-Unlocked
-Trophy Earned
-Platinum Trophy Earned
-Gold Trophy Earned
-Silver Trophy Earned
-Bronze Trophy Earned
-Platinum
-Gold
-Silver
-Bronze
-# What the port says over the game
-Quit Game
-This is needed once after an update.
-{} can't be used here.
-The game's own filter takes its place.
-Keys
-The keys can't be saved now.
-This is another version of the game.
-Some PC settings may not work.
-# Starting, and how the game ended
-The game didn't end properly last time.
-Start once with default settings?
-The game was ended from outside.
-The game was started in a way it doesn't know.
-The graphics card stopped answering. A current driver may help.
-The game is already running.
-The game's files weren't found.
-The game's files aren't right.
-The port needs Shadow of the Colossus with update 1.01.
-The game needs Vulkan 1.3. A current graphics driver may help.
-The port can't write to its folder. The disk may be full.
-Another program is in the way of the game. Close overlays and try again.
-This PC's processor is too old for the game.
-The PC ran out of memory. Close other programs and try again.
-The port doesn't know this release's program yet. Please report it.
-The game couldn't start. The logs show what happened.
-The game stopped because of a fault. The logs show what happened.
-The game crashed. The logs show what happened.
-# The game's files
-The game's files are fine.
-Every file is undamaged.
-Choose the folder that holds the game and its update.
-The game isn't in this folder.
-The update {} is missing. It goes in a folder named {}.
-The update is version {}. The port needs {}.
-It holds {}. The port needs Shadow of the Colossus.
-{} is untested but should play.
-DLC found. {}
-{} is missing.
-{} is missing. Trophies have no pictures without it.
-{} is damaged.
-{} files are missing.
-{} files are damaged.
-All of them are in the logs.
-{} is still encrypted. The port needs decrypted files.
-{} was changed. The port needs the original file.
-{} is from another version, or was changed.
-# The launcher
-Play
-Reset Settings...
-Open Logs
-Uninstall
-Uninstall...
-Update
-Undo Update
-Join the Discord
-Game Folder
-Choose...
-Open
-Check Files
-Stop
-Checking the game's files, {} %
-The game is in the folder of an older version.
-Move It Here
-The game can't be moved. {}
-Safe Mode
-Starts once in a window with default settings.
-Check for Updates
-Looks for a new version at every start.
-Desktop Shortcut
-Start Menu Shortcut
-Menu Entry
-The shortcut can't be changed. {}
-Choosing settings for this PC...
-Settings are chosen for {}.
-Preparing for your graphics card, {} %
-Play now? The game may stutter until your graphics card is prepared.
-Wait
-Play Now
-The game starts when your graphics card is prepared, {} %
-The settings can't be read now.
-The settings can't be written. {}
-Put all settings back to default?
-All settings are back to default.
-Reset
-Cancel
-Default
-No Backup
-Backup of {}
-Place
-While Playing
-By Hand
-Before an Import
-Before a Restore
-Restore
-Back Up Now
-All saves are backed up.
-There are no saves yet.
-Restored the backup of {}.
-The backup can't be put back. Nothing was changed. {}
-Import these saves? The ones they replace are backed up first.
-Import
-{} is imported.
-{} saves are imported.
-The save can't be imported. {}
-The game is running.
-The launcher can't open its window. {}
-The game didn't end properly last time. Safe Mode may help.
-The game can't be started. {}
-There are no logs yet.
-Close
-OK
-Download DLSS
-Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.
-Download
-License
-Downloading DLSS, {} %
-DLSS is ready.
-Remove the port from this PC? The game's files stay.
-Delete saves too
-The port is removed.
-The port is removed. Delete what is left by hand. {}
-Settings and saves came along from {}.
-Settings and saves didn't all come along. {}
-Version {} is out.
-Downloading version {}, {} %
-Installing...
-Version {} is installed.
-The update was interrupted. The old version is back.
-The new version didn't start. The old one is back.
-Close the game first.
-The download stopped. {}
-The download isn't right. Nothing was changed.
-The disk can't take the update. {}

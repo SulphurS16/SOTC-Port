@@ -1,25 +1,29 @@
-//! The performance overlay: frames a second, the 1 % low, the frame time, the processor's and the graphics card's load, in the
-//! top left corner of the picture (`perf_overlay` in settings.txt, the PC page's row, `SOTC_OVERLAY=1`). General: the renderer
-//! hands it each frame's length and copies the pixels it makes into its picture. The font is the port's own (5 x 7, drawn for
-//! it), so nothing of anyone's is in it.
+//! The performance overlay in the top left corner of the picture (`perf_overlay` in settings.txt, the PC page's row, `SOTC_OVERLAY=fps|detailed`): how many pictures a second are shown, and in detail
+//! the 1 % low, the time from one to the next, the processor's and the graphics card's load and the delay from the controls. One number with all pictures in it, those between the game's frames too
+//! (the owner, 2026-12-28; until then these had a line of their own). General: whoever shows a picture says so, and copies the pixels made here into the window's image. The font is the port's own
+//! (5 x 7, drawn for it), so nothing of anyone's is in it.
 
 use parking_lot::Mutex;
+use sotc_config::settings::Overlay;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// 0: settings.txt's choice; 1 off, 2 on (the PC page's change while the game runs).
+/// 0: settings.txt's choice; else the PC page's change while the game runs, and one.
 static LIVE: AtomicU32 = AtomicU32::new(0);
 
-pub fn set(on: bool) {
-    LIVE.store(if on { 2 } else { 1 }, Relaxed);
+pub fn set(to: Overlay) {
+    LIVE.store(1 + Overlay::ALL.iter().position(|o| *o == to).unwrap_or(0) as u32, Relaxed);
 }
 
-pub fn on() -> bool {
+fn mode() -> Overlay {
+    static TOLD: std::sync::OnceLock<Overlay> = std::sync::OnceLock::new();
     match LIVE.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => std::env::var("SOTC_OVERLAY").map_or_else(|_| crate::config::settings().perf_overlay, |v| v == "1"),
+        0 => *TOLD.get_or_init(|| std::env::var("SOTC_OVERLAY").ok().and_then(|v| Overlay::parse(&v)).unwrap_or(crate::config::settings().perf_overlay)),
+        n => Overlay::ALL[(n as usize - 1).min(Overlay::ALL.len() - 1)],
     }
+}
+pub fn on() -> bool {
+    mode() != Overlay::Off
 }
 
 /// Glyphs, 5 wide and 7 high: each row's bits, the leftmost the highest of five.
@@ -107,37 +111,30 @@ pub fn draw(lines: &[String], scale: u32, order: [usize; 4]) -> (u32, u32, Vec<u
 }
 
 struct Stats {
-    /// Frames of the last two seconds: when each was shown and how long it took (ms).
-    frames: std::collections::VecDeque<(Instant, f32)>,
+    /// The pictures shown in the last two seconds: when each was, and how long after the one before it (ms).
+    shown: std::collections::VecDeque<(Instant, f32)>,
+    last: Option<Instant>,
     lines: Vec<String>,
     told: Instant,
     load: Instant,
     cpu_gpu: Option<(f64, f64)>,
-    /// Pictures shown that lie between two frames, in the last second.
-    between: std::collections::VecDeque<Instant>,
 }
 
 static STATS: Mutex<Option<Stats>> = Mutex::new(None);
 
-/// A frame was shown, `ms` after the one before.
-pub fn frame(ms: f32) {
+/// A picture went to the display: one of the game's frames, or one between two.
+pub fn shown() {
+    if !on() {
+        return;
+    }
     let now = Instant::now();
     let mut g = STATS.lock();
-    let s = g.get_or_insert_with(|| Stats { frames: Default::default(), lines: vec![], told: now - Duration::from_secs(1), load: now - Duration::from_secs(2), cpu_gpu: None, between: Default::default() });
-    s.frames.push_back((now, ms));
-    while s.frames.front().is_some_and(|f| now - f.0 > Duration::from_secs(2)) {
-        s.frames.pop_front();
+    let s = g.get_or_insert_with(|| Stats { shown: Default::default(), last: None, lines: vec![], told: now - Duration::from_secs(1), load: now - Duration::from_secs(2), cpu_gpu: None });
+    if let Some(l) = s.last.replace(now) {
+        s.shown.push_back((now, (now - l).as_secs_f32() * 1e3));
     }
-}
-
-/// A picture between two frames was shown.
-pub fn between() {
-    if let Some(s) = STATS.lock().as_mut() {
-        let now = Instant::now();
-        s.between.push_back(now);
-        while s.between.front().is_some_and(|t| now - *t > Duration::from_secs(1)) {
-            s.between.pop_front();
-        }
+    while s.shown.front().is_some_and(|f| now - f.0 > Duration::from_secs(2)) {
+        s.shown.pop_front();
     }
 }
 
@@ -150,25 +147,34 @@ pub fn lines() -> (Vec<String>, bool) {
         return (s.lines.clone(), false);
     }
     s.told = now;
+    // (Over the last half second, but at least so many pictures that a slow game's number stands still.)
+    let rate = |t: &mut dyn Iterator<Item = &(Instant, f32)>| {
+        let (mut n, mut ms) = (0, 0.0);
+        for f in t {
+            if n >= 8 && now - f.0 > Duration::from_millis(500) {
+                break;
+            }
+            (n, ms) = (n + 1, ms + f.1);
+        }
+        if ms > 0.0 { (n as f32 * 1e3 / ms).round() as u32 } else { 0 }
+    };
+    let fps = rate(&mut s.shown.iter().rev());
+    if mode() != Overlay::Detailed {
+        s.lines = vec![format!("{fps:>4} FPS")];
+        return (s.lines.clone(), true);
+    }
     if now - s.load >= Duration::from_secs(1) {
         s.load = now;
         s.cpu_gpu = crate::envmon::load();
     }
-    // Frames a second over the last half second; the 1 % low over two seconds (the frame time 99 % of frames are shorter
-    // than, as frames a second); the median frame time.
-    let half = s.frames.iter().filter(|f| now - f.0 <= Duration::from_millis(500)).count();
-    let mut t: Vec<f32> = s.frames.iter().map(|f| f.1).collect();
+    // The 1 % low over two seconds (99 % of the pictures come after a shorter time, said as a rate); the time from one to the next, the middle one.
+    let mut t: Vec<f32> = s.shown.iter().map(|f| f.1).collect();
     t.sort_by(f32::total_cmp);
     let q = |p: f32| t.get(((t.len().max(1) - 1) as f32 * p) as usize).copied().unwrap_or(0.0);
     let low = q(0.99);
-    let mut l = vec![format!("{:>4} FPS  1% LOW {:>4}", half * 2, if low > 0.0 { (1000.0 / low).round() as u32 } else { 0 }), format!("{:>5.2} MS", q(0.5))];
+    let mut l = vec![format!("{fps:>4} FPS  1% LOW {:>4}", if low > 0.0 { (1000.0 / low).round() as u32 } else { 0 }), format!("{:>5.2} MS", q(0.5))];
     if let Some((cpu, gpu)) = s.cpu_gpu {
         l[1] += &format!("  CPU {:>3.0}%  GPU {:>3.0}%", cpu, gpu);
-    }
-    // (With pictures between them: how many are shown in all.)
-    let more = s.between.iter().filter(|t| now - **t <= Duration::from_millis(500)).count();
-    if more > 0 {
-        l.push(format!("{:>4} SHOWN WITH IN-BETWEEN", (half + more) * 2));
     }
     // (From when the game reads the controls to the card being done with the frame.)
     if let Some(ms) = crate::native::latency::recent() {

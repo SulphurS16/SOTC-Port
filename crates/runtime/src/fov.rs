@@ -1,5 +1,5 @@
-//! The field of view (settings.txt `field_of_view`, percent of the game's; the
-//! PC menu's slider, live). Each frame the title copies the active camera's
+//! The field of view (settings.txt `field_of_view`, in degrees from side to side
+//! on a 16:9 screen; the PC menu's row, live). Each frame the title copies the active camera's
 //! vertical field of view (radians) into its render view (eboot 0x1c7007:
 //! `mov eax,[rax]` .. `mov [r14+0D88h],eax`), which its projection (tanf at
 //! 0x1580cc) and its culling and level-of-detail jobs (0xcf596, 0xd9b10) all
@@ -25,9 +25,15 @@ const PROJ_SITES: [(u64, &[u8]); 2] = [
     (0xa7028, &[0xc5, 0xfa, 0x11, 0x85, 0xa8, 0xfe, 0xff, 0xff]),
 ];
 
-pub fn set(percent: u32) {
-    let f = percent.clamp(sotc_config::settings::FOV_MIN, sotc_config::settings::FOV_MAX) as f32 / 100.0;
-    FOV[0].store(f.to_bits(), Ordering::Relaxed);
+/// (All of the game's own angles go along by the same factor: when aiming, in cutscenes.)
+pub fn set(degrees: u32) {
+    FOV[0].store(sotc_config::settings::fov_factor(degrees).to_bits(), Ordering::Relaxed);
+}
+/// What the game's own camera has now, in degrees from side to side on a 16:9 screen, and what is made of it.
+pub fn seen() -> (f32, f32) {
+    let [by, upright] = FOV.each_ref().map(|x| f32::from_bits(x.load(Ordering::Relaxed)));
+    let across = |v: f32| 2.0 * ((v / 2.0).tan() * 16.0 / 9.0).atan().to_degrees();
+    (across(upright / by), across(upright))
 }
 
 /// At load (title_patches::apply).
@@ -64,5 +70,5 @@ pub fn install(p: &mut crate::patch::Patcher) {
             crate::warn!("field of view: projection site +{site:#x} not hooked ({e})");
         }
     }
-    crate::info!("field of view: {}% of the game's (the render view's copy and the projections' scaled)", crate::config::settings().field_of_view);
+    crate::info!("field of view: {} degrees (the render view's copy and the projections' scaled)", crate::config::settings().field_of_view);
 }

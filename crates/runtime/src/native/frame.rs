@@ -308,9 +308,10 @@ pub fn wait_frame(label: u64, want: u64) {
 /// starts the schedule anew rather than letting the next ones crowd in.
 fn pace() {
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
-    // (With pictures between the engine's frames the limit is theirs together, and each has its time on the display.)
+    // (With pictures between the engine's frames the limit is theirs together. Where V-Sync holds them each has its time on the display as well, whatever the limit; without it nothing but the limit
+    // holds them. Until 2026-12-28 the display's rate always did: without any limit, too, all that was shown was held to it.)
     let share = super::between::share();
-    let least = super::room::least_apart(share as usize - 1, display()).as_secs_f64();
+    let least = super::room::least_apart(share as usize - 1, display().filter(|_| super::latency::waits_for_display())).as_secs_f64();
     // (Under V-Sync the display's step paces the frames: `latency::paced`.)
     let every = limit().filter(|_| share > 1 || !super::latency::paced()).map_or(0.0, |rate| share as f64 / rate).max(least);
     if every <= 0.0 || super::hold::loading() {
@@ -410,6 +411,15 @@ pub fn limit() -> Option<f64> {
     }
 }
 
+/// Pictures a second at most that anything holds them to, the engine's and those between them together: the limit, and the display's rate with V-Sync. None: nothing does.
+pub fn held() -> Option<f64> {
+    let display = display().filter(|_| super::latency::waits_for_display());
+    match (limit(), display) {
+        (Some(l), Some(d)) => Some(l.min(d)),
+        (l, d) => l.or(d),
+    }
+}
+
 /// Sleeps until shortly before `t` (the system's timer is coarse), then waits the rest out on the processor.
 pub(super) fn wait_until(t: Instant) {
     let spin = Duration::from_micros(1500);
@@ -488,7 +498,6 @@ fn count(shown: Duration) {
     s.frames.push((now - s.last).as_secs_f32() * 1e3);
     times((now - s.last).as_secs_f32() * 1e3);
     super::hitches::frame((now - s.last).as_secs_f32() * 1e3);
-    crate::overlay::frame((now - s.last).as_secs_f32() * 1e3);
     super::pool::tend((now - s.last).as_secs_f32() * 1e3);
     super::heat::tend();
     s.last = now;

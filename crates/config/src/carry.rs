@@ -30,13 +30,15 @@ const PROGRAMS: [&str; 2] = ["sotc-launcher", "sotc"];
 /// the game was seen to need, and what the graphics driver compiled (`nvcache`: what
 /// a new version asks of it unchanged is there; it goes by the program's file name,
 /// not its folder): a new version prepares the rest anew.
-const ITEMS: [(&str, &str, bool); 11] = [
+const ITEMS: [(&str, &str, bool); 12] = [
     ("settings.txt", "settings", true),
     ("input.txt", "keys", true),
     ("saves", "saves with their achievements", true),
     ("save-backups", "backups of saves", true),
     ("screenshots", "pictures", true),
     ("trophies", "the achievements' names", false),
+    // (NVIDIA's file for DLSS, which the player fetched.)
+    ("upscalers", "", false),
     ("native-pipelines.txt", "", false),
     ("native-computes.txt", "", false),
     ("native-images.txt", "", false),
@@ -77,7 +79,7 @@ pub struct Taken {
 impl Taken {
     /// What the player is told.
     pub fn said(&self) -> String {
-        if self.whole { format!("Settings and saves came along from {}.", self.from.display()) } else { format!("Settings and saves didn't all come along. {}", self.why) }
+        if self.whole { format!("Settings and saves were carried over from {}.", self.from.display()) } else { format!("Some settings or saves weren't carried over. {}", self.why) }
     }
 }
 

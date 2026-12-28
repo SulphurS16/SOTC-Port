@@ -68,24 +68,13 @@ fn playgo_chunk_count() -> u32 {
     n
 }
 
-/// The console language (LANG): settings.txt `language` (SOTC_LANGUAGE for a
-/// run), as its system code.
+/// The console language (LANG): the one the player set, or the PC's (`regions::wanted`), as its system code.
 pub fn system_language() -> i32 {
     static LANG: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *LANG.get_or_init(|| {
-        use sotc_config::settings::Language;
-        let mut l = crate::config::settings().language;
-        if let Ok(v) = std::env::var("SOTC_LANGUAGE") {
-            match Language::ALL.iter().find(|x| x.key() == v.to_ascii_lowercase()) {
-                Some(&x) => l = x,
-                None => crate::warn!("SOTC_LANGUAGE={v}: not a language key (english, spanish, french, portuguese, german, japanese, ...)"),
-            }
-        }
-        // (This title keeps every language in its pak archives, no
-        // per-language archive to choose a variant by: the setting's system
-        // language code.)
-        let n = l.system_code();
-        crate::info!("system language: {} (code {n})", l.key());
+        let l = crate::regions::wanted();
+        let n = l.system;
+        crate::info!("system language: {} (code {n})", l.code);
         n
     })
 }

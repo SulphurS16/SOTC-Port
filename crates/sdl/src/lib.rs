@@ -63,6 +63,7 @@ functions! {
     DestroySurface(P);
     OpenURL(S) -> bool;
     GetWindowProperties(P) -> u32;
+    GetDisplayProperties(u32) -> u32;
     GetWindowFlags(P) -> u64;
     GetWindowSize(P, *mut c_int, *mut c_int) -> bool;
     GetWindowSizeInPixels(P, *mut c_int, *mut c_int) -> bool;

@@ -1,6 +1,6 @@
-//! `sotc --prepare`: all shader programs of the game are compiled for this PC's card before it is played, and kept on the disk. The launcher asks for it as soon as the game's files are right, says
-//! how far it is, and starts the game when it is done. (After another port, `ifl --prepare`: a new player never waits for one in play, from the first logo on. In the game the loading
-//! screen still waits for those play is known to need, `hold`, should somebody not want to wait.)
+//! `sotc --prepare`: all shader programs of the game are compiled for this PC's card before it is played, and kept on the disk. The launcher asks for it once the player presses Prepare Shaders, never by
+//! itself (the owner, 2026-12-28), and says how far it is. (After another port, `ifl --prepare`: a new player never waits for one in play, from the first logo on. In the game the loading
+//! screen still waits for those play is known to need, `hold`, should somebody not want to wait.) `sotc --prepared` says `ready` if all of that is there, and makes nothing.
 //!
 //! The game itself is started for that, without a window, silent, slow and with a folder of its own for saves: its engine loads all its programs from the player's files in the first ten
 //! seconds. On the standard output stand `<done> <of>`, a line whenever that changes, and at the end `ready`. First come those the lists name, then the half nobody was ever seen to use: an effect no
@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 pub static ON: AtomicBool = AtomicBool::new(false);
+/// Only whether everything is there is asked (`--prepared`): `start` answers with one of the two below.
+pub static LOOKS: AtomicBool = AtomicBool::new(false);
 /// The player started the game past the launcher, which is there: where this card isn't prepared yet, `start` says so instead of going on.
 pub static ASKS: AtomicBool = AtomicBool::new(false);
 /// The engine has loaded all it has to: its own frames, which nobody sees, only take time from now on.

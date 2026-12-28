@@ -11,6 +11,7 @@ pub mod exit;
 pub mod files;
 pub mod game;
 pub mod kv;
+pub mod languages;
 pub mod paths;
 pub mod places;
 pub mod presets;

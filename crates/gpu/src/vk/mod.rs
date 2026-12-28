@@ -189,6 +189,8 @@ pub(crate) enum Garbage {
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
     Tree(vk::AccelerationStructureKHR),
     Swapchain(vk::SwapchainKHR, Vec<vk::Semaphore>),
+    /// What frees itself as it is dropped (another maker's library's).
+    Other(Box<dyn std::any::Any + Send>),
 }
 
 /// A structure with one switch, for extensions newer than the bindings.
@@ -1046,6 +1048,11 @@ impl Gpu {
         self.garbage.put(g, self.submitted.load(Acquire) + REST);
     }
 
+    /// Something that frees what it has on the device by itself as it is dropped (another maker's library): it is once nothing recorded so far names it and the device is through with it.
+    pub fn let_go<T: Send + 'static>(&self, x: T) {
+        self.retire(Garbage::Other(Box::new(x)));
+    }
+
     /// Submissions from now on belong to the frame presented with this number (Reflex; 0 for none).
     pub fn set_frame(&self, id: u64) {
         self.frame.store(id, Relaxed);
@@ -1124,6 +1131,7 @@ impl Gpu {
                             self.dev.destroy_semaphore(s, None);
                         }
                     }
+                    Garbage::Other(x) => drop(x),
                 }
             }
         }

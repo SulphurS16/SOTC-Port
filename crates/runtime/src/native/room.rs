@@ -103,6 +103,12 @@ fn room(now: usize, own: f64, work: (f64, f64), limit: f64, most: usize) -> usiz
     (1..=most).take_while(|n| right(*n)).last().unwrap_or(0)
 }
 
+/// How many a number of the player's own choice may bring. What holds the frames, a limit or the display with V-Sync (`held`, pictures a second), holds all pictures together, and the game is to keep
+/// thirty frames a second of its own under it: with four times as many at 60 it had fifteen, and moved and answered like that. (The owner, 2026-12-28; the rule is their another port's.)
+pub fn allowed(held: Option<f64>, most: usize) -> usize {
+    held.map_or(most, |l| ((l / 29.5) as usize).saturating_sub(1).min(most))
+}
+
 /// The least time from one of the engine's frames to the next with `n` pictures behind each: so long that the display can show them all.
 pub fn least_apart(n: usize, display: Option<f64>) -> Duration {
     match (n, display) {
@@ -160,6 +166,14 @@ mod tests {
         assert_eq!(settles(1, 12.4, (4.0, 3.5), 165.0), (1, 0));
         // Beside other ports: 34 ms of the engine, 16.4 of the card for a frame and 16.3 for one between.
         assert_eq!(settles(0, 34.0, (16.4, 16.3), 165.0).0, 1);
+    }
+
+    #[test]
+    fn thirty_of_its_own_under_any_limit() {
+        let l = |held: f64| allowed(Some(held), 3);
+        assert_eq!([30.0, 50.0, 59.94, 60.0, 90.0, 120.0, 144.0, 165.0, 1000.0].map(l), [0, 0, 1, 1, 2, 3, 3, 3, 3]);
+        assert!([60.0, 90.0, 100.0, 120.0, 165.0].iter().all(|h| h / (l(*h) + 1) as f64 >= 29.9));
+        assert_eq!(allowed(None, 3), 3);
     }
 
     #[test]

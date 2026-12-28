@@ -119,6 +119,8 @@ pub struct Ui<'a> {
     over: Option<(Rect, Vec<String>, usize, usize)>,
     /// What the control under the pointer, or the keys, is for.
     pub hint: Option<String>,
+    /// What is drawn from here on does nothing now, and why: greyed out.
+    pub off: Option<String>,
     /// Nothing on the page answers (something lies over it).
     pub deaf: bool,
 }
@@ -141,7 +143,7 @@ impl<'a> Ui<'a> {
             stay.keys = false;
         }
         let clip = [0.0, 0.0, paper.w as f32 / k, paper.h as f32 / k];
-        let mut u = Ui { paper, words, k, input, stay, places: Vec::new(), clip, over: None, hint: None, deaf: false };
+        let mut u = Ui { paper, words, k, input, stay, places: Vec::new(), clip, over: None, hint: None, off: None, deaf: false };
         u.fill(clip, BACK);
         u
     }
@@ -223,16 +225,20 @@ impl<'a> Ui<'a> {
         let mut y = y;
         for part in t.lines() {
             let mut line = String::new();
-            // (Broken between words, or between signs where a language has no blanks.)
-            for word in part.split_inclusive(|c: char| c == ' ' || c == '/' || c == '\\' || c as u32 >= 0x2E80) {
-                if !line.is_empty() && self.width(&format!("{line}{}", word.trim_end())) > wide {
-                    self.label((x, y, wide + 4.0, 16.0), line.trim_end(), c);
-                    line.clear();
-                    y += 16.0;
+            // (Broken between words, between signs where a language has no blanks, and within the paths of files.)
+            for (blank, word) in sotc_config::words::pieces(part) {
+                for (i, word) in word.split_inclusive(['/', '\\']).enumerate() {
+                    let longer = format!("{line}{}{word}", if blank && i == 0 && !line.is_empty() { " " } else { "" });
+                    if !line.is_empty() && self.width(&longer) > wide {
+                        self.label((x, y, wide + 4.0, 16.0), &line, c);
+                        line = word.to_string();
+                        y += 16.0;
+                    } else {
+                        line = longer;
+                    }
                 }
-                line.push_str(word);
             }
-            self.label((x, y, wide + 4.0, 16.0), line.trim_end(), c);
+            self.label((x, y, wide + 4.0, 16.0), &line, c);
             y += 16.0;
         }
         y
@@ -303,17 +309,36 @@ impl<'a> Ui<'a> {
     pub fn check(&mut self, id: Id, r: Place, t: &str, on: bool, help: &str) -> Option<bool> {
         // (As wide as its words: what lies beside them isn't it.)
         let r = at((r.0, r.1, (17.0 + self.width(t) + 4.0).min(r.2), r.3));
+        if self.dead(r) {
+            self.tick(r[0], (r[1] + r[3]) / 2.0, on, false, true);
+            self.text([r[0] + 17.0, r[1], r[2] + 2.0, r[3]], t, Side::Left, OFF, false);
+            return None;
+        }
         let (lit, pressed) = self.place(id, r, help);
         let turned = pressed || self.focused(id) && matches!(self.input.key, Some(Key::Left | Key::Right));
-        self.tick(r[0], (r[1] + r[3]) / 2.0, on, lit);
+        self.tick(r[0], (r[1] + r[3]) / 2.0, on, lit, false);
         self.text([r[0] + 17.0, r[1], r[2] + 2.0, r[3]], t, Side::Left, TEXT, false);
         self.mark(id, r);
         turned.then_some(!on)
     }
-    fn tick(&mut self, x: f32, mid: f32, on: bool, lit: bool) {
+    /// Whether what lies there does nothing now (`off`); why is said while the pointer is over it.
+    fn dead(&mut self, r: Rect) -> bool {
+        let Some(why) = self.off.clone() else { return false };
+        if !self.deaf && !self.stay.keys && self.over(r) {
+            self.hint = Some(why);
+        }
+        true
+    }
+    fn tick(&mut self, x: f32, mid: f32, on: bool, lit: bool, dead: bool) {
         let y = (mid - 6.5).round();
         let b = [x, y, x + 13.0, y + 13.0];
-        if on {
+        if dead {
+            self.round(b, 3.0, hex(0xF6F6F6), hex(0xC4C4C4), hex(0xC4C4C4));
+            if on {
+                self.line((x + 3.2, y + 6.6), (x + 5.4, y + 8.8), 1.1, hex(0xA8A8A8));
+                self.line((x + 5.4, y + 8.8), (x + 9.8, y + 4.4), 1.1, hex(0xA8A8A8));
+            }
+        } else if on {
             let c = if lit { hex(0x196EBF) } else { BLUE };
             self.round(b, 3.0, c, c, c);
             self.line((x + 3.2, y + 6.6), (x + 5.4, y + 8.8), 1.1, WHITE);
@@ -326,9 +351,10 @@ impl<'a> Ui<'a> {
     pub fn combo(&mut self, id: Id, r: Place, values: &[String], now: usize, help: &str) -> Option<usize> {
         // (As high as its words want, whatever its place.)
         let r = at((r.0, r.1, r.2, 23.0));
-        let works = values.len() > 1;
+        let dead = self.dead(r);
+        let works = values.len() > 1 && !dead;
         let (lit, pressed) = if works { self.place(id, r, help) } else { (self.over(r), false) };
-        if !works && lit && !help.is_empty() {
+        if !works && !dead && lit && !help.is_empty() {
             self.hint = Some(help.to_string());
         }
         let (inside, edge, low) = if !works { (0xFAFAFA, 0xEAEAEA, 0xEAEAEA) } else if lit { (0xE0EEF9, 0x0078D4, 0x0078D4) } else { (0xFDFDFD, 0xD2D2D2, 0xBCBCBC) };
@@ -559,7 +585,7 @@ impl<'a> Ui<'a> {
                 x += w;
             }
             if let Some(t) = ticks {
-                self.tick(body[0] + 5.0, y + ROW / 2.0, t[i], over);
+                self.tick(body[0] + 5.0, y + ROW / 2.0, t[i], over, false);
             }
         }
         self.clip = clip;

@@ -307,7 +307,7 @@ fn show(w: &mut Window, f: Free) {
         super::watching::shown(f.number);
     }
     match w.chain.present(f.next) {
-        Ok(true) => {}
+        Ok(true) => crate::overlay::shown(),
         Ok(false) => crate::window::resized("the driver takes none for it any more"),
         Err(e) => crate::error!("native: {e}"),
     }
@@ -426,9 +426,9 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     if crate::overlay::on() {
         overlay(&mut c, to, chain.height);
     }
-    let told = Some(PREPARING.load(Relaxed)).filter(|p| *p <= 100);
-    if let Some(p) = told.or_else(super::hold::progress) {
-        preparing(&mut c, to, chain.height, p);
+    let told = Some(PREPARING.load(Relaxed)).filter(|p| *p <= 100).or_else(super::hold::progress).map(|p| (p, false));
+    if let Some((p, fetched)) = told.or_else(|| crate::pcmenu::fetch::progress().map(|p| (p, true))) {
+        preparing(&mut c, to, chain.height, p, fetched);
     }
     // (`native window NAME`: the window's image as shown, for tests.)
     let mut from = Access::CopyTo;
@@ -579,7 +579,6 @@ impl Times {
         }
         if !engines {
             q.shown[late as usize] += 1;
-            crate::overlay::between();
         }
         if let Some(l) = q.last.replace(shown) {
             if q.gaps.len() < 4096 {
@@ -856,30 +855,32 @@ fn overlay(c: &mut Commands, to: &Image, height: u32) {
     static RING: Mutex<Option<Ring>> = Mutex::new(None);
     let (lines, new) = crate::overlay::lines();
     if !write(&RING, c, to, height, &lines, new, false) {
-        crate::overlay::set(false);
+        crate::overlay::set(sotc_config::settings::Overlay::Off);
     }
 }
 
 /// (`native preparing PERCENT`: the first start's note as it looks then, for tests; anything else: none.)
 pub static PREPARING: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// How far a first start's preparation is (`hold::progress`), at the bottom of the loading screen.
-fn preparing(c: &mut Commands, to: &Image, height: u32, percent: u32) {
+/// How far a first start's preparation is (`hold::progress`), at the bottom of the loading screen; or how much of NVIDIA's file for DLSS is `fetched`.
+fn preparing(c: &mut Commands, to: &Image, height: u32, percent: u32, fetched: bool) {
     static RING: Mutex<Option<Ring>> = Mutex::new(None);
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    let new = LAST.swap(percent as u64, Relaxed) != percent as u64;
+    let is = percent as u64 | (fetched as u64) << 32;
+    let new = LAST.swap(is, Relaxed) != is;
     // (In the game's letters; in the port's own small ones until the game has its font.)
     let bgra = to.desc.format == gnm::gpu::Format::BGRA8;
     let draw = || {
         use sotc_config::words::t;
-        match crate::ask::waiting(&t(&format!("Preparing for your graphics card, {percent} %")), percent as f32 / 100.0, &t("This is needed once after an update."), height as f32 / 1080.0) {
+        let what = if fetched { format!("Downloading DLSS, {percent} %") } else { format!("Preparing shaders, {percent} %") };
+        match crate::ask::waiting(&t(&what), percent as f32 / 100.0, "", height as f32 / 1080.0) {
             Some(([w, h], mut px)) => {
                 if bgra {
                     px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
                 }
                 (w, h, px)
             }
-            None => crate::overlay::draw(&[format!("PREPARING THE GAME {percent:>3}%")], (height / 450).max(1), order(to.desc.format)),
+            None => crate::overlay::draw(&[format!("{} {percent:>3}%", if fetched { "DOWNLOADING DLSS" } else { "PREPARING SHADERS" })], (height / 450).max(1), order(to.desc.format)),
         }
     };
     laid(&RING, c, to, height, 4 << 20, draw, new, true);

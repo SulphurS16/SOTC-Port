@@ -22,16 +22,19 @@ pub enum For {
 pub enum Told {
     Picked(For, Option<PathBuf>),
     /// The game's folder was looked at, or read whole.
-    Checked { dir: PathBuf, parts: Vec<Part>, whole: bool, add_ons: Vec<&'static str> },
+    Checked { dir: PathBuf, parts: Vec<Part>, whole: bool, add_ons: Vec<&'static str>, languages: Vec<&'static str> },
     /// How far that is, 0 to 1.
     Reading(f32),
     /// What suits this PC: settings, and a line about it for the file.
     Measured(Option<(Vec<(String, String)>, String)>),
     /// What this PC offers, as the game says it.
     ThisPc(String),
-    /// So much of what the graphics driver has to make is there (0 to 1), and: all of it, or as much as there will be. (Which time it was asked for: an earlier one says nothing any more.)
+    /// Whether the shaders are prepared for the graphics card, or with which code the game's program ended instead of saying so.
+    There(Result<bool, u32>),
+    /// So much of what the graphics driver has to make is there (0 to 1), and: all of it (0), or with which code that ended before. (Which time it was asked for: an earlier one says nothing any
+    /// more.)
     Preparing(u32, f32),
-    Prepared(u32),
+    Prepared(u32, u32),
     /// The game was started; it has ended, with this code; it couldn't even be started.
     Started,
     Ended(u32),
@@ -62,6 +65,8 @@ struct Preparer {
     program: Child,
     open: Option<ChildStdin>,
 }
+/// So often the preparing is begun again where it ends before it is through.
+const TRIES: u32 = 8;
 /// How long it may take to end by itself. (Killed at once, the graphics driver would be cut off while it compiles, and what it was at would count as what crashed it.)
 const PATIENCE: Duration = Duration::from_secs(5);
 #[derive(Default)]
@@ -168,8 +173,8 @@ impl Work {
             };
             let parts = if whole { game::check(&dir, Some(&told)) } else { game::look(&dir, &told) };
             let whole = whole && !stop.load(Relaxed);
-            let add_ons = game::add_ons(&dir);
-            t.tell(Told::Checked { dir, parts, whole, add_ons });
+            let (add_ons, languages) = (game::add_ons(&dir), game::languages(&dir));
+            t.tell(Told::Checked { dir, parts, whole, add_ons, languages });
         });
     }
     /// Reading the game whole ends.
@@ -198,15 +203,29 @@ impl Work {
             }
         });
     }
-    /// Has the game's program get everything ready for this graphics card (`sotc --prepare`), instead of what it may be at already; which time that is. With everything there it says so in a
-    /// moment. Then it goes on with what play was never seen to need, and is left at that until the game begins or the launcher ends. (One that can't, or ends before it says so, counts as done:
-    /// the game itself tells what is wrong.)
+    /// Asks the game's program whether everything is ready for this graphics card (`sotc --prepared`). It makes nothing.
+    pub fn is_prepared(&self, program: &Path) {
+        if self.idle() {
+            return self.tell.tell(Told::There(Ok(true)));
+        }
+        let mut c = game(program, &["--prepared"]);
+        c.stdout(Stdio::piped());
+        self.on(move |t| {
+            t.tell(Told::There(match c.output() {
+                Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "ready")),
+                r => Err(r.ok().and_then(|o| o.status.code()).map_or(sotc_config::exit::CRASH, |c| c as u32)),
+            }))
+        });
+    }
+    /// Has the game's program get everything ready for this graphics card (`sotc --prepare`), instead of what it may be at already; which time that is. Only the player asks for it, by a button (the
+    /// owner, 2026-12-28). With everything there it says so in a moment. Where it crashes, or the driver does under it, it is begun again: what was made by then is kept, and the program the driver
+    /// crashed over is left out the next time.
     pub fn prepare(&self, program: &Path) -> u32 {
         let l = self.prepares.clone();
         let turn = l.turns.fetch_add(1, Relaxed) + 1;
         l.wanted.store(turn, Relaxed);
         if self.idle() {
-            self.tell.tell(Told::Prepared(turn));
+            self.tell.tell(Told::Prepared(turn, 0));
             return turn;
         }
         let mut c = game(program, &["--prepare"]);
@@ -223,7 +242,7 @@ impl Work {
                 for l in out.into_iter().flat_map(|o| std::io::BufReader::new(o).lines()).map_while(Result::ok) {
                     if l.trim() == "ready" {
                         told = true;
-                        t.tell(Told::Prepared(turn));
+                        t.tell(Told::Prepared(turn, 0));
                     } else if let Some((n, of)) = l.split_once(' ').and_then(|(n, of)| Some((n.parse::<f32>().ok()?, of.trim().parse::<f32>().ok()?))) {
                         t.tell(Told::Preparing(turn, n / of.max(1.0)));
                     }
@@ -234,7 +253,10 @@ impl Work {
                     // (Another launcher has one at it, whose work is kept for all, or the game was started past this one: it looks again after that.)
                     Some(sotc_config::exit::RUNNING) if !told => std::thread::sleep(Duration::from_secs(if tries < 10 { 1 } else { 15 })),
                     _ if told => return,
-                    _ => return t.tell(Told::Prepared(turn)),
+                    // (Something is wrong that trying again doesn't mend.)
+                    Some(c @ (sotc_config::exit::NO_GAME..=sotc_config::exit::OTHER_PROGRAM)) => return t.tell(Told::Prepared(turn, c)),
+                    Some(_) if can && tries < TRIES => {}
+                    c => return t.tell(Told::Prepared(turn, c.unwrap_or(sotc_config::exit::START))),
                 }
             }
         });
@@ -243,6 +265,12 @@ impl Work {
     /// Ends that, if it goes on.
     pub fn leave(&self) {
         self.prepares.leave();
+    }
+    /// The same without waiting for its end: the player has pressed Stop.
+    pub fn stop_preparing(&self) {
+        let prepares = self.prepares.clone();
+        prepares.wanted.store(0, Relaxed);
+        self.on(move |_| prepares.leave());
     }
     /// A test that doesn't want the game itself.
     fn idle(&self) -> bool {
@@ -293,7 +321,7 @@ impl Work {
             t.tell(Told::Installed(update::install(&root, &names, &o)));
         });
     }
-    /// Fetches NVIDIA's file.
+    /// Fetches NVIDIA's file into that folder.
     pub fn dlss(&self, dir: PathBuf) {
         self.on(move |t| {
             let r = crate::dlss::fetch(&dir, |f| t.tell(Told::Far(f)));

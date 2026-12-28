@@ -50,7 +50,7 @@ pub fn answers(b: &mut Box_, text: String, question: bool) {
     let word = |k: &str, else_: &str| crate::pcmenu::hooks::game_text(k).unwrap_or_else(|| else_.into());
     let row = |t: String| Row { title: t, ..Row::default() };
     b.text = text;
-    b.rows = if question { vec![row(word("UI_CONFIRM_YES", "Yes")), row(word("UI_CONFIRM_NO", "No"))] } else { vec![row(word("TCR_CONTROLLER_DISCONNECT_BUTTON", "OK"))] };
+    b.rows = if question { vec![row(word("UI_CONFIRM_YES", &sotc_config::words::t("Yes"))), row(word("UI_CONFIRM_NO", &sotc_config::words::t("No")))] } else { vec![row(word("TCR_CONTROLLER_DISCONNECT_BUTTON", "OK"))] };
     b.back = question;
 }
 

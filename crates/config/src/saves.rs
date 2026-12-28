@@ -154,7 +154,7 @@ pub fn put(src: &Path, dst: &Path) -> io::Result<()> {
 pub fn back_up(saves: &Path, backups_dir: &Path, stamp: &str) -> io::Result<PathBuf> {
     let l = list(&own(saves));
     if l.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "There are no saves yet."));
+        return Err(io::Error::new(io::ErrorKind::NotFound, "There are no saves."));
     }
     let to = free(backups_dir, &format!("{stamp}-by-hand"));
     for s in &l {
@@ -220,7 +220,7 @@ pub fn find(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
         // (A whole disk was chosen: that far and no further.)
         looked += 1;
         if looked > 5000 {
-            notes.push("There are too many folders in there. Choose one nearer to the saves.".into());
+            notes.push("There are too many folders in there. Choose one closer to the saves.".into());
             break;
         }
         if let Some(n) = name_of(&d) {
@@ -230,12 +230,12 @@ pub fn find(src: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
             continue;
         }
         if d.join(FILE).is_file() {
-            notes.push(format!("{} holds a save of another game.", short(&d)));
+            notes.push(format!("This is {}. The port needs Shadow of the Colossus.", short(&d)));
         }
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with("sdimg_") {
-                notes.push(format!("{} is still encrypted. The port needs decrypted saves.", short(&e.path())));
+                notes.push(format!("{} is still encrypted. The port needs decrypted files.", short(&e.path())));
             } else if depth < 5 && e.file_type().is_ok_and(|t| t.is_dir()) && name != "sce_sys" && name != ".backup" && name != "pending-import" {
                 dirs.push((e.path(), depth + 1));
             }

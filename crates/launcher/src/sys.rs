@@ -13,7 +13,7 @@ impl Where {
         match (self, std::env::consts::OS) {
             (Where::Desktop, "windows") => Some("Desktop Shortcut"),
             (Where::Menu, "windows") => Some("Start Menu Shortcut"),
-            (Where::Menu, "linux") => Some("Menu Entry"),
+            (Where::Menu, "linux") => Some("App Menu Shortcut"),
             _ => None,
         }
     }
@@ -83,36 +83,12 @@ pub fn behind(_window: usize) {
 fn wanted() -> Vec<(String, String)> {
     sdl::get().map(|s| s.languages()).unwrap_or_default()
 }
-/// The launcher's own language, by the name of the game's text file.
+/// The system's language, by the name of the game's text file. (`SOTC_LAUNCHER_SYSTEM`: another one, for tests.)
 pub fn language() -> &'static str {
-    wanted().first().map_or("en", |(l, c)| sotc_config::words::of_system(l, c))
-}
-/// The game's language for the one the system is set to, by settings.txt's names; None: one the game doesn't have there.
-pub fn games_language() -> Option<&'static str> {
-    wanted().iter().find_map(|(l, c)| {
-        Some(match sotc_config::words::of_system(l, c) {
-            "en" if l != "en" => return None,
-            "en" => "english",
-            "es" | "es-419" => "spanish",
-            "fr" => "french",
-            "pt" | "pt-br" => "portuguese",
-            "de" => "german",
-            "it" => "italian",
-            "nl" => "dutch",
-            "ru" => "russian",
-            "pl" => "polish",
-            "fi" => "finnish",
-            "sv" => "swedish",
-            "da" => "danish",
-            "no" => "norwegian",
-            "tr" => "turkish",
-            "ar" => "arabic",
-            "ja" => "japanese",
-            "ko" => "korean",
-            "zh" => "chinese-traditional",
-            "zh-mo" => "chinese-simplified",
-            _ => return None,
-        })
+    static OWN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| match std::env::var("SOTC_LAUNCHER_SYSTEM") {
+        Ok(l) => sotc_config::languages::of(&l).map_or("en", |l| l.code),
+        _ => wanted().first().map_or("en", |(l, c)| sotc_config::words::of_system(l, c)),
     })
 }
 

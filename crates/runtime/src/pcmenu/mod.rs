@@ -4,11 +4,12 @@
 //! title's Settings machinery extended to the port's options (`hooks`).
 //! `SOTC_PCMENU=0` leaves the title's files and code as they are.
 //!
-//! The rows are the port's settings as `sotc_config::table` has them, for the launcher too: their names, help, values and pages, in the words and the order of
-//! another port. Each text goes into the title's string tables under a key of the menu's own, in the table's language (`sotc_config::words`);
-//! On and Off are the title's own. A change is saved at once and applied where the port can (the game's effects through its console, the display mode through
-//! the window); the rest at the next start, as the row's help says.
+//! The rows are the port's settings as `sotc_config::table` has them, for the launcher too: their names, help, values and pages, those of another port
+//! port. Each text goes into the title's string tables under a key of the menu's own, in the table's language (`sotc_config::words`); On and Off are the title's
+//! own. A change is saved at once and applied while the game runs. A row that does nothing as things are is grey, can't be changed, and its help says why
+//! (`table::idle`): its texts are looked up under other keys then (`REDIRECTS`), where they stand in grey.
 
+pub mod fetch;
 pub mod fonts;
 pub mod hooks;
 pub mod oodle;
@@ -71,6 +72,8 @@ pub struct Row {
     pub tooltip: Option<String>,
     pub kind: Kind,
     pub store: Store,
+    /// The keys of its label and its values in grey, for one that may do nothing.
+    pub grey: Option<(String, Vec<String>)>,
 }
 
 pub struct Page {
@@ -96,6 +99,8 @@ pub struct Menu {
     /// How many trophies there are: how many are earned is said under
     /// `EARNED` + `_<number>` for each number.
     trophies: usize,
+    /// What this PC offers, as the rows have it.
+    here: Mutex<table::Here>,
 }
 
 /// The key of the text on the trophies' entry: "3 of 38 trophies earned."
@@ -105,33 +110,57 @@ const EARNED: &str = "PC_T_TROPHIES";
 /// (`hooks`: its entry compares the key hash with each pair's first and
 /// takes the second): how many trophies are earned; a hidden trophy's label
 /// and tooltip, the hidden text's key while hidden, its shown text's once
-/// unlocked or with `hidden_trophies = show`. [count, (from, to)...]; the
-/// count is set once, after the pairs.
+/// unlocked or with `hidden_trophies = show`; the label and help of a row that
+/// does nothing now. [count, (from, to)...].
 pub static REDIRECTS: [std::sync::atomic::AtomicU32; 1 + 2 * MAX_REDIRECTS] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 + 2 * MAX_REDIRECTS];
 pub const MAX_REDIRECTS: usize = 128;
 
 /// `hidden_trophies` as the menu last set it.
 static SHOW_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// How many are earned, and the hidden rows' texts, for the trophies unlocked
-/// now and the setting: after an unlock, a change of the setting, and once at
-/// the start.
-pub fn trophies_changed() {
+/// What stands in front of a text's grey twin in the menu's strings, for `said`; how the title's own texts have a colour in them (light, not what a screen is told: 60 is a middle grey, as its own
+/// hints that do nothing).
+const IN_GREY: char = '\u{1}';
+const GREY: &str = "#c60:60:60:255:1#";
+/// The key of a reason's text.
+fn reason_key(why: &str) -> String {
+    format!("PC_I_{:08X}", bpdata::ctxt::fnv1a(why))
+}
+
+/// How many are earned, the hidden rows' texts and those of the rows that do nothing now, for the trophies unlocked and the settings as they are: after an unlock, a
+/// change of a setting, as a page opens, and once at the start.
+pub fn texts_changed() {
     use std::sync::atomic::Ordering;
     let Some(m) = menu() else { return };
     let unlocked = crate::hle::libs::online::trophies_unlocked();
     let show = SHOW_HIDDEN.load(Ordering::Relaxed);
     let mut l = vec![(EARNED.to_string(), format!("{EARNED}_{}", earned(&unlocked, m.trophies)))];
+    for r in &m.rows {
+        if let (Some((label, _)), Some(why)) = (&r.grey, idle(m, r)) {
+            l.push((r.label.clone(), label.clone()));
+            l.extend(r.tooltip.clone().map(|t| (t, reason_key(why))));
+        }
+    }
     for (id, label, tip) in &m.hidden {
         let open = show || unlocked.contains(&(*id as i32));
         l.extend([label, tip].map(|key| (key.clone(), if open { format!("{key}_SHOWN") } else { key.clone() })));
     }
     l.truncate(MAX_REDIRECTS);
+    // (The title's threads look meanwhile: fewer pairs first, then what they are.)
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _alone = WRITING.lock();
+    REDIRECTS[0].store(0, Ordering::Release);
     for (n, (from, to)) in l.iter().enumerate() {
         REDIRECTS[1 + 2 * n].store(bpdata::ctxt::fnv1a(from), Ordering::Relaxed);
         REDIRECTS[2 + 2 * n].store(bpdata::ctxt::fnv1a(to), Ordering::Release);
     }
     REDIRECTS[0].store(l.len() as u32, Ordering::Release);
+}
+/// Why a row does nothing now; None: it counts.
+fn idle(m: &Menu, r: &Row) -> Option<&'static str> {
+    r.grey.as_ref()?;
+    let now = m.now.lock();
+    table::idle(&r.id, |k| now.get(k).map(str::to_string), &m.here.lock())
 }
 /// How many of so many trophies are among those unlocked.
 fn earned(unlocked: &[i32], all: usize) -> usize {
@@ -172,7 +201,7 @@ impl Builder {
         key
     }
     fn push(&mut self, id: String, label: String, tooltip: Option<String>, kind: Kind, store: Store, value: u32) -> usize {
-        self.rows.push(Row { id, label, tooltip, kind, store });
+        self.rows.push(Row { id, label, tooltip, kind, store, grey: None });
         self.values.push(value);
         self.rows.len() - 1
     }
@@ -193,7 +222,14 @@ impl Builder {
         // (The preset's row is named "Custom" as soon as one of its settings is changed alone: the name has to be there.)
         let v = table::values(key, here, if key == table::PRESET { table::CUSTOM } else { &now });
         let at = table::index(&v, &now).unwrap_or(0) as u32;
-        self.choice(key, d.label, Some(table::help(d, here)), &v, at, if d.input { Store::Input } else { Store::Settings })
+        let row = self.choice(key, d.label, Some(d.help), &v, at, if d.input { Store::Input } else { Store::Settings });
+        if table::IDLE.contains(&key) {
+            let up = key.to_ascii_uppercase();
+            let label = self.text(format!("PC_O_{up}_GREY"), &format!("{IN_GREY}{}", d.label));
+            let values = v.iter().enumerate().map(|(i, x)| self.text(format!("PC_V_{up}_{i}_GREY"), &format!("{IN_GREY}{}", x.1))).collect();
+            self.rows[row].grey = Some((label, values));
+        }
+        row
     }
 
     /// A row opening a page.
@@ -223,15 +259,19 @@ impl Builder {
 /// What this PC offers, for the rows' values (the launcher gets it from here too).
 pub fn here() -> table::Here {
     let can = |a| crate::upscale::available(crate::upscale::Method::from_setting(a));
-    use sotc_config::settings::AntiAliasing as A;
+    use sotc_config::settings::Upscaling as A;
     for why in [A::Dlss, A::Fsr, A::Xess].into_iter().filter_map(|a| can(a).err()) {
-        crate::info!("PC menu: anti-aliasing: {why}: not listed");
+        crate::info!("PC menu: upscaling: {why}");
     }
     table::Here {
         monitors: crate::window::monitors(),
+        sizes: crate::window::screen_sizes(),
         rates: crate::window::screen_rates(),
         screen: crate::window::screen_size(),
         hz: crate::window::screen_hz(),
+        hdr: Some(crate::window::hdr()),
+        // (The game has a page of its own for them.)
+        languages: Vec::new(),
         sound: if crate::testrun::no_devices() { Vec::new() } else { crate::audio::device_names() },
         dlss: can(A::Dlss).is_ok(),
         fsr: can(A::Fsr).is_ok(),
@@ -250,8 +290,8 @@ pub fn names() -> Vec<String> {
     menu().map(|m| m.strings.iter().filter(|s| rows.iter().any(|r| s.0.starts_with(r))).map(|s| s.1.clone()).collect()).unwrap_or_default()
 }
 
-/// The pages' names in the scene behind the first one, `PCSettings`: in the order of `table::PAGES`, then the saves and the trophies, and the two lists the page of the controls leads to.
-const NAMES: [&str; table::PAGES.len() + 4] = ["PCDisplay", "PCGraphics", "PCImage", "PCEffects", "PCControls", "PCGeneral", "PCSaves", "PCTrophies", "PCKeys", "PCButtons"];
+/// The pages' names in the scene behind the first one, `PCSettings`: in the order of `table::PAGES`, then the two lists of keys and buttons, the saves and the trophies.
+const NAMES: [&str; table::PAGES.len() + 4] = ["PCDisplay", "PCGraphics", "PCEffects", "PCAudio", "PCInterface", "PCControls", "PCKeys", "PCButtons", "PCSaves", "PCTrophies"];
 /// Where a page is among all of them.
 fn page_at(name: &str) -> usize {
     1 + NAMES.iter().position(|n| *n == name).expect("one of the pages")
@@ -271,13 +311,17 @@ fn build() -> Menu {
     if let Some(p) = crate::config::try_paths().filter(|_| !crate::testrun::behind()) {
         let _ = sotc_config::kv::write_atomic(&p.this_pc(), here.text().as_bytes());
     }
-    let (w, h) = crate::window::output_size();
-    let wide = w * 9 > h * 16 + h / 4 || w * 9 + h / 4 < h * 16;
+    // (What a row that does nothing says instead of what it is for.)
+    for why in table::REASONS {
+        b.text(reason_key(why), why);
+    }
     // The first page leads to the others.
     let mut first = Vec::new();
     for (k, p) in table::PAGES.iter().enumerate() {
         first.push(b.page_row(k + 1, &NAMES[k][2..].to_ascii_lowercase(), p.name, p.help));
     }
+    first.push(b.page_row(page_at("PCKeys"), "rebind_keys", "Key Bindings", "Choose an action, then press its new key or mouse button."));
+    first.push(b.page_row(page_at("PCButtons"), "rebind_buttons", "Controller Buttons", "Choose an action, then press its new controller button."));
     first.push(b.page_row(page_at("PCSaves"), "saves", "Saves", "Save folder, backups and PS4 saves."));
     // (How many are earned changes while playing: a text for each number, `trophies_changed`.)
     let trophies_there = crate::achievements::set().trophies.len();
@@ -287,23 +331,12 @@ fn build() -> Menu {
     let title = b.text("PC_TITLE".into(), "PC Settings");
     let mut pages = vec![Page { name: "PCSettings".into(), title, rows: first }];
 
-    b.text("PC_T_BIND".into(), "Left or right, then the new key. Escape keeps the old one.");
+    b.text("PC_T_BIND".into(), "Press left or right, then the new key. Esc cancels.");
     b.text("PC_V_CAPTURE".into(), "Press a key");
-    b.text("PC_T_PADBIND".into(), "Left or right, then the new button. Waiting keeps the old one.");
+    b.text("PC_T_PADBIND".into(), "Press left or right, then the new button. Wait to cancel.");
     b.text("PC_V_PADCAPTURE".into(), "Press a button");
     for (k, p) in table::PAGES.iter().enumerate() {
-        // (A row there is nothing to choose in stays away: one monitor, a picture as wide as the HUD. What the card can't do is there and says why.)
-        let shown = |key: &&&str| match **key {
-            "monitor" => here.monitors.len() > 1,
-            "hud_width" => wide,
-            _ => true,
-        };
-        let keys: Vec<&str> = p.keys.iter().filter(shown).copied().collect();
-        let mut rows: Vec<usize> = keys.iter().map(|key| b.setting(key, &here)).collect();
-        if k == table::CONTROLS {
-            rows.push(b.page_row(page_at("PCKeys"), "rebind_keys", "Rebind Keys", "Choose an action, then press its new key or mouse button."));
-            rows.push(b.page_row(page_at("PCButtons"), "rebind_buttons", "Rebind Controller", "Choose an action, then press its new controller button."));
-        }
+        let rows: Vec<usize> = p.keys.iter().map(|key| b.setting(key, &here)).collect();
         let title = b.text(format!("PC_TITLE_{k}"), p.name);
         pages.push(Page { name: NAMES[k].into(), title, rows });
     }
@@ -327,12 +360,13 @@ fn build() -> Menu {
         }
     }
 
+    // (Both count from the next start: the title holds its profile from its start on.)
+    let later = |t: &str| format!("{t} {}", table::RESTART);
     let saves = vec![
-        b.action("save_folder", "Save Folder", "Where saves are kept."),
-        b.action("open_saves", "Open Save Folder", "Shows your saves."),
+        b.action("save_folder", "Save Folder", "Where your saves are kept."),
         b.setting("save_backups", &here),
-        b.action("open_backups", "Open Backup Folder", "Shows the backups. Import one to go back to it."),
-        b.action("import_saves", "Import PS4 Save", "A decrypted PS4 save, or a backup, for the next start."),
+        b.action("restore", "Restore a Backup", &later("Restores your saves from a backup.")),
+        b.action("import_saves", "Import PS4 Save", &later("Choose a decrypted PS4 save.")),
     ];
     let title = b.text("PC_TITLE_SAVES".into(), "Saves");
     pages.push(Page { name: "PCSaves".into(), title, rows: saves });
@@ -374,28 +408,35 @@ fn build() -> Menu {
     let controls = 0..sotc_config::bindings::CONTROLS.len();
     let mut keys: Vec<usize> = controls.clone().map(|c| b.binding(c, false)).collect();
     keys.push(b.action(RESET_KEYS, "Reset Bindings", "Puts all keys and mouse buttons back to default."));
-    let title = b.text("PC_TITLE_KEYS".into(), "Rebind Keys");
-    pages.push(Page { name: "PCKeys".into(), title, rows: keys });
+    let title = b.text("PC_TITLE_KEYS".into(), "Key Bindings");
+    let keys = Page { name: "PCKeys".into(), title, rows: keys };
     let mut buttons: Vec<usize> = controls.filter(|c| sotc_config::bindings::pad_control(sotc_config::bindings::CONTROLS[*c].control)).map(|c| b.binding(c, true)).collect();
     buttons.push(b.action(RESET_BUTTONS, "Reset Bindings", "Puts all controller buttons back to default."));
-    let title = b.text("PC_TITLE_BUTTONS".into(), "Rebind Controller");
-    pages.push(Page { name: "PCButtons".into(), title, rows: buttons });
+    let title = b.text("PC_TITLE_BUTTONS".into(), "Controller Buttons");
+    let buttons = Page { name: "PCButtons".into(), title, rows: buttons };
+    pages.splice(1 + table::PAGES.len()..1 + table::PAGES.len(), [keys, buttons]);
     debug_assert!(pages[1..].iter().map(|p| p.name.as_str()).eq(NAMES));
     // (In the main menu, not on a page.)
     b.action(QUIT, "Quit Game", "");
     SHOW_HIDDEN.store(s.hidden_trophies, std::sync::atomic::Ordering::Relaxed);
     let [now, _] = b.files;
-    Menu { now: Mutex::new(now), rows: b.rows, pages, strings: b.strings, values: Mutex::new(b.values), input_keys, hidden, trophies: trophies_there }
+    Menu { now: Mutex::new(now), rows: b.rows, pages, strings: b.strings, values: Mutex::new(b.values), input_keys, hidden, trophies: trophies_there, here: Mutex::new(here) }
 }
 
 /// A text of the menu's in a language, as the game's own texts have it (`words::for_game`): what stands together in one string is said piece by piece.
 fn said(language: &str, text: &str) -> String {
+    if let Some(t) = text.strip_prefix(IN_GREY) {
+        return format!("{GREY}{}", said(language, t));
+    }
     let t = in_words(language, text);
     if language == "ar" { words::for_game(&t) } else { t }
 }
 fn in_words(language: &str, text: &str) -> String {
     if let Some((grade, rest)) = text.split_once(". ").filter(|g| matches!(g.0, "Platinum" | "Gold" | "Silver" | "Bronze")) {
         return format!("{}. {rest}", words::say(language, grade));
+    }
+    if let Some(what) = text.strip_suffix(table::RESTART).map(str::trim_end).filter(|t| !t.is_empty()) {
+        return format!("{} {}", words::say(language, what), words::say(language, table::RESTART));
     }
     words::say(language, text)
 }
@@ -438,9 +479,9 @@ pub fn value(i: u32) -> u32 {
     m.values.lock().get(i as usize).copied().unwrap_or(0)
 }
 
-/// Rows showing a state the menu cannot change: a trophy's, or a setting there is one value of on this PC.
+/// Rows showing a state the menu cannot change: a trophy's, or a setting there is one value of on this PC; or one that does nothing now.
 pub fn read_only(i: u32) -> bool {
-    menu().and_then(|m| m.rows.get(i as usize)).is_some_and(is_state)
+    menu().is_some_and(|m| m.rows.get(i as usize).is_some_and(|r| is_state(r) || idle(m, r).is_some()))
 }
 fn is_state(r: &Row) -> bool {
     matches!(r.store, Store::Trophy(_)) || matches!(&r.kind, Kind::Choice(v) if v.len() == 1)
@@ -473,7 +514,11 @@ pub fn value_key(i: u32, v: u32) -> Option<&'static str> {
         return m.input_keys.get(&name).map(String::as_str);
     }
     match &r.kind {
-        Kind::Choice(vals) => vals.get(v as usize).map(|(_, k)| k.as_str()),
+        Kind::Choice(vals) if vals.len() > v as usize => match &r.grey {
+            Some((_, grey)) if idle(m, r).is_some() => grey.get(v as usize).map(String::as_str),
+            _ => vals.get(v as usize).map(|(_, k)| k.as_str()),
+        },
+        Kind::Choice(_) => None,
         Kind::Page(_) | Kind::Action => None,
     }
 }
@@ -552,6 +597,12 @@ pub fn event(ev: u32) -> u64 {
     let Some(m) = menu() else { return 0 };
     let names = NAMES.get_or_init(|| m.pages.iter().map(|p| std::ffi::CString::new(p.name.as_str()).unwrap()).collect());
     if let Some(n) = names.get(ev as usize) {
+        // (Another screen, or its HDR switched, since the last one was open.)
+        {
+            let mut h = m.here.lock();
+            (h.hdr, h.screen) = (Some(crate::window::hdr()), crate::window::screen_size());
+        }
+        texts_changed();
         return n.as_ptr() as u64;
     }
     if let Some(r) = actions(m).nth(ev as usize - m.pages.len()) {
@@ -583,13 +634,24 @@ pub fn apply(i: u32, v: u32) {
         return;
     };
     // (A trophy's state is the game's to change.)
-    if let Store::Trophy(_) = r.store {
+    if matches!(r.store, Store::Trophy(_)) || idle(m, r).is_some() {
         return;
     }
-    let old = std::mem::replace(&mut m.values.lock()[i as usize], v);
+    let old = m.values.lock()[i as usize];
     if old == v {
         return;
     }
+    // (NVIDIA's file for DLSS isn't there: whoever comes to it is asked whether to fetch it, and it is chosen once it is. Whoever doesn't want that now goes on past it.)
+    let mut v = v;
+    if r.id == "upscaling" && setting == "dlss" && crate::upscale::available(crate::upscale::Method::Dlss).is_err() {
+        if fetch::asks() {
+            return;
+        }
+        let on = v as i64 + if v == old + 1 || v == 0 { 1 } else { -1 };
+        v = on.rem_euclid(vals.len() as i64) as u32;
+    }
+    let setting = &vals[v as usize].0;
+    m.values.lock()[i as usize] = v;
     match r.store {
         Store::Binding(_) | Store::PadBinding(_) => {
             use std::sync::atomic::Ordering;
@@ -667,6 +729,16 @@ fn ordered(id: &str, setting: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A setting that is the game's own as well, changed there: written, and known from now on.
+pub fn keep(key: &str, setting: &str) {
+    if let Some(m) = menu() {
+        let mut now = m.now.lock();
+        now.set(key, setting);
+        crate::config::set_now(crate::config::Settings::parse(&now.text()).0);
+    }
+    crate::config::persist(key, setting);
+}
+
 /// One setting of settings.txt gets another value: written, put into effect, and shown by every row it belongs to.
 fn change(m: &Menu, key: &str, setting: &str) {
     {
@@ -711,6 +783,7 @@ fn change(m: &Menu, key: &str, setting: &str) {
         }
     }
     live(m, key, setting);
+    texts_changed();
 }
 
 /// Another setting as it is now.
@@ -727,7 +800,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
             "display" => crate::config::FrameLimit::Display,
             v => v.parse().ok().filter(|n| (20..=1000).contains(n)).map_or(crate::config::FrameLimit::Display, crate::config::FrameLimit::Fps),
         }),
-        "perf_overlay" => crate::overlay::set(setting == "on"),
+        "perf_overlay" => crate::overlay::set(sotc_config::settings::Overlay::parse(setting).unwrap_or(sotc_config::settings::Overlay::Off)),
         "in_between_frames" => crate::native::in_between(sotc_config::settings::Between::parse(setting).unwrap_or(sotc_config::settings::Between::Auto)),
         "vsync" => {
             crate::config::set_vsync(match setting {
@@ -747,7 +820,6 @@ fn live(_: &Menu, id: &str, setting: &str) {
         "save_backups" => crate::hle::libs::savedata::set_backups(setting.parse().unwrap_or(0)),
         "hidden_trophies" => {
             SHOW_HIDDEN.store(setting == "show", std::sync::atomic::Ordering::Relaxed);
-            trophies_changed();
         }
         "audio_channels" => crate::audio::set_channels(match setting {
             "stereo" => sotc_config::settings::AudioChannels::Stereo,
@@ -777,7 +849,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
             _ => sotc_config::settings::LowLatency::Off,
         }),
         "monitor" => crate::window::set_monitor(setting),
-        "field_of_view" => crate::fov::set(setting.parse().unwrap_or(100)),
+        "field_of_view" => crate::fov::set(setting.parse().unwrap_or(sotc_config::settings::FOV)),
         "camera_distance" => crate::native::camera::set_distance(setting.parse().unwrap_or(100)),
         "hud_size" | "menu_size" | "edge_distance" | "hud_width" | "cutscene_bars" => crate::native::hud::set(id, setting),
         "foliage" => crate::native::patches::set_reach(crate::native::patches::percent(crate::quality::parse(setting))),
@@ -787,17 +859,24 @@ fn live(_: &Menu, id: &str, setting: &str) {
         "sharpening" => crate::picture::set_sharpening(setting.parse().unwrap_or(0)),
         "hdr" => crate::picture::set_hdr(Some(setting != "off"), None),
         "hdr_white" => crate::picture::set_hdr(None, Some(setting.parse().unwrap_or(0))),
-        "anti_aliasing" => {
-            if let Some(&a) = sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == setting) {
+        "upscaling" => {
+            if let Some(&a) = sotc_config::settings::Upscaling::ALL.iter().find(|a| a.key() == setting) {
                 crate::upscale::set_method(crate::upscale::Method::from_setting(a));
             }
+            // (The scene's size goes by its quality now, or by the render scale.)
+            crate::window::sizes_changed();
         }
         "texture_filtering" => {
             let _ = crate::tune::set("aniso", if setting == "game" { "0" } else { setting.trim_end_matches('x') });
             crate::native::texture_filtering(crate::picture::texture_filtering());
         }
         // (The game makes its targets anew at the next frame: `native::targets`.)
-        "render_resolution" | "aspect_ratio" | "render_scale" | "upscaling" | "shadow_maps" => crate::window::sizes_changed(),
+        "aspect_ratio" | "render_scale" | "upscaling_quality" | "shadow_maps" => crate::window::sizes_changed(),
+        // (A window in a frame gets that size too.)
+        "render_resolution" => {
+            crate::window::sizes_changed();
+            crate::window::set_window_size();
+        }
         "window_width" | "window_height" => crate::window::set_window_size(),
         "refresh_rate" => {
             if let Err(e) = crate::window::set_exclusive_rate(setting.parse().unwrap_or(0)) {
@@ -934,7 +1013,7 @@ pub fn init() {
         return;
     }
     let m = MENU.get_or_init(build);
-    trophies_changed();
+    texts_changed();
     crate::info!("PC menu: {} rows on {} page(s), {} strings, {} hidden trophies", m.rows.len(), m.pages.len(), m.strings.len(), m.hidden.len());
     // (For `tools/run/rows.py`, which goes through them: = a choice, - one there is nothing to choose in, * a key or button, > a page, ! a button.)
     for p in &m.pages {

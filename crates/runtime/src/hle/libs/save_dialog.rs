@@ -98,20 +98,20 @@ fn rows(user: i32, title: *const u8, dirs: &[[u8; 32]]) -> Vec<crate::ask::Row> 
 /// What the console says for its own messages, by their numbers: the text, and whether it is a question. (Its own words aren't in the game: ours, in the game's language.)
 fn system_message(t: u32, saving: bool, save: &str) -> (String, bool) {
     let (text, question) = match t {
-        1 => ("There is no save.", false),
+        1 => ("There are no saves.", false),
         2 => (if saving { "Save the game?" } else { "Load this save?" }, true),
-        3 => ("Write over this save?", true),
-        4 | 8 => ("The disk is too full to save.", false),
+        3 => ("Overwrite this save?", true),
+        4 | 8 | 14 => ("There isn't enough space to save.", false),
         6 => ("This save is damaged.", false),
-        7 => (if saving { "Saved." } else { "Loaded." }, false),
-        10 => ("The damaged save was deleted.", false),
+        7 => (if saving { "The game was saved." } else { "The game was loaded." }, false),
+        10 => ("The save was deleted.", false),
         11 => ("The save was damaged. A new one was made.", false),
-        13 => ("The save is damaged. Restore its backup?", true),
-        14 => ("There are too many saves.", false),
-        _ => ("Something is wrong with the saves.", false),
+        13 => ("This save is damaged.", true),
+        _ => ("There is a problem with your saves.", false),
     };
     let what = if save.is_empty() || !matches!(t, 2 | 3 | 6) { String::new() } else { format!("\n{save}") };
-    (sotc_config::words::t(text) + &what, question)
+    let more = if t == 13 { format!(" {}", sotc_config::words::t("Restore this backup?")) } else { String::new() };
+    (sotc_config::words::t(text) + &more + &what, question)
 }
 
 fn mode_name(mode: u32) -> &'static str {
@@ -273,7 +273,7 @@ sysv! {
                     }
                     _ => {
                         let e = ptr(0x60);
-                        (sotc_config::words::t(&format!("Something went wrong, error {:#010x}.", if e.is_null() { 0 } else { *(e as *const u32) })), false)
+                        (sotc_config::words::t(&format!("Something went wrong ({:#010x}).", if e.is_null() { 0 } else { *(e as *const u32) })), false)
                     }
                 };
                 crate::ask::answers(&mut b, text, question);

@@ -1,14 +1,15 @@
 //! Every PC setting once, for the pages in the game's menus and for the launcher: its key in settings.txt or input.txt, its name, what it does, what it can be set to and how
 //! each value reads; and the pages they stand on.
 //!
-//! All texts here are short, without colons and semicolons, in every language (the owner, 2026-12-24; a test holds them to it). Where a setting does what one of another port
-//!  port does it has that one's name and words, and stands in that one's order (its `crates/config/src/list.rs` and `shown.rs`), so that both ports read alike.
+//! Pages, their order, names, help and what the settings can be are those of another port, which their other ports take over (2026-12-28; its `crates/config/src/list.rs` and `shown.rs`);
+//! what this port alone has stands among them. All of it is short, without colons and semicolons, in every language, and reads like any PC game's settings (docs/WORDS.md; a test holds it to what can
+//! be counted).
 //!
-//! Three rows stand for several settings or for a part of one (`sets`, `now`): the preset, the render scale (`render_scale` above the screen's size, `upscaling` below it) and the
-//! window's size.
+//! One row stands for several settings (`sets`, `now`): the preset. Some of settings.txt's and input.txt's have no row (`HIDDEN`): a player has no use for them.
 
+use crate::languages;
 use crate::presets;
-use crate::settings::{AntiAliasing, Aspect, CAMERA_DISTANCE, EDGE_MAX, FOV_MAX, FOV_MIN, RENDER_SCALE_MAX, Upscaling, render_scale_max};
+use crate::settings::{CAMERA_DISTANCE, EDGE_MAX, FOV, FOV_MAX, FOV_MIN, Overlay, RENDER_SCALE_MAX, RENDER_SCALE_MIN, Upscaling, UpscalingQuality, render_scale_max};
 
 pub struct Def {
     pub key: &'static str,
@@ -18,10 +19,12 @@ pub struct Def {
     pub switch: Option<[&'static str; 2]>,
     /// In input.txt instead of settings.txt.
     pub input: bool,
+    /// It is read once, at the start.
+    pub later: bool,
 }
 
 const fn row(key: &'static str, label: &'static str, help: &'static str) -> Def {
-    Def { key, label, help, switch: None, input: false }
+    Def { key, label, help, switch: None, input: false, later: false }
 }
 const fn switch(key: &'static str, label: &'static str, help: &'static str) -> Def {
     Def { switch: Some(["off", "on"]), ..row(key, label, help) }
@@ -29,78 +32,82 @@ const fn switch(key: &'static str, label: &'static str, help: &'static str) -> D
 const fn input(d: Def) -> Def {
     Def { input: true, ..d }
 }
+const fn later(d: Def) -> Def {
+    Def { later: true, ..d }
+}
 
-/// The rows that stand for several settings.
+/// The row that stands for several settings.
 pub const PRESET: &str = "preset";
-pub const SCALE: &str = "scale";
-pub const WINDOW: &str = "window_size";
 /// The preset's value where the settings are at none of its steps.
 pub const CUSTOM: &str = "custom";
 /// The value that stands for a number of the player's own.
 pub const OWN: &str = "own";
+/// This one stands on the launcher's first page; in the game it is the game's own, on its Language page.
+pub const LANGUAGE: &str = "language";
+/// What is said of one that is read at the start.
+pub const RESTART: &str = "Needs a game restart.";
+/// What settings.txt and input.txt hold that has no row: what a window of another shape or size gets, the picture's shape (each resolution has its own), the mouse switched off.
+pub const HIDDEN: [&str; 10] = ["window_width", "window_height", "resolution", "aspect_ratio", "scaling", "filter", "gpu", "mouse_look", "menu_mouse", "release_mouse"];
 
 #[rustfmt::skip]
 pub const DEFS: &[Def] = &[
-    row("frame_limit", "Frame Rate Limit", "The most frames per second."),
-    row("vsync", "V-Sync", "Stops tearing. Off has the least delay."),
-    row("low_latency", "Low Latency", "Starts each frame as late as possible for faster response."),
-    row("in_between_frames", "Frames In Between", "Draws more frames for smoother motion when the card has time."),
-    row("render_resolution", "Resolution", "The size of the picture."),
-    row("aspect_ratio", "Aspect Ratio", "The shape of the picture."),
     row("display_mode", "Window Mode", "Alt+Enter switches between a window and the whole screen."),
-    row(WINDOW, "Window Size", "The size of the window."),
-    row("scaling", "Image Fit", "How the picture fits a window of another shape."),
     row("monitor", "Monitor", "The screen the game is on."),
-    row("refresh_rate", "Refresh Rate", "The screen's rate in fullscreen."),
-    switch("perf_overlay", "Performance Overlay", "Shows the frame rate and more in the corner."),
+    row("render_resolution", "Resolution", "Automatic matches your screen."),
+    row("refresh_rate", "Refresh Rate", "How often your screen shows a new picture."),
+    row("frame_limit", "Frame Rate Limit", "The highest FPS the game may reach, frames in between included."),
+    row("vsync", "V-Sync", "Stops screen tearing. Off reacts fastest."),
+    row("in_between_frames", "Frames In Between", "Extra real frames drawn by the graphics card. Automatic adds them when it has power to spare."),
+    row("low_latency", "Low Latency", "Makes the game react faster to what you press."),
+    Def { switch: Some(["off", "auto"]), ..row("hdr", "HDR", "Brighter lights and richer colors on an HDR screen.") },
+    row("hdr_white", "HDR Brightness", "The brightness of white in HDR."),
 
-    row(PRESET, "Quality Preset", "Sets filtering, shadows and detail together."),
+    row("upscaling", "Upscaling", "Raises the FPS by rendering fewer pixels and filling in the rest. Also smooths edges."),
+    row("upscaling_quality", "Upscaling Quality", "Native AA renders at full resolution and looks best. Ultra Performance is fastest."),
+    row("render_scale", "Render Scale", "Higher is sharper, lower is faster."),
+    row(PRESET, "Quality Preset", "Sets textures, shadows and detail together."),
+    row("texture_memory", "Texture Quality", "Low uses less VRAM."),
     row("texture_filtering", "Texture Filtering", "Keeps textures sharp at an angle."),
-    row("texture_memory", "Texture Memory", "How much video memory textures may use."),
     row("shadow_maps", "Shadow Quality", "How sharp shadows are."),
-    row("shadows", "Shadow Distance", "How far shadows reach."),
-    row("detail", "Detail Distance", "How far away models keep their detail."),
-    row("foliage", "Foliage Distance", "How far away grass and small plants grow."),
-    switch("ray_traced_occlusion", "Ray-Traced AO", "Truer shading in corners."),
-    switch("ray_traced_shadows", "Ray-Traced Shadows", "Truer shadows of the sun."),
+    row("shadows", "Shadow Distance", "How far away shadows are drawn."),
+    row("detail", "Detail Distance", "How far away objects keep their detail."),
+    row("foliage", "Foliage Distance", "How far away grass and plants are drawn."),
+    switch("ray_traced_shadows", "Ray-Traced Shadows", "More realistic shadows from the sun. Needs a fast graphics card."),
+    switch("ray_traced_occlusion", "Ray-Traced AO", "More realistic shading in corners. Needs a fast graphics card."),
     row("field_of_view", "Field of View", "How much you see at once."),
     row("camera_distance", "Camera Distance", "How far the camera stays behind you."),
 
-    row("anti_aliasing", "Anti-Aliasing", "Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale."),
-    row(SCALE, "Render Scale", "Lower is faster. Higher is smoother."),
     row("sharpening", "Sharpening", "Makes the picture crisper."),
-    row("filter", "Window Scaling", "How the picture is enlarged to the window. Bicubic is sharper."),
-    Def { switch: Some(["off", "auto"]), ..row("hdr", "HDR", "Needs HDR turned on in the system.") },
-    row("hdr_white", "HDR Brightness", "How bright white is in HDR."),
-    row("hud_size", "HUD Size", "The size of the HUD."),
-    row("edge_distance", "HUD Edge Distance", "How far the HUD stays from the screen's edges."),
-    row("hud_width", "HUD Width", "Where the HUD sits on wide screens."),
-    row("menu_size", "Menu Size", "The size of the menus."),
-    row("cutscene_bars", "Cutscene Bars", "Black bars in cutscenes. Automatic leaves them out on wide screens."),
-
     switch("motion_blur", "Motion Blur", "Blurs fast movement."),
     switch("depth_of_field", "Depth of Field", "Blurs what is out of focus."),
     switch("bloom", "Bloom", "A glow around bright lights."),
     switch("vignette", "Vignette", "Darker corners of the picture."),
     switch("film_grain", "Film Grain", "Fine noise over the picture."),
 
-    input(switch("mouse_look", "Mouse Look", "The mouse turns the camera.")),
+    row("volume", "Volume", "How loud the game is."),
+    row("audio_device", "Audio Device", "Where the sound comes out."),
+    row("audio_channels", "Speaker Setup", "Automatic matches your audio device."),
+    switch("mute_unfocused", "Mute in Background", "Mutes the game while another window is in front."),
+
+    row("hud_size", "HUD Size", "The size of the HUD."),
+    row("hud_width", "HUD Width", "How far the HUD spreads out on an ultrawide screen."),
+    row("edge_distance", "HUD Edge Distance", "How far the HUD stays from the edges of the screen."),
+    row("menu_size", "Menu Size", "The size of the menus."),
+    row("cutscene_bars", "Cutscene Bars", "Black bars in cutscenes. Automatic hides them on an ultrawide screen."),
+    row("perf_overlay", "Performance Overlay", "Shows the FPS and more in the corner."),
+    later(row(LANGUAGE, "Language", "The language of the menus and texts.")),
+    Def { switch: Some(["show", "skip"]), ..row("intro_logos", "Skip Intro Logos", "Starts at the title screen.") },
+    switch("pause_unfocused", "Pause in Background", "Pauses the game while another window is in front."),
+
     input(row("mouse_sensitivity_x", "Mouse Sensitivity", "How fast the mouse turns the camera.")),
-    input(row("mouse_sensitivity_y", "Vertical Sensitivity", "How fast the mouse turns the camera up and down.")),
+    input(row("mouse_sensitivity_y", "Vertical Sensitivity", "How fast the mouse looks up and down.")),
     input(switch("mouse_invert_x", "Invert Mouse X", "Moving the mouse right looks left.")),
     input(switch("mouse_invert_y", "Invert Mouse Y", "Moving the mouse forward looks down.")),
-    input(switch("menu_mouse", "Mouse in Menus", "Left click selects. Right click goes back.")),
-    row("button_prompts", "Button Prompts", "The buttons the game shows. Automatic follows the last device used."),
+    row("button_prompts", "Button Prompts", "The buttons the game shows. Automatic follows what you play with."),
     input(row("vibration", "Vibration", "How strongly the controller vibrates.")),
-    input(row("stick_dead_zone", "Stick Dead Zone", "How far a worn stick may rest from its middle.")),
+    input(row("stick_dead_zone", "Stick Dead Zone", "How far a stick has to move before the game reacts.")),
 
-    row("audio_channels", "Speaker Setup", "Automatic follows the audio device."),
-    row("audio_device", "Audio Device", "The device that plays the sound."),
-    row("volume", "Volume", "How loud the game is."),
-    switch("mute_unfocused", "Mute in Background", "Mutes the game while another window is in front."),
-    switch("pause_unfocused", "Pause in Background", "Pauses the game while another window is in front."),
-    Def { switch: Some(["show", "skip"]), ..row("intro_logos", "Skip Intro Logos", "Starts at the title screen.") },
-    row("save_backups", "Save Backups", "How many backups to keep."),
+    row("save_backups", "Backups to Keep", "How many backups to keep."),
     Def { switch: Some(["hide", "show"]), ..row("hidden_trophies", "Hidden Trophies", "Shows the names of hidden trophies.") },
 ];
 
@@ -113,37 +120,39 @@ pub fn def(key: &str) -> Option<&'static Def> {
 pub struct Page {
     pub name: &'static str,
     pub help: &'static str,
-    /// Its settings in order. (What else stands on it is each program's own: keys and buttons, folders, trophies.)
+    /// Its settings in order. (What else there is, keys and buttons, folders, trophies, is on pages of each program's own.)
     pub keys: &'static [&'static str],
 }
 
 #[rustfmt::skip]
 pub const PAGES: [Page; 6] = [
-    Page { name: "Display", help: "Frame rate, resolution, screen and window.", keys: &["frame_limit", "vsync", "low_latency", "in_between_frames", "render_resolution", "aspect_ratio", "display_mode", WINDOW, "scaling", "monitor", "refresh_rate", "perf_overlay"] },
-    Page { name: "Graphics", help: "Quality, ray tracing and the camera.", keys: &[PRESET, "texture_filtering", "texture_memory", "shadow_maps", "shadows", "detail", "foliage", "ray_traced_occlusion", "ray_traced_shadows", "field_of_view", "camera_distance"] },
-    Page { name: "Image", help: "Anti-aliasing, upscaling, HUD and menus.", keys: &["anti_aliasing", SCALE, "sharpening", "filter", "hdr", "hdr_white", "hud_size", "edge_distance", "hud_width", "menu_size", "cutscene_bars"] },
-    Page { name: "Effects", help: "Blur, glow and other effects.", keys: &["motion_blur", "depth_of_field", "bloom", "vignette", "film_grain"] },
-    Page { name: "Controls", help: "Mouse, button prompts, keys and buttons.", keys: &["mouse_look", "mouse_sensitivity_x", "mouse_sensitivity_y", "mouse_invert_x", "mouse_invert_y", "menu_mouse", "button_prompts", "vibration", "stick_dead_zone"] },
-    Page { name: "General", help: "Sound, logos and more.", keys: &["audio_channels", "audio_device", "volume", "mute_unfocused", "pause_unfocused", "intro_logos"] },
+    Page { name: "Display", help: "Window, resolution, frame rate and HDR.", keys: &["display_mode", "monitor", "render_resolution", "refresh_rate", "frame_limit", "vsync", "in_between_frames", "low_latency", "hdr", "hdr_white"] },
+    Page { name: "Graphics", help: "Upscaling, quality, ray tracing and the camera.", keys: &["upscaling", "upscaling_quality", "render_scale", PRESET, "texture_memory", "texture_filtering", "shadow_maps", "shadows", "detail", "foliage", "ray_traced_shadows", "ray_traced_occlusion", "field_of_view", "camera_distance"] },
+    Page { name: "Effects", help: "Sharpening, blur, glow and other effects.", keys: &["sharpening", "motion_blur", "depth_of_field", "bloom", "vignette", "film_grain"] },
+    Page { name: "Audio", help: "Volume and speakers.", keys: &["volume", "audio_device", "audio_channels", "mute_unfocused"] },
+    Page { name: "Interface", help: "HUD, menus and overlay.", keys: &["hud_size", "hud_width", "edge_distance", "menu_size", "cutscene_bars", "perf_overlay", "intro_logos", "pause_unfocused"] },
+    Page { name: "Controls", help: "Mouse and button prompts.", keys: &["mouse_sensitivity_x", "mouse_sensitivity_y", "mouse_invert_x", "mouse_invert_y", "button_prompts", "vibration", "stick_dead_zone"] },
 ];
-/// The pages by what they are for.
-pub const DISPLAY: usize = 0;
-pub const GRAPHICS: usize = 1;
-pub const IMAGE: usize = 2;
-pub const EFFECTS: usize = 3;
-pub const CONTROLS: usize = 4;
-pub const GENERAL: usize = 5;
+/// The page of that name.
+pub fn page(name: &str) -> Option<&'static Page> {
+    PAGES.iter().find(|p| p.name == name)
+}
 
 /// What this PC offers, for the values that depend on it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Here {
-    /// The screens' names, the rates they have, and the size and rate of the one in use.
+    /// The screens' names, the sizes and rates they can be set to, how large the picture is where the player leaves it to the port, and the rate in use.
     pub monitors: Vec<String>,
+    pub sizes: Vec<(u32, u32)>,
     pub rates: Vec<u32>,
     pub screen: Option<(u32, u32)>,
     pub hz: Option<u32>,
+    /// Whether the screen is set to HDR (None: not known).
+    pub hdr: Option<bool>,
     /// Devices that play sound.
     pub sound: Vec<String>,
+    /// The languages the player's copy holds, by settings.txt's names (none: not looked at yet).
+    pub languages: Vec<&'static str>,
     pub dlss: bool,
     pub fsr: bool,
     pub xess: bool,
@@ -190,43 +199,87 @@ impl Here {
         }
         h
     }
+    /// The card could do DLSS, but NVIDIA's file for it isn't there: it stands in the list all the same, and whoever chooses it is asked whether to fetch that.
+    pub fn lacks_dlss(&self) -> bool {
+        self.rtx && !self.dlss
+    }
 }
 
 pub const RATES: [u32; 7] = [30, 60, 90, 120, 144, 165, 240];
-/// The render resolutions offered besides the screen's own.
-pub const SIZES: [(u32, u32); 6] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3200, 1800), (3840, 2160)];
-
-fn on(v: &str) -> bool {
-    matches!(v, "on" | "auto" | "show" | "skip")
-}
+/// The resolutions offered besides what the screen can show: a picture may be larger than its screen, or of another shape.
+pub const SIZES: [(u32, u32); 14] = [
+    (1280, 720), (1280, 800), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1080), (2560, 1440), (2560, 1600), (3440, 1440), (3840, 1080), (3840, 1600), (3840, 2160), (5120, 1440), (5120, 2160),
+];
+pub const SCALES: [u32; 9] = [50, 60, 70, 80, 90, 100, 125, 150, 200];
 
 /// The settings that need a card with ray tracing.
 fn by_rays(key: &str) -> bool {
     matches!(key, "ray_traced_shadows" | "ray_traced_occlusion")
 }
-/// What a setting is for, or why there is nothing to choose in it on this PC.
+/// What a setting is for, or why there is nothing to choose in it on this PC. (With that it needs a restart: `Def::later`.)
 pub fn help(d: &Def, here: &Here) -> &'static str {
     if by_rays(d.key) && here.known && !here.rays { "This graphics card has no ray tracing." } else { d.help }
 }
+
+/// Settings that may do nothing as the others are (`idle`).
+pub const IDLE: [&str; 10] = ["monitor", "refresh_rate", "hdr", "hdr_white", "upscaling_quality", "render_scale", "ray_traced_shadows", "ray_traced_occlusion", "hud_width", "mute_unfocused"];
+/// What `idle` says.
+pub const REASONS: [&str; 9] = [
+    "You have only one screen.", "Only used in Fullscreen.", "Turn on HDR in your system's display settings first.", "Only used with HDR.", "Only used with Upscaling.", "Only used without Upscaling.",
+    "This graphics card has no ray tracing.", "Only used on an ultrawide screen.", "The game already pauses in the background.",
+];
+/// Why a setting does nothing as things are: it is greyed out then, and says so. None: it counts. `get`: the settings as their files have them.
+pub fn idle(key: &str, get: impl Fn(&str) -> Option<String>, here: &Here) -> Option<&'static str> {
+    let of = |k: &str| get(k).unwrap_or_default();
+    let upscales = !matches!(of("upscaling").as_str(), "" | "off");
+    let wide = || {
+        let own = of("render_resolution");
+        let size = own.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))).or(here.screen);
+        size.is_none_or(|(w, h): (u32, u32)| w as f32 / h.max(1) as f32 > 1.8)
+    };
+    match key {
+        "monitor" if here.monitors.len() == 1 => Some("You have only one screen."),
+        "refresh_rate" if of("display_mode") != "fullscreen" => Some("Only used in Fullscreen."),
+        "hdr" if here.hdr == Some(false) => Some("Turn on HDR in your system's display settings first."),
+        "hdr_white" if here.hdr == Some(false) || of("hdr") == "off" => Some("Only used with HDR."),
+        "upscaling_quality" if !upscales => Some("Only used with Upscaling."),
+        "render_scale" if upscales => Some("Only used without Upscaling."),
+        k if by_rays(k) && here.known && !here.rays => Some("This graphics card has no ray tracing."),
+        "hud_width" if !wide() => Some("Only used on an ultrawide screen."),
+        "mute_unfocused" if of("pause_unfocused") == "on" => Some("The game already pauses in the background."),
+        _ => None,
+    }
+}
+
+/// How a resolution reads: with its shape where it is wider than most screens.
+fn size_name((w, h): (u32, u32)) -> String {
+    match w as f32 / h.max(1) as f32 {
+        r if r > 3.2 => format!("{w} x {h} (Super Ultrawide)"),
+        r if r > 2.2 => format!("{w} x {h} (Ultrawide)"),
+        _ => format!("{w} x {h}"),
+    }
+}
+/// What the four steps of these come to, of what the PS4 has (`presets::NAMES`; the runtime's `quality` and `native::patches`).
+const REACHES: [(&str, [u32; 4]); 3] = [("detail", [67, 100, 133, 200]), ("shadows", [60, 100, 160, 240]), ("foliage", [60, 100, 130, 170])];
 
 /// What a setting can be set to here, and how each value reads; `now`, what it is, among them.
 pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
     let s = |a: &str, b: &str| (a.to_string(), b.to_string());
     let list = |l: &[(&str, &str)]| l.iter().map(|(a, b)| s(a, b)).collect::<Vec<_>>();
+    // (Of the game's own.)
+    let reads = |n: u32| if n == 100 { "100 % (Original)".to_string() } else { format!("{n} %") };
+    let of_the_games = |l: &mut dyn Iterator<Item = u32>| l.map(|n| (n.to_string(), reads(n))).collect::<Vec<_>>();
     let percent = |l: &mut dyn Iterator<Item = u32>| l.map(|n| (n.to_string(), format!("{n} %"))).collect::<Vec<_>>();
-    let size = |(w, h): (u32, u32)| (format!("{w}x{h}"), format!("{w} x {h}"));
     // (0.75 of the usual, 75 %.)
     let share = |n: f32| (format!("{n}"), format!("{} %", (n * 1000.0).round() / 10.0));
     if let Some([no, yes]) = def(key).and_then(|d| d.switch) {
-        // (Skipping and showing are both "on" for what the row asks.)
-        debug_assert!(!on(no) || matches!(no, "show"));
         // (What the card can't do isn't offered; where it is on it can always be put off.)
         return if by_rays(key) && !here.rays && now != yes { list(&[(no, "Off")]) } else { list(&[(no, "Off"), (yes, "On")]) };
     }
     let mut v = match key {
         "frame_limit" => {
             let mut v: Vec<(String, String)> = RATES.iter().map(|n| (n.to_string(), n.to_string())).collect();
-            v.push(("display".to_string(), here.hz.filter(|n| *n > 0).map_or("Display".into(), |hz| format!("Display ({hz})"))));
+            v.push(("display".to_string(), here.hz.filter(|n| *n > 0).map_or("Match Screen".into(), |hz| format!("Match Screen ({hz})"))));
             v.push(s("none", "Unlimited"));
             v
         }
@@ -243,54 +296,82 @@ pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
             }
             v
         }
-        "in_between_frames" => list(&[("off", "Off"), ("auto", "Automatic"), ("1", "1"), ("2", "2"), ("3", "3")]),
-        "render_resolution" => std::iter::once(("display".to_string(), here.screen.map_or("Automatic".into(), |(w, h)| format!("Automatic ({w} x {h})")))).chain(SIZES.map(size)).collect(),
-        "aspect_ratio" => Aspect::ALL.iter().map(|a| s(a.key(), &if *a == Aspect::Display { "Automatic".to_string() } else { a.key().replace(':', "/") })).collect(),
+        "in_between_frames" => list(&[("off", "Off"), ("auto", "Automatic"), ("2x", "2x"), ("3x", "3x"), ("4x", "4x")]),
+        "render_resolution" => {
+            let mut l: Vec<(u32, u32)> = here.sizes.iter().copied().filter(|z| z.0 >= 1280 && z.1 >= 720 && z.0 % 2 == 0 && z.1 % 2 == 0 && crate::settings::render_size_ok(*z)).chain(SIZES).collect();
+            l.sort_by_key(|z| (z.0 * z.1, z.0));
+            l.dedup();
+            let own = here.screen.map_or("Automatic".into(), |(w, h)| format!("Automatic ({w} x {h})"));
+            std::iter::once(("display".to_string(), own)).chain(l.into_iter().map(|z| (format!("{}x{}", z.0, z.1), size_name(z)))).collect()
+        }
         "display_mode" => list(&[("windowed", "Windowed"), ("borderless", "Borderless"), ("fullscreen", "Fullscreen")]),
         "monitor" => std::iter::once(s("primary", "Automatic")).chain(here.monitors.iter().map(|n| s(n, n))).collect(),
         "refresh_rate" => std::iter::once(s("desktop", "Automatic")).chain(here.rates.iter().map(|r| (r.to_string(), format!("{r} Hz")))).collect(),
-        WINDOW => std::iter::once(s("0x0", "Automatic")).chain(SIZES[..4].iter().map(|z| size(*z))).collect(),
-        "scaling" => list(&[("fit", "Black Bars"), ("stretch", "Stretch")]),
         // (The player's own mix is no step to go to: it is named where the settings are one.)
         PRESET => list(&presets::NAMES).into_iter().chain((now == CUSTOM).then(|| s(CUSTOM, "Custom"))).collect(),
-        "detail" | "shadows" | "foliage" => list(&presets::NAMES),
-        "shadow_maps" => list(&[("1024", "PS4"), ("2048", "High"), ("4096", "Max")]),
-        "texture_filtering" => list(&[("game", "PS4"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
-        "texture_memory" => list(&[("auto", "Automatic"), ("1024", "1 GB"), ("1536", "1.5 GB"), ("2048", "2 GB"), ("3072", "3 GB"), ("4096", "4 GB"), ("5120", "5 GB")]),
-        "field_of_view" => percent(&mut (FOV_MIN..=FOV_MAX).step_by(5)),
-        "camera_distance" => percent(&mut CAMERA_DISTANCE.step_by(10)),
-        "anti_aliasing" => {
-            // (The makers' that this PC can run, and the one that is set if it can't.)
-            let can = |a: AntiAliasing| match a {
-                AntiAliasing::Game => true,
-                AntiAliasing::Dlss => here.dlss,
-                AntiAliasing::Fsr => here.fsr,
-                AntiAliasing::Xess => here.xess,
-            };
-            let name = |a: AntiAliasing| match a {
-                AntiAliasing::Game => "Game's Filter",
-                AntiAliasing::Dlss => "NVIDIA DLSS",
-                AntiAliasing::Fsr => "AMD FSR",
-                AntiAliasing::Xess => "Intel XeSS",
-            };
-            [AntiAliasing::Game, AntiAliasing::Dlss, AntiAliasing::Fsr, AntiAliasing::Xess].into_iter().filter(|a| can(*a) || a.key() == now).map(|a| s(a.key(), name(a))).collect()
+        k if REACHES.iter().any(|r| r.0 == k) => {
+            let steps = REACHES.iter().find(|r| r.0 == k).map_or([100; 4], |r| r.1);
+            presets::NAMES.iter().zip(steps).map(|(n, p)| (n.0.to_string(), reads(p))).collect()
         }
-        SCALE => {
+        "shadow_maps" => list(&[("1024", "Original (PS4)"), ("2048", "High"), ("4096", "Max")]),
+        "texture_filtering" => list(&[("game", "Original (PS4)"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
+        // (How much of the card's memory the game's textures may take, in MiB: its own number is the last.)
+        "texture_memory" => list(&[("auto", "Automatic"), ("1024", "Low"), ("5120", "Original (PS4)")]),
+        // (In degrees. Not all of the game's letters have the sign for them.)
+        "field_of_view" => {
+            let mut l: Vec<u32> = (FOV_MIN..=FOV_MAX).step_by(5).chain([FOV]).collect();
+            l.sort_unstable();
+            l.dedup();
+            l.into_iter().map(|n| (n.to_string(), if n == FOV { format!("{n} (Original)") } else { n.to_string() })).collect()
+        }
+        "camera_distance" => of_the_games(&mut CAMERA_DISTANCE.step_by(10)),
+        "upscaling" => {
+            // (The makers' that this PC can run, and the one that is set if it can't.)
+            let can = |a: Upscaling| match a {
+                Upscaling::Off => true,
+                Upscaling::Dlss => here.dlss || here.rtx,
+                Upscaling::Fsr => here.fsr,
+                Upscaling::Xess => here.xess,
+            };
+            let name = |a: Upscaling| match a {
+                Upscaling::Off => "Off",
+                Upscaling::Dlss => "NVIDIA DLSS",
+                Upscaling::Fsr => "AMD FSR",
+                Upscaling::Xess => "Intel XeSS",
+            };
+            Upscaling::ALL.into_iter().filter(|a| can(*a) || a.key() == now).map(|a| s(a.key(), name(a))).collect()
+        }
+        "upscaling_quality" => {
+            let name = |q: UpscalingQuality| match q {
+                UpscalingQuality::Native => "Native AA",
+                UpscalingQuality::Quality => "Quality",
+                UpscalingQuality::Balanced => "Balanced",
+                UpscalingQuality::Performance => "Performance",
+                UpscalingQuality::UltraPerformance => "Ultra Performance",
+            };
+            UpscalingQuality::ALL.into_iter().map(|q| s(q.key(), name(q))).collect()
+        }
+        "render_scale" => {
             // (No finer than 2160 lines, which is the most the game's targets take.)
             let most = here.screen.map_or(RENDER_SCALE_MAX, |z| render_scale_max(z.1)).next_multiple_of(25);
-            let mut v: Vec<(String, String)> = [200, 175, 150, 125].into_iter().filter(|n| *n <= most).map(|n| (n.to_string(), if n == 200 { "200 % (Supersampling)".into() } else { format!("{n} %") })).collect();
-            v.extend(Upscaling::ALL.iter().map(|u| (u.key().to_string(), format!("{:.0} % ({})", u.scale() * 100.0, u.label()))));
-            v
+            debug_assert!(SCALES[0] == RENDER_SCALE_MIN);
+            let name = |n: u32| match n { 100 => "100 % (Native)".to_string(), 200 => "200 % (Supersampling)".to_string(), n => format!("{n} %") };
+            SCALES.into_iter().filter(|n| *n <= most).map(|n| (n.to_string(), name(n))).collect()
         }
         "sharpening" => std::iter::once(s("0", "Off")).chain(percent(&mut (10..=100).step_by(10))).collect(),
-        "filter" => list(&[("bicubic", "Bicubic"), ("smooth", "Bilinear"), ("sharp", "Sharp Pixels")]),
-        "hdr_white" => std::iter::once(s("desktop", "Same as Desktop")).chain([80, 100, 150, 200, 250, 300, 400].map(|n| (n.to_string(), format!("{n} nits")))).collect(),
+        "hdr_white" => std::iter::once(s("desktop", "Match Desktop")).chain([80, 100, 150, 200, 250, 300, 400].map(|n| (n.to_string(), format!("{n} nits")))).collect(),
         "hud_size" | "menu_size" => percent(&mut (60..=150).step_by(10)),
         "edge_distance" => percent(&mut (0..=EDGE_MAX)),
-        "hud_width" => list(&[("16:9", "Centred"), ("21:9", "21/9"), ("full", "Full Width")]),
+        "hud_width" => list(&[("16:9", "Centered"), ("21:9", "21:9"), ("full", "Full Width")]),
         "cutscene_bars" => list(&[("auto", "Automatic"), ("on", "On"), ("off", "Off")]),
+        "perf_overlay" => list(&[(Overlay::Off.key(), "Off"), (Overlay::Fps.key(), "FPS Only"), (Overlay::Detailed.key(), "Detailed")]),
+        // (Each in its own words; those the player's copy hasn't got aren't offered.)
+        LANGUAGE => {
+            let there = |l: &&languages::Language| here.languages.is_empty() || here.languages.contains(&l.code) || l.code == now;
+            std::iter::once(s(languages::AUTO, "Automatic")).chain(languages::ALL.iter().filter(there).map(|l| s(l.code, l.name))).collect()
+        }
         "mouse_sensitivity_x" | "mouse_sensitivity_y" => {
-            let own = (key == "mouse_sensitivity_y").then(|| s("same", "Same"));
+            let own = (key == "mouse_sensitivity_y").then(|| s("same", "Same as Above"));
             own.into_iter().chain([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0].map(share)).collect()
         }
         "button_prompts" => list(&[("auto", "Automatic"), ("keyboard", "Keyboard & Mouse"), ("xbox", "Xbox"), ("playstation", "PlayStation")]),
@@ -302,24 +383,27 @@ pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
         "save_backups" => list(&[("none", "Off"), ("5", "5"), ("10", "10"), ("20", "20"), ("50", "50"), ("100", "100")]),
         _ => return Vec::new(),
     };
-    // (Something of the player's own, written into the file: where it belongs among numbers, else last.)
+    // (Something of the player's own, written into the file: where it belongs among numbers and sizes, else last.)
     if !now.is_empty() && index(&v, now).is_none() {
+        let size = now.split_once('x').and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
         let own = match (key, now.parse::<f32>()) {
             ("frame_limit", Ok(_)) => format!("{now} (Custom)"),
             ("hdr_white", Ok(_)) => format!("{now} nits"),
             ("refresh_rate", Ok(_)) => format!("{now} Hz"),
             ("mouse_sensitivity_x" | "mouse_sensitivity_y", Ok(n)) => share(n).1,
-            ("save_backups", Ok(_)) => now.to_string(),
+            ("save_backups" | "field_of_view", Ok(_)) => now.to_string(),
             ("texture_memory", Ok(n)) => format!("{n} MB"),
+            ("render_resolution", _) if size.is_some() => size_name(size.unwrap_or_default()),
             (_, Ok(_)) => format!("{now} %"),
-            _ => now.replace('x', if now.bytes().all(|b| b.is_ascii_digit() || b == b'x') { " x " } else { "x" }),
+            _ => now.to_string(),
         };
-        let at = now.parse::<f32>().ok().and_then(|n| {
-            let numbers: Vec<Option<f32>> = v.iter().map(|x| x.0.parse().ok()).collect();
-            let first = numbers.iter().position(|x| x.is_some())?;
-            // (Numbers that go down are the render scale's, which has its place for each.)
-            Some(numbers.iter().position(|x| x.is_some_and(|x| x > n)).unwrap_or(first + numbers.iter().flatten().count()))
-        });
+        let numbers = |f: &dyn Fn(&str) -> Option<f64>| {
+            let n = f(now)?;
+            let l: Vec<Option<f64>> = v.iter().map(|x| f(&x.0)).collect();
+            let first = l.iter().position(|x| x.is_some())?;
+            Some(l.iter().position(|x| x.is_some_and(|x| x > n)).unwrap_or(first + l.iter().flatten().count()))
+        };
+        let at = numbers(&|t| t.parse().ok()).or_else(|| numbers(&|t| t.split_once('x').and_then(|(w, h)| Some(w.parse::<f64>().ok()? * h.parse::<f64>().ok()?))));
         v.insert(at.unwrap_or(v.len()), (now.to_string(), own));
     }
     v
@@ -335,15 +419,10 @@ pub fn index(values: &[(String, String)], now: &str) -> Option<usize> {
 pub fn now(key: &str, get: impl Fn(&str) -> Option<String>) -> String {
     let of = |k: &str| get(k).unwrap_or_default();
     match key {
-        PRESET => presets::at(&of_some(&get)).map_or(CUSTOM, |k| presets::NAMES[k].0).to_string(),
-        SCALE => match (of("upscaling").as_str(), of("render_scale")) {
-            ("" | "native", s) if s.parse::<u32>().is_ok_and(|n| n > 100) => s,
-            ("", _) => Upscaling::Native.key().into(),
-            (u, _) => u.to_string(),
-        },
-        WINDOW => format!("{}x{}", or_zero(&of("window_width")), or_zero(&of("window_height"))),
-        // (What files from before they had numbers say.)
-        "in_between_frames" if of(key) == "on" => "auto".into(),
+        PRESET => presets::at(|k| get(k)).map_or(CUSTOM, |k| presets::NAMES[k].0).to_string(),
+        // (What files from before they were called so say.)
+        "in_between_frames" => crate::settings::Between::parse(&of(key)).map_or(of(key), |b| b.key().into()),
+        "perf_overlay" => Overlay::parse(&of(key)).map_or(of(key), |o| o.key().into()),
         "save_backups" => match of(key).as_str() {
             "on" => crate::saves::KEEP.to_string(),
             "off" | "0" => "none".into(),
@@ -352,25 +431,11 @@ pub fn now(key: &str, get: impl Fn(&str) -> Option<String>) -> String {
         _ => of(key),
     }
 }
-fn or_zero(v: &str) -> &str {
-    if v.is_empty() { "0" } else { v }
-}
-fn of_some(get: &impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option<String> + '_ {
-    move |k| get(k)
-}
 
 /// What a row's new value sets in the file.
 pub fn sets(key: &str, value: &str) -> Vec<(&'static str, String)> {
     match key {
         PRESET => presets::sets(value),
-        SCALE => match value.parse::<u32>() {
-            Ok(n) => vec![("render_scale", n.to_string()), ("upscaling", Upscaling::Native.key().into())],
-            Err(_) => vec![("render_scale", "100".into()), ("upscaling", value.into())],
-        },
-        WINDOW => {
-            let (w, h) = value.split_once('x').unwrap_or(("0", "0"));
-            vec![("window_width", w.trim().into()), ("window_height", h.trim().into())]
-        }
         _ => def(key).map(|d| (d.key, value.to_string())).into_iter().collect(),
     }
 }
@@ -383,7 +448,24 @@ mod tests {
     use crate::settings::Settings;
 
     fn everything() -> Here {
-        Here { monitors: vec!["A".into(), "B".into()], rates: vec![165, 60], screen: Some((2560, 1440)), hz: Some(165), sound: vec!["Speakers".into()], dlss: true, fsr: true, xess: true, reflex: true, anti_lag: false, rtx: true, rays: true, known: true }
+        Here {
+            monitors: vec!["A".into(), "B".into()],
+            sizes: vec![(2560, 1440), (1024, 768), (3440, 1440)],
+            rates: vec![165, 60],
+            screen: Some((2560, 1440)),
+            hz: Some(165),
+            hdr: Some(true),
+            sound: vec!["Speakers".into()],
+            languages: vec!["en", "de"],
+            dlss: true,
+            fsr: true,
+            xess: true,
+            reflex: true,
+            anti_lag: false,
+            rtx: true,
+            rays: true,
+            known: true,
+        }
     }
     /// Both files as they come.
     fn files() -> (KvFile, KvFile) {
@@ -426,23 +508,34 @@ mod tests {
         for (i, k) in on_pages.iter().enumerate() {
             assert!(def(k).is_some() && !on_pages[..i].contains(k), "{k}");
         }
-        // (On the pages of saves and achievements, which have more than settings.)
+        // (On the launcher's first page, and on the pages of saves and achievements, which have more than settings.)
         for d in DEFS {
-            assert!(on_pages.contains(&d.key) || matches!(d.key, "save_backups" | "hidden_trophies"), "{}", d.key);
+            assert!(on_pages.contains(&d.key) || matches!(d.key, LANGUAGE | "save_backups" | "hidden_trophies"), "{}", d.key);
+        }
+        // Whatever the files hold has a row or is known to have none.
+        let (s, b) = files();
+        let bound = |k: &str| crate::bindings::CONTROLS.iter().any(|c| k == c.name || k.strip_prefix("pad.") == Some(c.name));
+        for (_, k, _) in s.entries().chain(b.entries()) {
+            assert!(def(&k).is_some() || HIDDEN.contains(&k.as_str()) || k.ends_with("_dir") || bound(&k), "{k}");
         }
     }
 
-    /// The owner's wish: short, and no colon or semicolon.
+    /// The owner's wish: short, and no colon or semicolon; and every one of them has its translations.
     #[test]
-    fn texts_are_short_and_plain() {
-        let mut texts: Vec<String> = PAGES.iter().flat_map(|p| [p.name.to_string(), p.help.to_string()]).collect();
+    fn texts_are_short_plain_and_listed() {
+        let mut texts: Vec<String> = PAGES.iter().flat_map(|p| [p.name.to_string(), p.help.to_string()]).chain([RESTART.to_string()]).collect();
         for d in DEFS {
             assert!(d.label.chars().count() <= 22, "{}", d.label);
             texts.extend([d.label.to_string(), d.help.to_string()]);
-            texts.extend(values(d.key, &everything(), "").into_iter().map(|v| v.1));
+            texts.extend(values(d.key, &Here { sound: vec![], monitors: vec![], ..everything() }, "").into_iter().map(|v| v.1));
         }
+        texts.extend(IDLE.iter().filter_map(|k| idle(k, |_| None, &Here { known: true, hdr: Some(false), monitors: vec!["A".into()], screen: Some((1920, 1080)), ..Here::default() })).map(str::to_string));
+        let names = ["PlayStation", "Xbox", "NVIDIA DLSS", "AMD FSR", "Intel XeSS", "NVIDIA Reflex", "Reflex + Boost", "AMD Anti-Lag 2"];
         for t in &texts {
-            assert!(!t.contains([':', ';']) && t.chars().count() <= 75, "{t}");
+            // (Shapes like 21:9 keep their colon; names, and numbers with what they count, are the same in every language.)
+            let same = names.contains(&t.as_str()) || languages::ALL.iter().any(|l| l.name == t) || t.chars().filter(|c| c.is_alphabetic()).count() <= 4 && t.starts_with(|c: char| c.is_ascii_digit());
+            assert!((same || !t.contains([':', ';'])) && t.chars().count() <= 100, "{t}");
+            assert!(same || crate::words::listed(t), "not in words/en.txt: {t}");
         }
     }
 
@@ -456,19 +549,22 @@ mod tests {
         };
         assert_eq!(at("frame_limit", "157"), (5, "157 (Custom)".into()));
         assert_eq!(at("frame_limit", "300"), (7, "300 (Custom)".into()));
-        assert_eq!(at("frame_limit", "display"), (7, "Display (165)".into()));
+        assert_eq!(at("frame_limit", "display"), (7, "Match Screen (165)".into()));
         assert_eq!(at("mouse_sensitivity_x", "1.0"), (9, "100 %".into()));
         assert_eq!(at("mouse_sensitivity_x", "0.65"), (6, "65 %".into()));
-        assert_eq!((at("mouse_sensitivity_y", "same"), at("mouse_sensitivity_y", "0.333")), ((0, "Same".into()), (4, "33.3 %".into())));
+        assert_eq!((at("mouse_sensitivity_y", "same"), at("mouse_sensitivity_y", "0.333")), ((0, "Same as Above".into()), (4, "33.3 %".into())));
         assert_eq!((at("save_backups", "none"), at("save_backups", "7")), ((0, "Off".into()), (2, "7".into())));
-        assert_eq!(at("render_resolution", "3440x1440").1, "3440 x 1440");
-        assert_eq!(at("volume", "37"), (8, "37 %".into()));
-        assert_eq!(at("aspect_ratio", "16:9").1, "16/9");
-        assert_eq!(at("low_latency", "reflex").1, "NVIDIA Reflex");
+        assert_eq!((at("render_resolution", "display").1, at("render_resolution", "3440x1440").1, at("render_resolution", "5120x1440").1), ("Automatic (2560 x 1440)".into(), "3440 x 1440 (Ultrawide)".into(), "5120 x 1440 (Super Ultrawide)".into()));
+        assert_eq!((at("render_resolution", "1360x764"), at("render_resolution", "2048x1152").1), ((3, "1360 x 764".into()), "2048 x 1152".into()));
+        assert_eq!((at("volume", "37"), at("field_of_view", "82"), at("texture_memory", "2048")), ((8, "37 %".into()), (6, "82".into()), (2, "2048 MB".into())));
+        assert_eq!((at("field_of_view", "68").1, at("detail", "ps4").1, at("shadows", "low").1, at("render_scale", "100").1), ("68 (Original)".into(), "100 % (Original)".into(), "60 %".into(), "100 % (Native)".into()));
+        assert_eq!((at("low_latency", "reflex").1, at("language", "de").1, at("in_between_frames", "2x").1), ("NVIDIA Reflex".into(), "Deutsch".into(), "2x".into()));
         // (On a PC without Reflex it reads as what it does.)
         assert_eq!(values("low_latency", &Here::default(), "boost")[1], ("boost".to_string(), "On".to_string()));
         assert_eq!(values("low_latency", &Here::default(), "antilag")[1], ("antilag".to_string(), "On".to_string()));
         assert_eq!(values("low_latency", &Here { anti_lag: true, ..Here::default() }, "antilag").last().unwrap().1, "AMD Anti-Lag 2");
+        // (Only the languages this copy has, and the one that is set.)
+        assert_eq!((values("language", &here, "auto").len(), values("language", &here, "ja").len(), values("language", &Here::default(), "auto").len()), (3, 4, languages::ALL.len() + 1));
     }
 
     #[test]
@@ -477,25 +573,48 @@ mod tests {
         assert_eq!((values(d.key, &none, "off").len(), values(d.key, &none, "on").len(), values(d.key, &everything(), "off").len()), (1, 2, 2));
         assert_eq!((help(d, &none), help(d, &everything()), help(d, &Here::default())), ("This graphics card has no ray tracing.", d.help, d.help));
         assert_eq!(help(def("volume").unwrap(), &none), "How loud the game is.");
+        // DLSS stands in the list of every RTX card, with NVIDIA's file or without.
+        let names = |h: &Here| values("upscaling", h, "off").into_iter().map(|v| v.0).collect::<Vec<_>>();
+        let bare = Here { rtx: true, fsr: true, known: true, ..Here::default() };
+        assert_eq!((names(&bare), names(&none)), (vec!["off".to_string(), "dlss".into(), "fsr".into()], vec!["off".to_string()]));
+        assert!(bare.lacks_dlss() && !everything().lacks_dlss() && !none.lacks_dlss());
+    }
+
+    #[test]
+    fn what_does_nothing_now_says_why() {
+        let (mut f, _) = files();
+        let here = everything();
+        let why = |f: &KvFile, k: &str| idle(k, |k| f.get(k).map(str::to_string), &here);
+        assert_eq!([why(&f, "refresh_rate"), why(&f, "upscaling_quality"), why(&f, "render_scale"), why(&f, "hud_width"), why(&f, "monitor")], [Some("Only used in Fullscreen."), Some("Only used with Upscaling."), None, Some("Only used on an ultrawide screen."), None]);
+        for (k, v) in [("display_mode", "fullscreen"), ("upscaling", "fsr"), ("hdr", "off"), ("render_resolution", "3440x1440"), ("pause_unfocused", "on")] {
+            f.set(k, v);
+        }
+        assert_eq!([why(&f, "refresh_rate"), why(&f, "upscaling_quality"), why(&f, "render_scale"), why(&f, "hud_width"), why(&f, "hdr")], [None, None, Some("Only used without Upscaling."), None, None]);
+        assert!(why(&f, "hdr_white").is_some() && why(&f, "mute_unfocused").is_some());
+        for k in PAGES.iter().flat_map(|p| p.keys) {
+            let why = idle(k, |k| f.get(k).map(str::to_string), &Here { known: true, hdr: Some(false), monitors: vec!["A".into()], ..Here::default() });
+            assert!(IDLE.contains(k) || why.is_none(), "{k}");
+            assert!(why.is_none_or(|w| REASONS.contains(&w)), "{k}");
+        }
     }
 
     /// The player's own mix of settings is named, but isn't among the steps to choose from.
     #[test]
     fn a_mix_of_ones_own() {
         let names = |now: &str| values(PRESET, &everything(), now).into_iter().map(|v| v.1).collect::<Vec<_>>();
-        assert_eq!((names("ps4"), names(CUSTOM)), (vec!["Low".to_string(), "PS4".into(), "High".into(), "Max".into()], vec!["Low".to_string(), "PS4".into(), "High".into(), "Max".into(), "Custom".into()]));
+        assert_eq!((names("ps4"), names(CUSTOM)), (vec!["Low".to_string(), "Original (PS4)".into(), "High".into(), "Max".into()], vec!["Low".to_string(), "Original (PS4)".into(), "High".into(), "Max".into(), "Custom".into()]));
     }
 
     #[test]
     fn what_older_files_say() {
         let of = |key: &str, v: &'static str| now(key, |_| Some(v.into()));
         assert_eq!((of("save_backups", "on"), of("save_backups", "off"), of("save_backups", "50")), ("20".into(), "none".into(), "50".into()));
-        assert_eq!((of("in_between_frames", "on"), of("in_between_frames", "off"), of("in_between_frames", "2")), ("auto".into(), "off".into(), "2".into()));
+        assert_eq!((of("in_between_frames", "on"), of("in_between_frames", "off"), of("in_between_frames", "2"), of("perf_overlay", "on")), ("auto".into(), "off".into(), "3x".into(), "detailed".into()));
     }
 
     #[test]
     fn what_a_pc_offers_is_read_as_it_was_written() {
-        let h = Here { monitors: vec![], rates: vec![], screen: None, hz: None, ..everything() };
+        let h = Here { monitors: vec![], sizes: vec![], rates: vec![], screen: None, hz: None, hdr: None, languages: vec![], ..everything() };
         assert_eq!(Here::read(&h.text()), h);
         assert_eq!(Here::read(""), Here::default());
     }

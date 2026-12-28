@@ -70,7 +70,7 @@ sysv! {
         ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed);
         if crate::ask::can() {
             let mut b = crate::ask::empty();
-            crate::ask::answers(&mut b, sotc_config::words::t(&format!("Something went wrong, error {code:#010x}.")), false);
+            crate::ask::answers(&mut b, sotc_config::words::t(&format!("Something went wrong ({code:#010x}).")), false);
             b.done = Box::new(|_| ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed));
             ERROR_DIALOG.store(DIALOG_RUNNING, Ordering::Relaxed);
             if !crate::ask::open(b) { ERROR_DIALOG.store(DIALOG_FINISHED, Ordering::Relaxed); }

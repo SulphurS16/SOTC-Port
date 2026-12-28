@@ -4,6 +4,7 @@
 //! and leave that setting at its default.
 
 use crate::kv::{KvFile, strip_comment};
+use crate::languages::{self, Language};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,13 +52,6 @@ pub enum FrameLimit {
     Fps(u32),
 }
 
-/// The system language the game is told (`system_code`, the first variant's
-/// code). This game keeps every language's menu and subtitle text in its pak
-/// archives (`text/**/<name>.<lang>.ctxt`; also cs, el, th, which system
-/// codes 23 and 27 did not select: English shown), and a language setting of
-/// its own (asked at its first start, Settings > Language): with it saved,
-/// the system language changes nothing -- german (code 4), czech and thai
-/// each showed the English menu (runs 20261027-150708, -150922, -151137).
 /// The picture's shape: the display's own, or a fixed ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aspect {
@@ -93,78 +87,61 @@ impl Aspect {
     }
 }
 
-/// Anti-aliasing: the game's own temporal AA, or an upscaler's at the same
-/// render resolution (image quality, not frame rate).
+/// A maker's upscaler in the place of the game's own temporal anti-aliasing (`upscaling`): from as large as the picture (its native AA) or from below that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AntiAliasing {
-    Game,
-    Fsr,
+pub enum Upscaling {
+    /// The game's own, at the size `render_scale` says.
+    Off,
     Dlss,
+    Fsr,
     Xess,
 }
 
-impl AntiAliasing {
-    pub const ALL: [AntiAliasing; 4] = [AntiAliasing::Game, AntiAliasing::Fsr, AntiAliasing::Dlss, AntiAliasing::Xess];
+impl Upscaling {
+    pub const ALL: [Upscaling; 4] = [Upscaling::Off, Upscaling::Dlss, Upscaling::Fsr, Upscaling::Xess];
 
     pub fn key(self) -> &'static str {
         match self {
-            AntiAliasing::Game => "game",
-            AntiAliasing::Fsr => "fsr",
-            AntiAliasing::Dlss => "dlss",
-            AntiAliasing::Xess => "xess",
+            Upscaling::Off => "off",
+            Upscaling::Dlss => "dlss",
+            Upscaling::Fsr => "fsr",
+            Upscaling::Xess => "xess",
         }
     }
 }
 
-/// Upscaling: the game renders below the output size and the anti-aliasing
-/// choice brings the picture up (DLSS, FSR or XeSS; the game's own TAA: its
-/// own smooth scaling), the HUD and menus drawn at the output size. Native:
-/// the render size is the output size (DLAA, FSR and XeSS Native AA).
+/// How large the scene is drawn for it (`upscaling_quality`), by the makers' own steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Upscaling {
+pub enum UpscalingQuality {
     Native,
-    UltraQuality,
     Quality,
     Balanced,
     Performance,
     UltraPerformance,
 }
 
-impl Upscaling {
-    pub const ALL: [Upscaling; 6] = [Upscaling::Native, Upscaling::UltraQuality, Upscaling::Quality, Upscaling::Balanced, Upscaling::Performance, Upscaling::UltraPerformance];
+impl UpscalingQuality {
+    pub const ALL: [UpscalingQuality; 5] = [UpscalingQuality::Native, UpscalingQuality::Quality, UpscalingQuality::Balanced, UpscalingQuality::Performance, UpscalingQuality::UltraPerformance];
 
     pub fn key(self) -> &'static str {
         match self {
-            Upscaling::Native => "native",
-            Upscaling::UltraQuality => "ultra_quality",
-            Upscaling::Quality => "quality",
-            Upscaling::Balanced => "balanced",
-            Upscaling::Performance => "performance",
-            Upscaling::UltraPerformance => "ultra_performance",
+            UpscalingQuality::Native => "native",
+            UpscalingQuality::Quality => "quality",
+            UpscalingQuality::Balanced => "balanced",
+            UpscalingQuality::Performance => "performance",
+            UpscalingQuality::UltraPerformance => "ultra_performance",
         }
     }
 
     /// The render size's fraction of the output size, per side (the
-    /// vendors' common ratios: 1.3x, 1.5x, 1.72x, 2x and 3x).
+    /// vendors' common ratios: 1.5x, 1.72x, 2x and 3x).
     pub fn scale(self) -> f32 {
         match self {
-            Upscaling::Native => 1.0,
-            Upscaling::UltraQuality => 0.77,
-            Upscaling::Quality => 0.667,
-            Upscaling::Balanced => 0.58,
-            Upscaling::Performance => 0.5,
-            Upscaling::UltraPerformance => 0.333,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Upscaling::Native => "Native",
-            Upscaling::UltraQuality => "Ultra Quality",
-            Upscaling::Quality => "Quality",
-            Upscaling::Balanced => "Balanced",
-            Upscaling::Performance => "Performance",
-            Upscaling::UltraPerformance => "Ultra Performance",
+            UpscalingQuality::Native => 1.0,
+            UpscalingQuality::Quality => 0.667,
+            UpscalingQuality::Balanced => 0.58,
+            UpscalingQuality::Performance => 0.5,
+            UpscalingQuality::UltraPerformance => 0.333,
         }
     }
 }
@@ -235,6 +212,35 @@ impl Bars {
     }
 }
 
+/// The performance overlay in a corner of the picture (`perf_overlay`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlay {
+    Off,
+    /// Only how many pictures a second are shown.
+    Fps,
+    Detailed,
+}
+
+impl Overlay {
+    pub const ALL: [Overlay; 3] = [Overlay::Off, Overlay::Fps, Overlay::Detailed];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Overlay::Off => "off",
+            Overlay::Fps => "fps",
+            Overlay::Detailed => "detailed",
+        }
+    }
+    /// (One switch for all of it until 2026-12-28.)
+    pub fn parse(v: &str) -> Option<Overlay> {
+        match v {
+            "on" | "yes" | "1" => Some(Overlay::Detailed),
+            "no" | "0" => Some(Overlay::Off),
+            _ => Overlay::ALL.into_iter().find(|o| o.key() == v),
+        }
+    }
+}
+
 /// Sizes of the HUD and the menus (percent of the game's), and how much of the picture stays free at each edge (percent).
 pub const UI_SIZE: std::ops::RangeInclusive<u32> = 50..=150;
 pub const EDGE_MAX: u32 = 10;
@@ -242,149 +248,18 @@ pub const EDGE_MAX: u32 = 10;
 /// The sizes offered for the sun's shadow maps.
 pub const SHADOW_MAPS: [u32; 3] = [1024, 2048, 4096];
 
-/// Field of view range (percent of the game's).
-pub const FOV_MIN: u32 = 50;
-pub const FOV_MAX: u32 = 150;
+/// Field of view, in degrees from side to side on a 16:9 screen: the game's own while playing (67.6 where one stands on the plain, 2026-12-28, `fov ?`), and how far it goes. (In percent of the game's
+/// until then.)
+pub const FOV: u32 = 68;
+pub const FOV_MIN: u32 = 60;
+pub const FOV_MAX: u32 = 110;
+/// What the game's own angles, from top to bottom, are to be multiplied by for so many degrees.
+pub fn fov_factor(degrees: u32) -> f32 {
+    let upright = |d: u32| ((d.clamp(FOV_MIN, FOV_MAX) as f32).to_radians() / 2.0).tan() * 9.0 / 16.0;
+    upright(degrees).atan() / upright(FOV).atan()
+}
 /// How far the camera may stand off, percent of the game's.
 pub const CAMERA_DISTANCE: std::ops::RangeInclusive<u32> = 70..=200;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Language {
-    English,
-    Spanish,
-    French,
-    Portuguese,
-    German,
-    Italian,
-    Dutch,
-    Russian,
-    Polish,
-    Finnish,
-    Swedish,
-    Danish,
-    Norwegian,
-    Turkish,
-    Arabic,
-    Japanese,
-    Korean,
-    ChineseTraditional,
-    ChineseSimplified,
-}
-
-impl Language {
-    pub const ALL: [Language; 19] = [
-        Language::English,
-        Language::Spanish,
-        Language::French,
-        Language::Portuguese,
-        Language::German,
-        Language::Italian,
-        Language::Dutch,
-        Language::Russian,
-        Language::Polish,
-        Language::Finnish,
-        Language::Swedish,
-        Language::Danish,
-        Language::Norwegian,
-        Language::Turkish,
-        Language::Arabic,
-        Language::Japanese,
-        Language::Korean,
-        Language::ChineseTraditional,
-        Language::ChineseSimplified,
-    ];
-
-    /// The settings.txt value.
-    pub fn key(self) -> &'static str {
-        match self {
-            Language::English => "english",
-            Language::Spanish => "spanish",
-            Language::French => "french",
-            Language::Portuguese => "portuguese",
-            Language::German => "german",
-            Language::Italian => "italian",
-            Language::Dutch => "dutch",
-            Language::Russian => "russian",
-            Language::Polish => "polish",
-            Language::Finnish => "finnish",
-            Language::Swedish => "swedish",
-            Language::Danish => "danish",
-            Language::Norwegian => "norwegian",
-            Language::Turkish => "turkish",
-            Language::Arabic => "arabic",
-            Language::Japanese => "japanese",
-            Language::Korean => "korean",
-            Language::ChineseTraditional => "chinese-traditional",
-            Language::ChineseSimplified => "chinese-simplified",
-        }
-    }
-
-    /// The language's variants, preferred first: the console's system-language
-    /// code and a three-letter code naming it (`variant_label`).
-    pub fn variants(self) -> &'static [(i32, &'static str)] {
-        match self {
-            Language::English => &[(1, "enu"), (18, "ene")],
-            Language::Spanish => &[(20, "esl"), (3, "ess")],
-            Language::French => &[(22, "frc"), (2, "frf")],
-            Language::Portuguese => &[(17, "ptb"), (7, "ptp")],
-            Language::German => &[(4, "ger")],
-            Language::Italian => &[(5, "ita")],
-            Language::Dutch => &[(6, "dut")],
-            Language::Russian => &[(8, "rus")],
-            Language::Polish => &[(16, "pol")],
-            Language::Finnish => &[(12, "fin")],
-            Language::Swedish => &[(13, "swe")],
-            Language::Danish => &[(14, "dan")],
-            Language::Norwegian => &[(15, "nor")],
-            Language::Turkish => &[(19, "tur")],
-            Language::Arabic => &[(21, "ara")],
-            Language::Japanese => &[(0, "jpn")],
-            Language::Korean => &[(9, "kor")],
-            Language::ChineseTraditional => &[(10, "zht")],
-            Language::ChineseSimplified => &[(11, "zhc")],
-        }
-    }
-
-    /// The name shown to players, in that language (its preferred variant).
-    pub fn label(self) -> &'static str {
-        variant_label(self.variants()[0].1)
-    }
-
-    /// The console's system-language code of the preferred variant.
-    pub fn system_code(self) -> i32 {
-        self.variants()[0].0
-    }
-}
-
-/// The name of a language variant (archive code), in that language.
-pub fn variant_label(code: &str) -> &'static str {
-    match code {
-        "enu" => "English",
-        "ene" => "English (UK)",
-        "esl" => "Español (Latinoamérica)",
-        "ess" => "Español (España)",
-        "frc" => "Français (Canada)",
-        "frf" => "Français",
-        "ptb" => "Português (Brasil)",
-        "ptp" => "Português (Portugal)",
-        "ger" => "Deutsch",
-        "ita" => "Italiano",
-        "dut" => "Nederlands",
-        "rus" => "Русский",
-        "pol" => "Polski",
-        "fin" => "Suomi",
-        "swe" => "Svenska",
-        "dan" => "Dansk",
-        "nor" => "Norsk",
-        "tur" => "Türkçe",
-        "ara" => "العربية",
-        "jpn" => "日本語",
-        "kor" => "한국어",
-        "zht" => "繁體中文",
-        "zhc" => "简体中文",
-        _ => "?",
-    }
-}
 
 /// The audio's channels: as many as the sound device has (auto), or always
 /// stereo, 5.1 or 7.1 (then fitted to the device's).
@@ -437,21 +312,24 @@ pub enum Between {
     Always(u32),
 }
 impl Between {
+    /// (By how many times the game's own frames there are: "2x" has one between two.)
     pub fn key(self) -> &'static str {
         match self {
             Between::Off => "off",
             Between::Auto => "auto",
-            Between::Always(1) => "1",
-            Between::Always(2) => "2",
-            Between::Always(_) => "3",
+            Between::Always(1) => "2x",
+            Between::Always(2) => "3x",
+            Between::Always(_) => "4x",
         }
     }
-    /// ("on" is what it was called before there were numbers.)
+    /// ("on" is what it was called before there were numbers; 1, 2 and 3 were how many lie between two, until 2026-12-28.)
     pub fn parse(v: &str) -> Option<Between> {
         Some(match v {
             "off" | "no" | "0" => Between::Off,
             "auto" | "on" | "yes" => Between::Auto,
-            "1" | "2" | "3" => Between::Always(v.parse().ok()?),
+            "2x" | "1" => Between::Always(1),
+            "3x" | "2" => Between::Always(2),
+            "4x" | "3" => Between::Always(3),
             _ => return None,
         })
     }
@@ -495,14 +373,15 @@ pub fn render_size_ok((w, h): (u32, u32)) -> bool {
 /// Sizes of the game's budget for textures, MiB; its own is the last.
 pub const TEXTURE_MEMORY: std::ops::RangeInclusive<u32> = 384..=5120;
 
-/// How much larger than the display the picture may be drawn (percent, `render_scale`), as far as RENDER_MAX lets it.
+/// How large the scene is drawn without an upscaler, of the picture each way (percent, `render_scale`): above 100 as far as RENDER_MAX lets it.
+pub const RENDER_SCALE_MIN: u32 = 50;
 pub const RENDER_SCALE_MAX: u32 = 200;
 /// The largest of those that still changes something on a display so high.
 pub fn render_scale_max(h: u32) -> u32 {
     (RENDER_MAX.1 * 100 / h.max(1)).clamp(100, RENDER_SCALE_MAX)
 }
 
-/// The render size below `output` by `scale` (an upscaling mode): its width
+/// The render size below `output` by `scale`: its width
 /// a multiple of 16 and its height even, the output's shape kept, within the
 /// accepted range.
 pub fn scaled_render_size(output: (u32, u32), scale: f32) -> (u32, u32) {
@@ -532,11 +411,17 @@ pub fn render_size_shaped(w: u32, h: u32, ratio: Option<(u32, u32)>) -> (u32, u3
 }
 
 /// The windowed client size on a monitor with work area `work`: the
-/// configured size (within the work area), else the largest 16:9 size
+/// resolution the player chose, or the size they pulled the window to
+/// (within the work area), else the largest 16:9 size
 /// within 3/4 of the work area (exactly 16:9, width a multiple of 32: the
 /// display render size is then the window's).
 pub fn window_size(s: &Settings, work: (u32, u32)) -> (u32, u32) {
     let (ww, wh) = work;
+    if let Some((w, h)) = s.render_resolution {
+        // (As large as fits, in its own shape.)
+        let k = (ww as f32 / w as f32).min(wh as f32 / h as f32).min(1.0);
+        return if k < 1.0 { ((w as f32 * k) as u32 & !1, (h as f32 * k) as u32 & !1) } else { (w, h) };
+    }
     if s.window_width >= 320 && s.window_height >= 180 {
         return (s.window_width.min(ww), s.window_height.min(wh));
     }
@@ -559,14 +444,13 @@ pub struct Settings {
     /// The size the game renders at; None = the display's (16:9 inside the
     /// fullscreen mode, the monitor, or the window's client area).
     pub render_resolution: Option<(u32, u32)>,
-    /// With `render_resolution = display`: the picture drawn so much larger and brought down to it (percent, 100-RENDER_SCALE_MAX).
+    /// Without an upscaler: the scene drawn so much larger or smaller than the picture (percent, RENDER_SCALE_MIN-RENDER_SCALE_MAX).
     pub render_scale: u32,
     pub vsync: VSync,
     pub scaling: Scaling,
     pub filter: Filter,
     pub frame_limit: FrameLimit,
-    /// The performance overlay in a corner of the picture: frame rate, 1 % low, frame time, load.
-    pub perf_overlay: bool,
+    pub perf_overlay: Overlay,
     /// Pictures between the game's own frames.
     pub in_between_frames: Between,
     pub low_latency: LowLatency,
@@ -588,7 +472,7 @@ pub struct Settings {
     /// Master volume 0-100.
     pub volume: u32,
     pub aspect: Aspect,
-    /// Field of view, percent of the game's (FOV_MIN-FOV_MAX).
+    /// Field of view, degrees (FOV_MIN-FOV_MAX; the game's own: FOV).
     pub field_of_view: u32,
     /// How far the camera stands off who it follows, percent of the game's (CAMERA_DISTANCE).
     pub camera_distance: u32,
@@ -604,9 +488,8 @@ pub struct Settings {
     pub depth_of_field: bool,
     pub bloom: bool,
     pub vignette: bool,
-    pub anti_aliasing: AntiAliasing,
-    /// Rendering below the output size, brought up by `anti_aliasing`.
     pub upscaling: Upscaling,
+    pub upscaling_quality: UpscalingQuality,
     /// Anisotropic filtering forced on the game's textures: 2-16, 0 the game's own.
     pub texture_filtering: u32,
     /// Video memory the game's textures may take, MiB (0: by the card, TEXTURE_MEMORY).
@@ -630,7 +513,8 @@ pub struct Settings {
     pub save_backups: u32,
     /// Where `saves` and `save-backups` live; None: the user folder.
     pub save_dir: Option<PathBuf>,
-    pub language: Language,
+    /// The game's language; None: the system's.
+    pub language: Option<&'static Language>,
     pub game_dir: Option<PathBuf>,
     pub update_dir: Option<PathBuf>,
 }
@@ -646,15 +530,13 @@ impl Default for Settings {
             refresh_rate: 0,
             render_resolution: None,
             render_scale: 100,
-            vsync: VSync::On,
+            // (Off since 2026-12-28, the owner's word: it reacts fastest.)
+            vsync: VSync::Off,
             scaling: Scaling::Fit,
             filter: Filter::Bicubic,
             frame_limit: FrameLimit::Display,
-            perf_overlay: false,
+            perf_overlay: Overlay::Off,
             in_between_frames: Between::Auto,
-            // (Skip: on a first play, waiting for each new effect's compile
-            // made a walk at Valus present 42 frames in 75 s against 139 --
-            // run 20261102-023511.)
             low_latency: LowLatency::On,
             button_prompts: ButtonPrompts::Auto,
             audio_channels: AudioChannels::Auto,
@@ -669,7 +551,7 @@ impl Default for Settings {
             gpu: "auto".into(),
             volume: 100,
             aspect: Aspect::Display,
-            field_of_view: 100,
+            field_of_view: FOV,
             camera_distance: 100,
             hud_size: 100,
             menu_size: 100,
@@ -681,8 +563,8 @@ impl Default for Settings {
             depth_of_field: true,
             bloom: true,
             vignette: true,
-            anti_aliasing: AntiAliasing::Game,
-            upscaling: Upscaling::Native,
+            upscaling: Upscaling::Off,
+            upscaling_quality: UpscalingQuality::Quality,
             texture_filtering: 0,
             texture_memory: 0,
             detail: Quality::Ps4,
@@ -695,7 +577,7 @@ impl Default for Settings {
             skip_logos: false,
             save_backups: crate::saves::KEEP,
             save_dir: None,
-            language: Language::English,
+            language: None,
             game_dir: None,
             update_dir: None,
         }
@@ -720,19 +602,19 @@ resolution = desktop
 refresh_rate = desktop
 # The size of the picture, display or a size such as 1920x1080
 render_resolution = display
-# Draws the picture larger than it is shown, 100 to 200 percent
+# Without upscaling, 50 to 200 percent, higher is sharper, lower is faster
 render_scale = 100
 # on, off or fast
-vsync = on
+vsync = off
 # How the picture fits a window of another shape, fit or stretch
 scaling = fit
 # How the picture is enlarged, bicubic, smooth or sharp
 filter = bicubic
-# The most frames per second, display, none or a number from 20 to 1000
+# The highest FPS, frames in between included, display, none or a number from 20 to 1000
 frame_limit = display
-# Shows the frame rate in the corner
+# Shows the FPS in the corner, off, fps or detailed
 perf_overlay = off
-# Draws more frames for smoother motion when the card has time, off, auto, 1, 2 or 3
+# Extra real frames drawn by the graphics card, off, auto, 2x, 3x or 4x
 in_between_frames = auto
 # off, on, reflex, boost or antilag
 low_latency = on
@@ -757,8 +639,8 @@ gpu = auto
 volume = 100
 # display, 16:9, 16:10, 21:9 or 32:9
 aspect_ratio = display
-# Percent of the game's own, 50 to 150
-field_of_view = 100
+# In degrees, 60 to 110
+field_of_view = 68
 # Percent of the game's own, 70 to 200
 camera_distance = 100
 # Percent of the game's own, 50 to 150
@@ -776,11 +658,10 @@ film_grain = on
 depth_of_field = on
 bloom = on
 vignette = on
-# game, fsr, dlss or xess
-anti_aliasing = game
-# Draws the picture smaller than it is shown
-# native, ultra_quality, quality, balanced, performance or ultra_performance
-upscaling = native
+# off, dlss, fsr or xess
+upscaling = off
+# native, quality, balanced, performance or ultra_performance
+upscaling_quality = quality
 # game, 2x, 4x, 8x or 16x
 texture_filtering = game
 # auto, or megabytes from 384 to 5120
@@ -803,13 +684,49 @@ intro_logos = show
 save_backups = 20
 # The folder for saves, empty is the port's own
 save_dir =
-# english, spanish, french, portuguese, german, italian, dutch, russian, polish, finnish, swedish, danish, norwegian,
-# turkish, arabic, japanese, korean, chinese-traditional or chinese-simplified, until one is chosen in the game
-language = english
+# auto, en, en-gb, de, fr, it, es, es-419, pt, pt-br, nl, da, fi, no, sv, pl, tr, ru, ar, th, ja, ko, zh or zh-mo
+language = auto
 # The folder of the game
 game_dir =
 update_dir =
 ";
+
+/// A file from before 2026-12-28, by its `anti_aliasing`, which is gone: what it says as it is said now. (Whoever writes a setting into a file has it renewed first; whoever reads one, what was read.)
+/// The makers' upscalers have a setting and a quality of their own since, the render scale is there without them only, the view has degrees, and a language is called as its text files are.
+pub fn renew(f: &mut KvFile) {
+    let of = |f: &KvFile, k: &str| f.get(k).map(|v| strip_comment(v).trim().to_ascii_lowercase()).unwrap_or_default();
+    let by = of(f, "anti_aliasing");
+    if by.is_empty() {
+        return;
+    }
+    f.remove("anti_aliasing");
+    let step = match of(f, "upscaling").as_str() {
+        "ultra_quality" => "quality".to_string(),
+        s if UpscalingQuality::ALL.iter().any(|q| q.key() == s) => s.to_string(),
+        _ => "native".to_string(),
+    };
+    if by == "game" {
+        // (The game's own drew the picture smaller as well: so large now.)
+        let small = UpscalingQuality::ALL.iter().find(|q| q.key() == step).map_or(1.0, |q| q.scale());
+        if small < 0.99 {
+            f.set("render_scale", &((small * 10.0).round() as u32 * 10).max(RENDER_SCALE_MIN).to_string());
+        }
+        f.set("upscaling", "off");
+        f.set("upscaling_quality", "quality");
+    } else {
+        f.set("upscaling", &by);
+        f.set("upscaling_quality", &step);
+        f.set("render_scale", "100");
+    }
+    // (A share of the game's own angle until then.)
+    let view = of(f, "field_of_view").trim_end_matches('%').trim().parse::<f32>().unwrap_or(100.0) / 100.0;
+    let upright = ((FOV as f32).to_radians() / 2.0).tan() * 9.0 / 16.0;
+    let degrees = 2.0 * ((upright.atan() * view).tan() * 16.0 / 9.0).atan().to_degrees();
+    f.set("field_of_view", &(degrees.round() as u32).clamp(FOV_MIN, FOV_MAX).to_string());
+    if let Some(l) = languages::of(&of(f, "language")) {
+        f.set("language", l.code);
+    }
+}
 
 impl Settings {
     /// Settings from a file's text over the defaults, with a message per
@@ -819,6 +736,8 @@ impl Settings {
     }
 
     pub fn from_kv(f: &KvFile) -> (Settings, Vec<String>) {
+        let mut f = f.clone();
+        renew(&mut f);
         let mut s = Settings::default();
         let mut errs = Vec::new();
         for (_, k, raw) in f.entries() {
@@ -876,9 +795,9 @@ impl Settings {
                         }
                     }
                 }
-                "render_scale" => match num(lv.trim_end_matches('%').trim()).filter(|n| (100..=RENDER_SCALE_MAX).contains(n)) {
+                "render_scale" => match num(lv.trim_end_matches('%').trim()).filter(|n| (RENDER_SCALE_MIN..=RENDER_SCALE_MAX).contains(n)) {
                     Some(n) => s.render_scale = n,
-                    None => errs.push(bad(&format!("100-{RENDER_SCALE_MAX}"))),
+                    None => errs.push(bad(&format!("{RENDER_SCALE_MIN}-{RENDER_SCALE_MAX}"))),
                 },
                 "vsync" => match lv.as_str() {
                     "on" | "fifo" => s.vsync = VSync::On,
@@ -911,12 +830,11 @@ impl Settings {
                 },
                 "in_between_frames" => match Between::parse(&lv) {
                     Some(b) => s.in_between_frames = b,
-                    None => errs.push(bad("off, auto, 1, 2 or 3")),
+                    None => errs.push(bad("off, auto, 2x, 3x or 4x")),
                 },
-                "perf_overlay" => match lv.as_str() {
-                    "on" | "yes" | "1" => s.perf_overlay = true,
-                    "off" | "no" | "0" => s.perf_overlay = false,
-                    _ => errs.push(bad("on or off")),
+                "perf_overlay" => match Overlay::parse(&lv) {
+                    Some(o) => s.perf_overlay = o,
+                    None => errs.push(bad("off, fps or detailed")),
                 },
                 "hdr" => match lv.as_str() {
                     "auto" | "on" => s.hdr = true,
@@ -965,7 +883,7 @@ impl Settings {
                     Some(&a) => s.aspect = a,
                     None => errs.push(bad("display, 16:9, 16:10, 21:9 or 32:9")),
                 },
-                "field_of_view" => match num(lv.trim_end_matches('%').trim()).filter(|n| (FOV_MIN..=FOV_MAX).contains(n)) {
+                "field_of_view" => match num(&lv).filter(|n| (FOV_MIN..=FOV_MAX).contains(n)) {
                     Some(n) => s.field_of_view = n,
                     None => errs.push(bad(&format!("{FOV_MIN}-{FOV_MAX}"))),
                 },
@@ -1004,13 +922,13 @@ impl Settings {
                     }
                     _ => errs.push(bad("on or off")),
                 },
-                "anti_aliasing" => match AntiAliasing::ALL.iter().find(|a| a.key() == lv) {
-                    Some(&a) => s.anti_aliasing = a,
-                    None => errs.push(bad("game, fsr, dlss or xess")),
+                "upscaling" => match Upscaling::ALL.iter().find(|a| a.key() == lv) {
+                    Some(&a) => s.upscaling = a,
+                    None => errs.push(bad("off, dlss, fsr or xess")),
                 },
-                "upscaling" => match Upscaling::ALL.iter().find(|u| u.key() == lv.replace(' ', "_")) {
-                    Some(&u) => s.upscaling = u,
-                    None => errs.push(bad("native, ultra_quality, quality, balanced, performance or ultra_performance")),
+                "upscaling_quality" => match UpscalingQuality::ALL.iter().find(|u| u.key() == lv.replace(' ', "_")) {
+                    Some(&u) => s.upscaling_quality = u,
+                    None => errs.push(bad("native, quality, balanced, performance or ultra_performance")),
                 },
                 "save_backups" => match lv.as_str() {
                     "none" | "off" | "0" => s.save_backups = 0,
@@ -1056,10 +974,10 @@ impl Settings {
                         None => errs.push(bad("game, 2x, 4x, 8x or 16x")),
                     },
                 },
-                // (The first four also by their first two letters, as before.)
-                "language" => match Language::ALL.iter().enumerate().find(|&(i, l)| l.key() == lv || (i < 4 && l.key()[..2] == lv)) {
-                    Some((_, &l)) => s.language = l,
-                    None => errs.push(bad("english, spanish, french, portuguese, german, italian, japanese, ... (the file's comment lists them)")),
+                "language" if lv.is_empty() || lv == languages::AUTO => s.language = None,
+                "language" => match languages::of(&lv) {
+                    Some(l) => s.language = Some(l),
+                    None => errs.push(bad("auto, en, de, fr, ... (the file's comment lists them)")),
                 },
                 "game_dir" => s.game_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
                 "update_dir" => s.update_dir = (!v.is_empty()).then(|| PathBuf::from(v)),
@@ -1114,7 +1032,7 @@ impl Settings {
             FrameLimit::Fps(n) => n.to_string(),
         };
         f.set("frame_limit", &limit);
-        f.set("perf_overlay", if self.perf_overlay { "on" } else { "off" });
+        f.set("perf_overlay", self.perf_overlay.key());
         f.set("in_between_frames", self.in_between_frames.key());
         f.set("low_latency", self.low_latency.key());
         f.set("button_prompts", self.button_prompts.key());
@@ -1143,8 +1061,8 @@ impl Settings {
         f.set("ray_traced_shadows", on_off(self.ray_traced_shadows));
         f.set("ray_traced_occlusion", on_off(self.ray_traced_occlusion));
         f.set("vignette", on_off(self.vignette));
-        f.set("anti_aliasing", self.anti_aliasing.key());
         f.set("upscaling", self.upscaling.key());
+        f.set("upscaling_quality", self.upscaling_quality.key());
         f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
         f.set("texture_memory", &if self.texture_memory == 0 { "auto".to_string() } else { self.texture_memory.to_string() });
         f.set("detail", self.detail.key());
@@ -1155,7 +1073,7 @@ impl Settings {
         f.set("intro_logos", if self.skip_logos { "skip" } else { "show" });
         f.set("save_backups", &if self.save_backups == 0 { "none".to_string() } else { self.save_backups.to_string() });
         f.set("save_dir", &self.save_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
-        f.set("language", self.language.key());
+        f.set("language", self.language.map_or(languages::AUTO, |l| l.code));
         f.set("game_dir", &self.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
         f.set("update_dir", &self.update_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
     }
@@ -1167,6 +1085,7 @@ impl Settings {
         if f.entries().next().is_none() {
             f = KvFile::parse(TEMPLATE);
         }
+        renew(&mut f);
         self.store(&mut f);
         f.save(path)
     }
@@ -1210,30 +1129,47 @@ mod tests {
             assert_eq!((s.save_backups, errs.len()), (n, 0), "{v}");
         }
         assert_eq!(Settings::parse("save_backups = 500\n").1.len(), 1);
-        for (v, b) in [("on", Between::Auto), ("off", Between::Off), ("2", Between::Always(2))] {
+        for (v, b) in [("on", Between::Auto), ("off", Between::Off), ("2", Between::Always(2)), ("2x", Between::Always(1)), ("4x", Between::Always(3))] {
             assert_eq!(Settings::parse(&format!("in_between_frames = {v}\n")).0.in_between_frames, b, "{v}");
+        }
+        for (v, o) in [("on", Overlay::Detailed), ("off", Overlay::Off), ("fps", Overlay::Fps)] {
+            assert_eq!(Settings::parse(&format!("perf_overlay = {v}\n")).0.perf_overlay, o, "{v}");
         }
     }
 
+    /// A file from before the upscalers had a setting of their own means the same as it did; one from after isn't touched.
     #[test]
-    fn languages_and_their_variants() {
-        // (The first four also by two letters: "po" is Portuguese, not Polish.)
-        for (v, l) in [("sp", Language::Spanish), ("po", Language::Portuguese), ("german", Language::German), ("japanese", Language::Japanese), ("chinese-simplified", Language::ChineseSimplified)] {
+    fn a_file_from_before_is_renewed() {
+        let of = |t: &str| {
+            let (s, errs) = Settings::parse(t);
+            assert!(errs.is_empty(), "{errs:?}");
+            (s.upscaling, s.upscaling_quality, s.render_scale, s.field_of_view, s.language.map(|l| l.code))
+        };
+        assert_eq!(of("anti_aliasing = game\nupscaling = native\nrender_scale = 150\nfield_of_view = 100\nlanguage = german\n"), (Upscaling::Off, UpscalingQuality::Quality, 150, FOV, Some("de")));
+        assert_eq!(of("anti_aliasing = dlss\nupscaling = ultra_quality\nfield_of_view = 120\nlanguage = english\n"), (Upscaling::Dlss, UpscalingQuality::Quality, 100, 79, Some("en")));
+        assert_eq!(of("anti_aliasing = game\nupscaling = performance\nfield_of_view = 50\n"), (Upscaling::Off, UpscalingQuality::Quality, 50, FOV_MIN, None));
+        assert_eq!(of("upscaling = fsr\nupscaling_quality = balanced\nrender_scale = 70\nfield_of_view = 100\n"), (Upscaling::Fsr, UpscalingQuality::Balanced, 70, 100, None));
+        // Written back it is a file of today's, with its other lines.
+        let mut f = KvFile::parse("# mine\nanti_aliasing = fsr # soft\nupscaling = balanced\nvolume = 70\n");
+        renew(&mut f);
+        let once = f.text();
+        renew(&mut f);
+        assert!(f.text() == once && once.starts_with("# mine") && f.get("anti_aliasing").is_none() && f.get("volume") == Some("70") && f.get("upscaling") == Some("fsr"), "{once}");
+    }
+
+    #[test]
+    fn the_view_in_degrees() {
+        assert!((fov_factor(FOV) - 1.0).abs() < 1e-6 && fov_factor(FOV_MIN) < 0.9 && fov_factor(FOV_MAX) > 1.4);
+    }
+
+    #[test]
+    fn languages() {
+        for (v, l) in [("spanish", Some("es-419")), ("de", Some("de")), ("Zh-MO", Some("zh-mo")), ("auto", None), ("", None)] {
             let (s, errs) = Settings::parse(&format!("language = {v}\n"));
             assert!(errs.is_empty(), "{v}: {errs:?}");
-            assert_eq!(s.language, l, "{v}");
+            assert_eq!(s.language.map(|l| l.code), l, "{v}");
         }
         assert_eq!(Settings::parse("language = klingon\n").1.len(), 1);
-        assert_eq!(Language::English.system_code(), 1);
-        assert_eq!(variant_label("ene"), "English (UK)");
-        assert_eq!(Language::Japanese.label(), "日本語");
-        // Every variant's code is a distinct system-language code.
-        let mut codes: Vec<i32> = Language::ALL.iter().flat_map(|l| l.variants().iter().map(|v| v.0)).collect();
-        let n = codes.len();
-        codes.sort_unstable();
-        codes.dedup();
-        assert_eq!(codes.len(), n);
-        assert_eq!(codes, (0..=22).collect::<Vec<i32>>());
         // (A file from before the launcher setting was dropped still loads.)
         assert!(Settings::parse("close_launcher = on\n").1.is_empty());
     }
@@ -1262,13 +1198,13 @@ mod tests {
         assert_eq!(render_size_shaped(1920, 1200, Some((16, 10))), (1920, 1200));
         // Upscaling's render sizes: the output's shape, width a multiple of
         // 16, at least the accepted minimum.
-        assert_eq!(scaled_render_size((1920, 1080), Upscaling::Quality.scale()), (1280, 720));
-        assert_eq!(scaled_render_size((1920, 1080), Upscaling::Performance.scale()), (960, 540));
-        assert_eq!(scaled_render_size((1920, 1080), Upscaling::UltraPerformance.scale()), (640, 360));
-        assert_eq!(scaled_render_size((1920, 1080), Upscaling::Balanced.scale()), (1104, 620));
-        assert_eq!(scaled_render_size((3840, 2160), Upscaling::Quality.scale()), (2560, 1440));
-        assert_eq!(scaled_render_size((2560, 1080), Upscaling::Quality.scale()), (1696, 714));
-        assert_eq!(scaled_render_size((1280, 720), Upscaling::UltraPerformance.scale()), (640, 360));
+        assert_eq!(scaled_render_size((1920, 1080), UpscalingQuality::Quality.scale()), (1280, 720));
+        assert_eq!(scaled_render_size((1920, 1080), UpscalingQuality::Performance.scale()), (960, 540));
+        assert_eq!(scaled_render_size((1920, 1080), UpscalingQuality::UltraPerformance.scale()), (640, 360));
+        assert_eq!(scaled_render_size((1920, 1080), UpscalingQuality::Balanced.scale()), (1104, 620));
+        assert_eq!(scaled_render_size((3840, 2160), UpscalingQuality::Quality.scale()), (2560, 1440));
+        assert_eq!(scaled_render_size((2560, 1080), UpscalingQuality::Quality.scale()), (1696, 714));
+        assert_eq!(scaled_render_size((1280, 720), UpscalingQuality::UltraPerformance.scale()), (640, 360));
         // Automatic windows render 1:1 (work areas of 2560x1440, 1920x1080
         // and 1366x768 screens).
         let s = Settings::default();
@@ -1277,6 +1213,9 @@ mod tests {
             assert_eq!(render_size_for(w, h), (w, h), "{work:?}");
         }
         assert_eq!(window_size(&s, (2560, 1392)), (1856, 1044));
+        // One of the player's own is the window's, too.
+        let of = |z| window_size(&Settings { render_resolution: Some(z), window_width: 700, window_height: 400, ..Settings::default() }, (2560, 1392));
+        assert_eq!((of((1920, 1080)), of((2560, 1440)), of((3440, 1440))), ((1920, 1080), (2474, 1392), (2560, 1070)));
     }
 
     #[test]
@@ -1288,10 +1227,10 @@ mod tests {
             render_resolution: Some((1280, 720)),
             render_scale: 150,
             refresh_rate: 60,
-            vsync: VSync::Off,
+            vsync: VSync::Fast,
             filter: Filter::Sharp,
             aspect: Aspect::R21x9,
-            field_of_view: 115,
+            field_of_view: 95,
             camera_distance: 130,
             hud_size: 80,
             menu_size: 110,
@@ -1301,8 +1240,11 @@ mod tests {
             motion_blur: false,
             bloom: false,
             vignette: false,
-            anti_aliasing: AntiAliasing::Fsr,
-            upscaling: Upscaling::Balanced,
+            upscaling: Upscaling::Fsr,
+            upscaling_quality: UpscalingQuality::Balanced,
+            perf_overlay: Overlay::Fps,
+            in_between_frames: Between::Always(2),
+            language: languages::of("ja"),
             detail: Quality::Ultra,
             shadows: Quality::Low,
             shadow_maps: 2048,

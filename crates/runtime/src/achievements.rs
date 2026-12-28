@@ -156,7 +156,7 @@ pub fn names_from(chosen: &std::path::Path) {
     match r {
         Ok(n) => {
             crate::info!("achievements: {n} texts taken from {}", chosen.display());
-            notice("Trophy Names", "The trophies have their names from the next start on.");
+            notice("Trophy Names", "Restart the game to see the names.");
         }
         Err((short, why)) => {
             crate::warn!("achievements: no names: {why}");
@@ -515,7 +515,7 @@ const SHOWN: Duration = Duration::from_secs(6);
 /// A trophy unlocked for the first time: its pop-up for six seconds, after
 /// the ones before it; the PC menu's hidden rows learn of it.
 pub fn unlocked(id: u32) {
-    crate::pcmenu::trophies_changed();
+    crate::pcmenu::texts_changed();
     show(Popup::Trophy(id));
 }
 

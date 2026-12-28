@@ -31,6 +31,7 @@ pub fn probe() -> Hardware {
         }
     }
     if let Some(c) = gpu(true) {
+        h.dlss = crate::upscale::is_rtx(c.vendor, &c.name) && sotc_config::paths::Paths::current().upscalers().iter().any(|d| d.join("nvngx_dlss.dll").is_file());
         h.gpu_name = c.name;
         h.gpu_vendor = c.vendor;
         h.discrete = c.discrete;

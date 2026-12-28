@@ -154,7 +154,7 @@ pub const CONTROLS: &[ControlInfo] = &[
     ci("ls_down", Control::Stick(Stick::LDown), "Move Back"),
     ci("ls_left", Control::Stick(Stick::LLeft), "Move Left"),
     ci("ls_right", Control::Stick(Stick::LRight), "Move Right"),
-    ci("walk", Control::Walk, "Walk (Hold)"),
+    ci("walk", Control::Walk, "Walk"),
     ci("cross", Control::Button(BTN_CROSS), "Jump, Confirm"),
     ci("square", Control::Button(BTN_SQUARE), "Attack"),
     ci("r2", Control::Button(BTN_R2), "Grab"),

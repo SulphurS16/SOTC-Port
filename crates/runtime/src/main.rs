@@ -93,6 +93,8 @@ pub struct Config {
     pub launcher: bool,
     /// Not to be played: compiles what play needs for this graphics card and ends (`--prepare`, `native::prepare`).
     pub prepare: bool,
+    /// Not even that: says whether it is all there (`--prepared`).
+    pub looks: bool,
     /// Player-facing message boxes (off with `--no-dialogs` and in scripted
     /// or development runs).
     pub dialogs: bool,
@@ -166,6 +168,7 @@ Shadow of the Colossus - an unofficial PC port. Start sotc-launcher.exe, or sotc
   --probe-hardware               says what a first start would choose for this PC, and ends
   --this-pc                      says what this PC offers, for the launcher, and ends
   --prepare                      compiles the game's shaders for this PC's graphics card and ends; says how far it is
+  --prepared                     says `ready` if all of them are there
   --version, --help";
 
 fn parse_args() -> Config {
@@ -185,7 +188,7 @@ fn parse_args() -> Config {
     let mut safe_mode = false;
     let mut launcher = false;
     let mut no_dialogs = false;
-    let mut prepare = false;
+    let (mut prepare, mut looks) = (false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -268,6 +271,7 @@ fn parse_args() -> Config {
             // (Its Play Now, with programs still to be made: the loading screen waits for them, `native::hold`.)
             "--unprepared" => {}
             "--prepare" => (prepare, headless, no_dialogs) = (true, true, true),
+            "--prepared" => (looks, headless, no_dialogs) = (true, true, true),
             "--no-dialogs" => no_dialogs = true,
             other => early_failure(&format!("unknown argument '{other}'")),
         }
@@ -289,7 +293,7 @@ fn parse_args() -> Config {
         title_defaults.push("+r_EnableXPR=0".to_string());
     }
     title_defaults.extend(native::title_args());
-    Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, prepare, dialogs, title_defaults, title_args }
+    Config { paths, game, update, no_update, seconds, trace, lenient, debug, headless, control, safe_mode, launcher, prepare, looks, dialogs, title_defaults, title_args }
 }
 
 /// The folders mounted at /app0, highest priority first: the game's update, where it lies in a folder of its own, over the game. The game's from the command line, then settings.txt, then
@@ -781,13 +785,18 @@ fn command(line: &str) {
             _ => Err("set <setting> <value>, as in settings.txt".to_string()),
         },
         "upscaler" => {
-            // `upscaler <game|fsr|dlss|xess>`: the anti-aliasing (as the PC
-            // menu's row; `tune ups_jitter`, `ups_mv` for its conventions).
+            // `upscaler <off|fsr|dlss|xess>`: which one (as the PC menu's row, but for
+            // the scene's size; `tune ups_jitter`, `ups_mv` for its conventions).
             // `upscaler mask <percent>`: how much it is told of rain, smoke and the like.
+            // `upscaler told`: how many of FSR's views were kept until the card was through.
             let v = parts.next().unwrap_or("");
-            let a = sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied();
+            let a = sotc_config::settings::Upscaling::ALL.iter().find(|a| a.key() == v || a.key() == "off" && v == "game").copied();
             let mask = (v == "mask").then(|| parts.next().and_then(|p| p.parse::<f32>().ok())).flatten();
             match (a, mask) {
+                _ if v == "told" => {
+                    info!("upscaler: {} of FSR's views kept until the card was through with them", upscale::fsr::KEPT.load(std::sync::atomic::Ordering::Relaxed));
+                    Ok(())
+                }
                 (Some(a), _) => {
                     upscale::set_method(upscale::Method::from_setting(a));
                     Ok(())
@@ -797,18 +806,24 @@ fn command(line: &str) {
                     info!("upscaler: told {p} % of what lies over the scene");
                     Ok(())
                 }
-                _ => Err("upscaler <game|fsr|dlss|xess>, upscaler mask <percent>".to_string()),
+                _ => Err("upscaler <off|fsr|dlss|xess|told>, upscaler mask <percent>".to_string()),
             }
         }
         "fov" => {
-            // `fov <percent>`: the field of view (as the PC menu's row).
-            match parts.next().and_then(|v| v.parse::<u32>().ok()) {
-                Some(p) => {
-                    fov::set(p);
-                    info!("field of view: {p}%");
+            // `fov <degrees>`: the field of view (as the PC menu's row); `fov ?`: the game's own now.
+            match (parts.next(), fov::seen()) {
+                (Some("?"), (own, now)) => {
+                    info!("field of view: {own:.1} degrees from side to side by the game, {now:.1} by the setting");
                     Ok(())
                 }
-                None => Err("fov <percent>".to_string()),
+                (v, _) => match v.and_then(|v| v.parse::<u32>().ok()) {
+                    Some(d) => {
+                        fov::set(d);
+                        info!("field of view: {d} degrees");
+                        Ok(())
+                    }
+                    None => Err("fov <degrees>|?".to_string()),
+                },
             }
         }
         "vsync" => {
@@ -1197,13 +1212,13 @@ fn offer_safe_mode(log: &str) -> bool {
     let log = if log.is_empty() { String::new() } else { format!(" ({log})") };
     eprintln!("the last run didn't end properly{log}");
     let t = |s: &str| sotc_config::words::t(s);
-    let text = format!("{}\n\n{}", t("The game didn't end properly last time."), t("Start once with default settings?"));
+    let text = format!("{}\n\n{}", t("The game didn't close properly last time. Safe Mode may help."), t("Start once with default settings?"));
     let (t, c) = (wide(&text), wide(config::TITLE));
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
 /// The language Windows is set to, by the name of the game's text file.
-fn system_language() -> &'static str {
+fn systems_language() -> &'static str {
     let mut b = [0u16; 85];
     // SAFETY: a buffer as long as it is said to be.
     let n = unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(b.as_mut_ptr(), b.len() as i32) }.max(1) as usize;
@@ -1414,7 +1429,7 @@ fn main() {
     }
     dpi_aware();
     // (Until the game says which language it is played in: the system's.)
-    sotc_config::words::speak(system_language());
+    sotc_config::words::speak(systems_language());
     sotc_config::bindings::SIGN.set(window::key_sign).ok();
     sotc_config::bindings::PLACE.set(window::key_there).ok();
     let mut cfg = parse_args();
@@ -1442,19 +1457,21 @@ fn main() {
         }
         native::prepare::ON.store(true, std::sync::atomic::Ordering::Relaxed);
         gnm::programs::NOBODY_PLAYS.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else if cfg.looks {
+        native::prepare::LOOKS.store(true, std::sync::atomic::Ordering::Relaxed);
     } else {
         native::prepare::over_for_the_game();
     }
-    if !cfg.prepare && !single_instance(GAME_MUTEX) {
+    if !cfg.prepare && !cfg.looks && !single_instance(GAME_MUTEX) {
         config::user_error(sotc_config::exit::said(exit::RUNNING).unwrap_or_default(), "");
         std::process::exit(exit::RUNNING as i32);
     }
     let paths = config::paths();
     let runs = paths.logs();
     prune_runs(&runs, paths.logs_kept(), paths.logs_slim_budget());
-    // (What prepares keeps one log, apart from the game's.)
-    let run_dir = if cfg.prepare { paths.preparing() } else { runs.join(utc_stamp()) };
-    if let Err(e) = std::fs::create_dir_all(&run_dir).and_then(|_| log::init(&run_dir.join("sotc.log"))) {
+    // (What prepares keeps one log, apart from the game's, and what only asks whether that was done one beside it.)
+    let run_dir = if cfg.prepare || cfg.looks { paths.preparing() } else { runs.join(utc_stamp()) };
+    if let Err(e) = std::fs::create_dir_all(&run_dir).and_then(|_| log::init(&run_dir.join(if cfg.looks { "asked.log" } else { "sotc.log" }))) {
         config::user_error(sotc_config::exit::said(exit::FOLDER).unwrap_or_default(), &format!("{}: {e}", run_dir.display()));
         std::process::exit(exit::FOLDER as i32);
     }
@@ -1470,7 +1487,7 @@ fn main() {
     }
     // (Left behind if this run does not exit cleanly: the next start offers
     // safe mode, `unclean_previous`.)
-    if !cfg.prepare {
+    if !cfg.prepare && !cfg.looks {
         let _ = std::fs::write(paths.running_marker(), format!("pid {}\nrun {}\n", std::process::id(), run_dir.display()));
     }
     let mut app_dirs = app_dirs(&cfg, config::settings());
@@ -1515,7 +1532,7 @@ fn main() {
     {
         let s = config::settings();
         info!(
-            "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, limit {:?}, low latency {}, in-between frames {}, anti-aliasing {} at {}, scaling {:?} {:?}, HDR {}, gpu {}, volume {}{}{}",
+            "settings: {:?} on {} (window {}x{}, fullscreen {:?} @ {} Hz), vsync {:?}, limit {:?}, low latency {}, in-between frames {}, upscaling {} at {}, scaling {:?} {:?}, HDR {}, gpu {}, volume {}{}{}",
             s.display_mode,
             s.monitor,
             s.window_width,
@@ -1526,8 +1543,8 @@ fn main() {
             s.frame_limit,
             s.low_latency.key(),
             s.in_between_frames.key(),
-            s.anti_aliasing.key(),
             s.upscaling.key(),
+            if s.upscaling == sotc_config::settings::Upscaling::Off { format!("{} %", s.render_scale) } else { s.upscaling_quality.key().into() },
             s.scaling,
             s.filter,
             if s.hdr { "auto" } else { "off" },
@@ -1578,14 +1595,18 @@ fn main() {
     // The renderer runs whether or not frames reach a window: headless runs (and a
     // window that could not be shown) render offscreen; screenshots still work.
     let title = format!("Shadow of the Colossus - sotc {}{}", env!("CARGO_PKG_VERSION"), if cfg.safe_mode { " (safe mode)" } else { "" });
-    // (Started past the launcher on a PC that isn't prepared: the launcher does that and starts the game then.)
+    // (Started past the launcher on a PC that isn't prepared: the launcher asks the player, as it does when they press Play there.)
     let past = cfg.dialogs && !cfg.launcher && launcher(&paths.exe_dir).is_file();
     native::prepare::ASKS.store(past, std::sync::atomic::Ordering::Relaxed);
     match native::start((!cfg.headless).then_some(title.as_str())) {
         Ok(()) => {}
         Err(e) if e == native::prepare::NOTHING => shutdown(0),
+        Err(e) if e == native::prepare::UNPREPARED && cfg.looks => {
+            native::prepare::say("not");
+            shutdown(0)
+        }
         Err(e) if e == native::prepare::UNPREPARED => {
-            info!("{e}: the launcher does that and starts the game then");
+            info!("{e}: the launcher asks the player what to do");
             if start_launcher(&paths.exe_dir, &["--play"]) {
                 shutdown(0);
             }
@@ -1607,9 +1628,9 @@ fn main() {
         focus::set_pause(s.pause_unfocused);
         audio::set_mute_unfocused(s.mute_unfocused);
     }
-    // (`SOTC_UPSCALER=dlss|fsr|xess` for test runs, which keep the settings as they are.)
-    let aa = std::env::var("SOTC_UPSCALER").ok().and_then(|v| sotc_config::settings::AntiAliasing::ALL.iter().find(|a| a.key() == v).copied());
-    upscale::set_method(upscale::Method::from_setting(aa.unwrap_or(crate::config::settings().anti_aliasing)));
+    // (`SOTC_UPSCALER=off|dlss|fsr|xess` for test runs, which keep the settings as they are.)
+    let by = std::env::var("SOTC_UPSCALER").ok().and_then(|v| sotc_config::settings::Upscaling::ALL.iter().find(|a| a.key() == v).copied());
+    upscale::set_method(upscale::Method::from_setting(by.unwrap_or(crate::config::settings().upscaling)));
 
     // Guest file system.
     let rt = paths.runtime();

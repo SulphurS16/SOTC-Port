@@ -193,6 +193,7 @@ pub fn persist(key: &str, value: &str) {
     let file = p.settings_file();
     match sotc_config::kv::KvFile::load(&file) {
         Ok(mut f) => {
+            sotc_config::settings::renew(&mut f);
             f.set(key, value);
             if let Err(e) = f.save(&file) {
                 crate::warn!("settings: writing {}: {e}", file.display());

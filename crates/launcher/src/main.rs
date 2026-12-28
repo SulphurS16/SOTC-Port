@@ -3,7 +3,8 @@
 //!
 //!   sotc-launcher                  the window
 //!   sotc-launcher --ended CODE     the same, with what is to say about the game's end (for the game's program, when nobody else would tell)
-//!   sotc-launcher --play           prepares the game and then starts it (the game's program opens it so when it was started by itself and isn't prepared yet)
+//!   sotc-launcher --play           the same as Play pressed at once (the game's program opens it so when it was started by itself and its shaders aren't prepared yet)
+//!   sotc-launcher --fetch-dlss     without a window: fetches NVIDIA's file for DLSS, for the game's own page (how far it is in percent, a line each, then `ready`, or what is wrong)
 //!   sotc-launcher --updated        the same as the first, after an update (the launcher before waits for its window)
 //!   sotc-launcher --script FILE    for tests, without a window: see `script`
 //!   sotc-launcher --icon N FILE    for the build: the programs' picture as a file, N points wide and high
@@ -29,6 +30,7 @@ use sdl::pads::{Pads, State, button};
 use sdl::window::{Event, Options, Window, keys};
 use sotc_config::bindings::{Input as Bound, PadInput};
 use sotc_config::paths::Paths;
+use sotc_config::table::Here;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +50,7 @@ fn main() {
         ["--script", file] => return script(own, Path::new(file)),
         ["--ended", code] => opened = code.parse().map_or(opened, Opened::Ended),
         ["--play"] => opened = Opened::ToPlay,
+        ["--fetch-dlss"] => return fetch_dlss(&own),
         ["--icon", n, file] => {
             let px = icon::icon(n.parse().unwrap_or(256));
             return drop(std::fs::write(file, px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect::<Vec<u8>>()));
@@ -56,7 +59,7 @@ fn main() {
     }
     if let Err(e) = window(&own, opened, args == ["--updated"]) {
         // (No window at all: the system's own box if SDL is there, else a file beside the program.)
-        let text = sotc_config::words::t(&format!("The launcher can't open its window. {e}"));
+        let text = format!("{}\n\n{e}", sotc_config::words::t("The launcher can't open its window. Unzip the whole download again."));
         if !sdl::get().is_some_and(|s| s.say(NAME, &text, true)) {
             let _ = std::fs::write(own.with_file_name("launcher-error.txt"), text);
         }
@@ -64,14 +67,32 @@ fn main() {
     }
 }
 
-/// The screens' names, the rates they have, and the size and rate of the first one.
+/// For the game, which reaches no network itself.
+fn fetch_dlss(own: &Path) {
+    use std::io::Write;
+    let tell = |t: &str| {
+        let mut o = std::io::stdout();
+        let _ = writeln!(o, "{t}").and_then(|()| o.flush());
+    };
+    let last = std::cell::Cell::new(u32::MAX);
+    let r = dlss::fetch(&dlss::place(&Paths::for_exe(own)), |f| {
+        let n = (f * 100.0) as u32;
+        if last.replace(n) != n {
+            tell(&n.to_string());
+        }
+    });
+    tell(&r.map_or_else(|e| e, |()| "ready".into()));
+}
+
+/// The screens' names, the sizes and rates they have, and the size and rate of the first one.
 fn screens(s: &sdl::Sdl, app: &mut App) {
     let l = s.displays();
     let mut rates: Vec<u32> = l.iter().flat_map(|d| d.modes.iter().map(|m| m.rate).chain([d.desktop.rate])).map(|r| r.round() as u32).filter(|r| *r >= 50).collect();
     rates.sort_unstable_by(|a, b| b.cmp(a));
     rates.dedup();
     let first = l.iter().find(|d| d.primary).or(l.first());
-    app.screens(sdl::window::names(&l), rates, first.map(|d| d.size), first.map(|d| d.desktop.rate.round() as u32));
+    let sizes = l.iter().flat_map(|d| d.modes.iter().map(|m| m.size)).collect();
+    app.screens(Here { monitors: sdl::window::names(&l), sizes, rates, screen: first.map(|d| d.size), hz: first.map(|d| d.desktop.rate.round() as u32), hdr: first.map(|d| d.hdr), ..Here::default() });
 }
 
 /// Waits for the input that a control is to have.
@@ -109,7 +130,6 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
     let recovered = !updated && update::recover(&paths.exe_dir);
     sotc_config::bindings::SIGN.set(sys::key_sign).ok();
     sotc_config::bindings::PLACE.set(sys::key_there).ok();
-    sotc_config::words::speak(&std::env::var("SOTC_LAUNCHER_LANGUAGE").unwrap_or_else(|_| sys::language().into()));
     s.hint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
     let title = format!("{NAME} {}", sotc_config::VERSION);
     let w = Window::open(s, &Options { title: &title, size: (SIZE.0 as u32, SIZE.1 as u32), quiet, on_top: false, plain: true }, |_, _| {})?;
@@ -135,7 +155,7 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
         app.recovered();
     }
     let mut pads = if quiet { None } else { Pads::start(s, true, None).ok() };
-    let fonts = app::letters();
+    let mut fonts = (sotc_config::words::spoken(), app::letters());
     let mut paper = Canvas::new(1, 1);
     let mut stay = Stay::default();
     let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
@@ -305,7 +325,11 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
             let (pw, ph) = w.pixels();
             for mut i in inputs {
                 (i.pointer, i.held) = (pointer, held);
-                dirty = picture(&mut app, &mut paper, &*fonts, (pw, ph), k, i, &mut stay);
+                // (Another language was chosen: it may be written with other letters.)
+                if fonts.0 != sotc_config::words::spoken() {
+                    fonts = (sotc_config::words::spoken(), app::letters());
+                }
+                dirty = picture(&mut app, &mut paper, &*fonts.1, (pw, ph), k, i, &mut stay);
             }
             if pw > 0 && ph > 0 {
                 w.picture(&paper.px, paper.w, paper.h);
@@ -377,14 +401,16 @@ fn picture(app: &mut App, paper: &mut Canvas, fonts: &dyn Words, (w, h): (u32, u
 }
 
 /// The same without a window, by a file's lines, for tests: `opened play|CODE` (why it was opened), `size W H SCALE`, `language NAME`, `at X Y`, `click X Y`, `wheel N`, `key NAME`, `text ...`,
-/// `page NAME`, `catch KEY`, `button NAME` (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came,
+/// `page NAME`, `choose KEY VALUE` (from its list), `catch KEY`, `button NAME` (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came,
 /// with a picture every twentieth of a second as long as something moves), `ended CODE`, `value KEY`, `said`, `files`, `shot FILE`. What it finds goes to `FILE.out`.
 fn script(own: PathBuf, file: &Path) {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let paths = Paths::for_exe(&own);
     sotc_config::bindings::SIGN.set(sys::key_sign).ok();
     sotc_config::bindings::PLACE.set(sys::key_there).ok();
-    sotc_config::words::speak(text.lines().find_map(|l| l.strip_prefix("language ")).map_or("en", str::trim));
+    // (Unless the player's settings say another one.)
+    // SAFETY: nothing else runs yet.
+    unsafe { std::env::set_var("SOTC_LAUNCHER_SYSTEM", text.lines().find_map(|l| l.strip_prefix("language ")).map_or("en", str::trim)) };
     let recovered = update::recover(&paths.exe_dir);
     let mut work = Work::new(Arc::new(|| {}));
     work.test = true;
@@ -394,12 +420,12 @@ fn script(own: PathBuf, file: &Path) {
         None => Opened::ByThePlayer,
     };
     let mut app = App::new(paths, own, opened, work);
-    app.screens(vec!["A Screen".into(), "Another".into()], vec![165, 144, 60], Some((2560, 1440)), Some(165));
+    app.screens(Here { monitors: vec!["A Screen".into(), "Another".into()], sizes: vec![(2560, 1440), (1920, 1080)], rates: vec![165, 144, 60], screen: Some((2560, 1440)), hz: Some(165), hdr: Some(false), ..Here::default() });
     app.sound(vec!["Speakers".into(), "Headphones".into()]);
     if recovered {
         app.recovered();
     }
-    let fonts = app::letters();
+    let mut fonts = (sotc_config::words::spoken(), app::letters());
     let (mut paper, mut stay) = (Canvas::new(1, 1), Stay::default());
     let (mut size, mut k, mut pointer) = ((SIZE.0 as u32, SIZE.1 as u32), 1.0f32, None);
     let mut out = String::new();
@@ -417,6 +443,10 @@ fn script(own: PathBuf, file: &Path) {
             }
             "text" => i.text = rest.to_string(),
             "page" => app.turn_to(rest),
+            "choose" => {
+                let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
+                app.choose(k, v);
+            }
             "catch" => app.caught(sotc_config::bindings::parse_input(rest)),
             "button" => app.caught_button(sotc_config::bindings::parse_pad_input(rest)),
             "picked" => {
@@ -429,7 +459,7 @@ fn script(own: PathBuf, file: &Path) {
                 let end = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(1000));
                 while let left @ 1.. = end.saturating_duration_since(Instant::now()).as_millis() as u64 {
                     if app.busy() {
-                        picture(&mut app, &mut paper, &*fonts, size, k, Input { pointer, ..Input::default() }, &mut stay);
+                        picture(&mut app, &mut paper, &*fonts.1, size, k, Input { pointer, ..Input::default() }, &mut stay);
                     }
                     let Some(t) = app.work.wait(left.min(50)) else { continue };
                     let said = format!("{t:?}");
@@ -447,17 +477,20 @@ fn script(own: PathBuf, file: &Path) {
             "files" => out += &format!("files: {}\n", app.files()),
             "shot" => {
                 // (What came of the line before is seen.)
-                while picture(&mut app, &mut paper, &*fonts, size, k, Input { pointer, ..Input::default() }, &mut stay) {}
+                while picture(&mut app, &mut paper, &*fonts.1, size, k, Input { pointer, ..Input::default() }, &mut stay) {}
                 let _ = std::fs::write(rest, canvas::encode(&paper));
                 continue;
             }
             o => out += &format!("?? {o}\n"),
         }
         i.pointer = pointer;
-        let mut again = picture(&mut app, &mut paper, &*fonts, size, k, i, &mut stay);
+        if fonts.0 != sotc_config::words::spoken() {
+            fonts = (sotc_config::words::spoken(), app::letters());
+        }
+        let mut again = picture(&mut app, &mut paper, &*fonts.1, size, k, i, &mut stay);
         for _ in 0..3 {
             if again {
-                again = picture(&mut app, &mut paper, &*fonts, size, k, Input { pointer, ..Input::default() }, &mut stay);
+                again = picture(&mut app, &mut paper, &*fonts.1, size, k, Input { pointer, ..Input::default() }, &mut stay);
             }
         }
         for a in app.acts.drain(..) {

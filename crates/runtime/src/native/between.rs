@@ -809,6 +809,7 @@ impl Between {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| crate::warn!("native: between: a step counts in a buffer nobody sets back in its list: no pictures"));
             }
+            // (No more than the display shows, though nothing holds them there without a limit.)
             let limit = super::frame::limit().unwrap_or(f64::MAX).min(super::frame::display().unwrap_or(f64::MAX));
             let room = self.room.frame(showing::work(), super::frame::waited(), limit, MOST as usize);
             // (None while a menu is open: what moves there is drawn anew by the engine alone, pictures between only repeated it, and the menus had half the rate or a third of it. Seen in the map
@@ -816,7 +817,7 @@ impl Between {
             let n = match MODE.load(Relaxed) {
                 _ if crate::title_patches::in_menu() == Some(true) => 0,
                 AUTO => room,
-                n => n as usize,
+                n => (n as usize).min(super::room::allowed(super::frame::held(), MOST as usize)),
             };
             // (Those that will really be made: on a loading screen, behind a frame whose camera nobody told there are none, and the next frame needn't leave room for any. Until 2026-12-26
             // it did, and those came at half the display's rate or a third with nothing between. After another port.)

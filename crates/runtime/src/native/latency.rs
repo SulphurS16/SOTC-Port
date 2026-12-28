@@ -409,7 +409,7 @@ pub(super) fn paced() -> bool {
     waits_for_display() && way() == Way::Own && core().g.caps.present_wait && super::frame::limit().is_none_or(|f| super::frame::display().is_none_or(|hz| f + 0.5 >= hz))
 }
 /// Pictures wait for the display's refresh.
-fn waits_for_display() -> bool {
+pub(super) fn waits_for_display() -> bool {
     matches!(crate::config::vsync(), crate::config::VSync::On)
 }
 

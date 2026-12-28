@@ -278,6 +278,13 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if g.caps.import == 0 {
         return Err(format!("{} can't read the game's memory where it lies (VK_EXT_external_memory_host)", g.caps.name));
     }
+    if prepare::LOOKS.load(std::sync::atomic::Ordering::Relaxed) {
+        let there = noted(g, &cache).2;
+        if there {
+            prepare::say("ready");
+        }
+        return Err(if there { prepare::NOTHING } else { prepare::UNPREPARED }.into());
+    }
     // (`SOTC_TEXTURE_DROP=N`: files' textures without their N largest levels, for test runs beside other programs.)
     if let Some(n) = std::env::var("SOTC_TEXTURE_DROP").ok().and_then(|v| v.trim().parse().ok()) {
         gnm::textures::DROP.store(n, std::sync::atomic::Ordering::Relaxed);
@@ -376,15 +383,10 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         crate::info!("native: programs that aren't known to be needed are made when they are ({} MiB of memory, {} MiB on the card)", ram, g.caps.video_memory >> 20);
     }
     // (Whether this driver compiled for this translator before: else the first loading screen waits for all the list names.)
-    // (And this version of the port: another one may prepare more, or mend a program. What is kept already isn't made again then.)
-    let stamp = format!("{} {} {:x} {}\n", g.caps.name, g.caps.driver, gnm::translations::version(), env!("CARGO_PKG_VERSION"));
-    let file = cache.with_file_name("native-prepared.txt");
-    let kept = sotc_config::files::read_text(&file).ok().flatten().unwrap_or_default();
-    let warm = !cold() && kept.starts_with(&stamp);
+    let (of, warm, whole) = noted(g, &cache);
     gnm::gpu::CACHE_READ.store(warm as u64, std::sync::atomic::Ordering::Relaxed);
-    let whole = warm && kept[stamp.len()..].trim() == "all";
     if !cold() {
-        PREPARED.set((file, stamp)).ok();
+        PREPARED.set(of).ok();
     }
     gnm::programs::WHOLE.store(whole, std::sync::atomic::Ordering::Relaxed);
     if prepare::ON.load(std::sync::atomic::Ordering::Relaxed) && whole {
@@ -410,15 +412,22 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         use crate::window::{CLIENT_H, CLIENT_W};
         use std::sync::atomic::Ordering::Relaxed;
         let w = crate::window::create(t)?;
-        // (`SOTC_BETWEEN=0|1|2|3|auto` for test runs.)
-        match std::env::var("SOTC_BETWEEN").ok().as_deref() {
-            Some("auto") => between::set(between::AUTO),
-            Some(n) => between::set(n.parse().unwrap_or(0)),
-            None => in_between(crate::config::settings().in_between_frames),
-        }
+        // (`SOTC_BETWEEN=off|2x|3x|4x|auto` for test runs, or how many lie between two: 0 to 3.)
+        in_between(std::env::var("SOTC_BETWEEN").ok().and_then(|v| sotc_config::settings::Between::parse(&v)).unwrap_or(crate::config::settings().in_between_frames));
         showing::show_in(g.surface(w.hinstance, w.hwnd)?, (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed)))?;
     }
     Ok(())
+}
+
+/// What a preparing holds for: the card, its driver, the translator and this version of the port (another one may prepare more, or mend a program: what is kept already isn't made again then), with the
+/// file that notes it; whether this driver compiled for all that before, and whether everything was made then.
+fn noted(g: &gnm::gpu::Gpu, cache: &std::path::Path) -> ((std::path::PathBuf, String), bool, bool) {
+    let stamp = format!("{} {} {:x} {}\n", g.caps.name, g.caps.driver, gnm::translations::version(), env!("CARGO_PKG_VERSION"));
+    let file = cache.with_file_name("native-prepared.txt");
+    let kept = sotc_config::files::read_text(&file).ok().flatten().unwrap_or_default();
+    let warm = !cold() && kept.starts_with(&stamp);
+    let whole = warm && kept[stamp.len()..].trim() == "all";
+    ((file, stamp), warm, whole)
 }
 
 /// Other sizes are in force, or the first ones: drawn smaller than the screen, the frame's last steps are told by how much, and textures keep the detail of the screen's size.

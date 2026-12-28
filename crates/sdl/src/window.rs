@@ -110,6 +110,8 @@ pub struct Display {
     pub now: Mode,
     /// What it can show, the largest and fastest first.
     pub modes: Vec<Mode>,
+    /// It is set to HDR.
+    pub hdr: bool,
 }
 
 /// The displays by name; of several of one name the second is "name (2)".
@@ -556,7 +558,7 @@ impl Sdl {
                     let mut modes: Vec<Mode> = if l.is_null() { vec![] } else { std::slice::from_raw_parts(l, k.max(0) as usize).iter().filter(|m| !m.is_null()).map(|m| mode(&**m)).collect() };
                     (a.free)(l as P);
                     modes.dedup_by(|a, b| a.size == b.size && (a.rate - b.rate).abs() < 0.01);
-                    Some(Display { id, name: text((a.GetDisplayName)(id)), primary: id == first, at: (r.x, r.y), size: desktop.size, desktop, now: if now.is_null() { desktop } else { mode(&*now) }, modes })
+                    Some(Display { id, name: text((a.GetDisplayName)(id)), primary: id == first, at: (r.x, r.y), size: desktop.size, desktop, now: if now.is_null() { desktop } else { mode(&*now) }, modes, hdr: (a.GetBooleanProperty)((a.GetDisplayProperties)(id), c("SDL.display.HDR_enabled").as_ptr(), false) })
                 })
                 .collect()
         }
@@ -684,7 +686,7 @@ mod tests {
     #[test]
     fn displays_of_one_name_are_told_apart() {
         let m = Mode { size: (1, 1), rate: 60.0 };
-        let d = |name: &str| Display { id: 1, name: name.into(), primary: false, at: (0, 0), size: (1, 1), desktop: m, now: m, modes: vec![] };
+        let d = |name: &str| Display { id: 1, name: name.into(), primary: false, at: (0, 0), size: (1, 1), desktop: m, now: m, modes: vec![], hdr: false };
         assert_eq!(names(&[d("A"), d("B"), d("A"), d("")]), ["A", "B", "A (2)", "Display"]);
     }
 }
