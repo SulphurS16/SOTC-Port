@@ -449,7 +449,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     fog::TELL.store(std::env::var("SOTC_FOG").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     patches::TELL.store(std::env::var("SOTC_PATCHES").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     patches::set_reach(patches::percent(crate::config::settings().foliage));
-    hung::begin();
+    hung::install(p);
     patches::install(p);
     loading::install(p);
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();

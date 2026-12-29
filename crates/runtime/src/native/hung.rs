@@ -1,16 +1,15 @@
-//! What hangs from bones and swings (the engine's "loose attachments": Agro's reins, mane and tail, straps, hair, pendants), at the console's pace whatever
-//! the frame rate (`ENGINE.md`, "What hangs and swings").
+//! What hangs from bones and swings (the engine's "loose attachments": Agro's mane and tail, the straps of the colossi), as on a PS4 at thirty frames a second whatever the frame rate
+//! (`ENGINE.md`, "What hangs, swings and touches"). Agro's reins are another thing: `strands`.
 //!
 //! There are three kinds, each a step a frame. Two of them (`MultiChain` 0x374250, a net of points; `Complex` 0x39b460, a row of bodies with joints) don't ask
-//! how long the frame was: each step is 1/60 s, the display's refresh. The third (`SingleChain` 0x36f180) goes by the frame's length, but what its points keep
-//! of their speed is so much a step, a push out of a body becomes a speed of push by step, and the wind of a ride comes from how far the bone went in a frame.
-//! All that is right at 60 frames a second, the console's fast mode. At 250 the first two ran more than four times too fast, and whatever touched something
-//! whipped about (the owner's report of 2026-12-24: Agro's reins).
+//! how long the frame was: a net's step is as long as the display's rate says (1/29.97 s in the game's mode of thirty), the other's always 1/60 s. The third (`SingleChain` 0x36f180) goes by the
+//! frame's length, but what its points keep of their speed is so much a step, a push out of a body becomes a speed of push by step, and the wind of a ride comes from how far the bone went in a frame.
+//! All that was made for thirty frames a second. At sixty, a PS4 Pro's fast mode, it goes otherwise already; at 250 the first two ran many times too fast.
 //!
-//! Here each takes the console's sixty steps a second of the game's time, and every frame shows its bones on their way from the last step's place to this one's,
+//! Here each takes a PS4's thirty steps a second of the game's time (sixty until 2026-12-29), and every frame shows its bones on their way from the last step's place to this one's,
 //! seen from the bone the chain hangs on (which the animation moves every frame). Bones held elsewhere as well are drawn to where that is now.
 //!
-//! They swing in the world, and a step falls between two frames: with the bone where this frame has it, four or five frames after the last step, each step of a
+//! They swing in the world, and a step falls between two frames: with the bone where this frame has it, some frames after the last step, each step of a
 //! horse at a gallop would be a jerk of its own (at 14 m/s 6 cm more or less, by which the chains flew worse than before). So a step sees the bone where it was
 //! at the step's own time, between the last frame's place and this one's. The bone itself is left alone: what hangs on it is moved by the difference for as long
 //! as the step takes.
@@ -27,8 +26,13 @@ own! {
 }
 type Step = extern "sysv64" fn(f32, u64, u64);
 
-/// Steps a second; 0: one each frame, as the game does it (`native hung N`, `SOTC_HUNG=N`).
-pub static RATE: AtomicU32 = AtomicU32::new(60);
+/// Steps a second; 0: one each frame, as the game does it (`native hung N [DISPLAY]`, `SOTC_HUNG=N`).
+pub static RATE: AtomicU32 = AtomicU32::new(30);
+/// What a net takes for the display's rate, by which it steps (`f32` bits): a PS4's at thirty frames a second (0x95ef0, its mode 2). The port runs in the mode without a limit,
+/// where the game has 59.94 there.
+const DISPLAY: f32 = 29.97;
+/// Where that number lies for the net's step (0x3742a2 reads the display's record, then its +0x28), once the code is there.
+static DISPLAY_AT: AtomicU64 = AtomicU64::new(0);
 /// Frames of the game begun so far.
 pub static FRAME: AtomicU64 = AtomicU64::new(0);
 
@@ -184,6 +188,17 @@ pub(super) fn between(a: &Bone, b: &Bone, t: f32) -> Bone {
     o
 }
 
+/// A point on its way from the last step but one to the last, the share `t` of it: along a curve that leaves the first as it came there and comes to the second as straight as the line between them, so that
+/// what swings doesn't turn a corner thirty times a second. Along no axis does it go beyond either of them: what was stopped by a neck or a leg stays out of it.
+pub(super) fn curve(before: [f32; 3], was: [f32; 3], is: [f32; 3], t: f32) -> [f32; 3] {
+    let (leaves, ends) = (t * (1.0 - t) * (1.0 - t), t * t * (2.0 - t));
+    std::array::from_fn(|k| {
+        let (came, goes) = (was[k] - before[k], is[k] - was[k]);
+        let so = if came * goes > 0.0 { came.abs().min(3.0 * goes.abs()).copysign(goes) } else { 0.0 };
+        was[k] + leaves * so + ends * goes
+    })
+}
+
 /// From where a bone was to where it is: about the bone itself (a turn about the world's middle, hundreds of metres off, would lose the millimetres).
 #[derive(Clone, Copy)]
 pub(super) struct Shift {
@@ -241,7 +256,8 @@ struct Hung {
     frame: u64,
     bones: Vec<i32>,
     root: i32,
-    /// Its bones after the step before the last and after the last, seen from the one it hangs on.
+    /// Its bones after the last three steps, the oldest first, seen from the one it hangs on.
+    before: Vec<Bone>,
     was: Vec<Bone>,
     is: Vec<Bone>,
     /// Time of the game's that wasn't stepped yet.
@@ -294,6 +310,9 @@ fn paced(kind: Kind, f: Step, step: f32, this: u64, manager: u64) {
         if telling {
             h.told.note(&t, step);
         }
+        if t.row > 0 && FRAME.load(Relaxed) < POINTS.load(Relaxed) as u64 {
+            points(&t, this, step);
+        }
     }
     let mut g = ALL.lock();
     let g = g.get_or_insert_with(HashMap::new);
@@ -345,14 +364,21 @@ impl Hung {
                 }
                 let to_root = back(&root);
                 let is: Vec<Bone> = after.iter().map(|b| then(b, &to_root)).collect();
-                self.was = if first && k == 0 { is.clone() } else { std::mem::replace(&mut self.is, vec![]) };
-                self.is = is;
+                if first && k == 0 {
+                    (self.was, self.is) = (is.clone(), is.clone());
+                }
+                self.before = std::mem::replace(&mut self.was, std::mem::replace(&mut self.is, is));
                 self.owed -= whole;
                 k += 1;
             }
             self.owed = self.owed.clamp(0.0, whole);
             let part = self.owed / whole;
-            let mut l: Vec<Bone> = self.was.iter().zip(&self.is).map(|(a, b)| then(&between(a, b, part), &root)).collect();
+            let at = |b: &Bone| [b[9], b[10], b[11]];
+            let mut l: Vec<Bone> = self.was.iter().zip(&self.is).zip(&self.before).map(|((a, b), o)| {
+                let mut m = between(a, b, part);
+                m[9..].copy_from_slice(&curve(at(o), at(a), at(b), part));
+                then(&m, &root)
+            }).collect();
             if t.row > 0 && t.held.iter().any(|x| *x) {
                 drawn_along(&mut l, &drawn, &t.held, &t.bones, t.row);
             }
@@ -397,6 +423,8 @@ struct Told {
     last: Vec<[f32; 3]>,
     /// How many of its bones in how many frames were above the one it hangs on (by 5 cm and more), and how many there were: what hangs is below it, what flies about isn't.
     over: [u64; 2],
+    /// How far from straight down it hangs in each frame, in degrees: from where it is held (or the bone it hangs on) to the middle of what is free. 90 is level, more is up in the air.
+    hangs: Vec<f32>,
     /// The last frames in short, written out where a bone goes faster than `WILD` metres a second (what came before it is what matters).
     lately: std::collections::VecDeque<String>,
     quiet: u32,
@@ -412,9 +440,20 @@ impl Told {
         // SAFETY: as above.
         unsafe {
             let model = then(&back(&t.base), &t.world);
-            for (b, _) in t.all().iter().zip(&t.bones).filter(|x| *x.1 >= 0) {
-                self.over[0] += (then(b, &model)[10] > t.world[10] + 0.05) as u64;
+            let mut middle = [[0.0f32; 4]; 2];
+            for (n, (b, _)) in t.all().iter().zip(&t.bones).enumerate().filter(|x| *x.1.1 >= 0) {
+                let b = then(b, &model);
+                self.over[0] += (b[10] > t.world[10] + 0.05) as u64;
                 self.over[1] += 1;
+                let m = &mut middle[t.held.get(n).copied().unwrap_or(false) as usize];
+                *m = [m[0] + b[9], m[1] + b[10], m[2] + b[11], m[3] + 1.0];
+            }
+            let [free, held] = middle.map(|m| if m[3] > 0.0 { Some([m[0] / m[3], m[1] / m[3], m[2] / m[3]]) } else { None });
+            if let Some(f) = free {
+                let from = held.unwrap_or([t.world[9], t.world[10], t.world[11]]);
+                let d: [f32; 3] = std::array::from_fn(|k| f[k] - from[k]);
+                let long = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                self.hangs.push((-d[1] / long.max(1e-6)).clamp(-1.0, 1.0).acos().to_degrees());
             }
         }
         if self.last.len() == l.len() && step > 0.0 {
@@ -447,6 +486,45 @@ impl Told {
         self.last = l;
     }
 }
+/// `native hung points N`: every point of the nets in the next N frames, into `hung_points.txt`: the frame, its length, the component, the bone it hangs on, and for each bone its number, whether it is held,
+/// its place in the world.
+pub static POINTS: AtomicU32 = AtomicU32::new(0);
+unsafe fn points(t: &There, this: u64, step: f32) {
+    use std::io::Write;
+    static OUT: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    // SAFETY: the caller's.
+    let all = unsafe { t.all() };
+    let model = then(&back(&t.base), &t.world);
+    let mut line = format!("{} {step:.5} {this:x} {} {} {:.3} {:.3} {:.3}", FRAME.load(Relaxed), t.root, t.row, t.world[9], t.world[10], t.world[11]);
+    for (n, (b, bone)) in all.iter().zip(&t.bones).enumerate() {
+        let p = if *bone >= 0 { then(b, &model) } else { IDLE };
+        line += &format!(" {bone} {} {:.3} {:.3} {:.3}", t.held.get(n).copied().unwrap_or(false) as u8, p[9], p[10], p[11]);
+    }
+    let mut g = OUT.lock();
+    if g.is_none() {
+        *g = crate::run_dir().and_then(|d| std::fs::File::create(d.join("hung_points.txt")).ok());
+    }
+    if let Some(f) = g.as_mut() {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// What the game's makers call the bones of a row of points (its settings +0x138, 0x30 bytes each, the name first).
+unsafe fn names(kind: Kind, this: u64) -> String {
+    if kind != Kind::Single {
+        return String::new();
+    }
+    // SAFETY: the game's component; its own set-up (0x371c10) reads the names so.
+    unsafe {
+        let list: u64 = rd(rd::<u64>(this + 0xb0) + 0x138);
+        let n = (rd::<u64>(this + 0x110).wrapping_sub(rd(this + 0x108)) / 4).min(16);
+        (0..n).map(|i| {
+            let at: u64 = rd(list + i * 0x30);
+            (0..48).map(|k| rd::<u8>(at + k)).take_while(|c| *c != 0).map(|c| if c.is_ascii_graphic() { c as char } else { '?' }).collect::<String>()
+        }).collect::<Vec<_>>().join(" ")
+    }
+}
+
 /// What each did since the last time, into the log.
 pub fn tell(name: &str) {
     TELL.store(true, Relaxed);
@@ -463,7 +541,11 @@ pub fn tell(name: &str) {
             t.speeds.iter().position(|x| { n += x; n as f32 >= all as f32 * share }).unwrap_or(120) as f32 * 0.2 + 0.2
         };
         let bones = h.bones.iter().filter(|b| **b >= 0).count();
-        l.push(format!("{:?} {this:x} of {bones} bones on {}: {} frames in {:.1} s, a bone goes {:.3} m/s in the mean, half under {:.1}, 95 % under {:.1}, 99.9 % under {:.1}, the fastest {:.1}; above it {:.1} %", t.kind.unwrap_or(Kind::Single), h.root, t.frames, t.time, t.way / t.time.max(1e-3) as f64 / bones.max(1) as f64, within(0.5), within(0.95), within(0.999), t.most, 100.0 * t.over[0] as f64 / t.over[1].max(1) as f64));
+        let mut hangs = t.hangs;
+        hangs.sort_by(f32::total_cmp);
+        let at = |share: f32| hangs.get((share * hangs.len() as f32) as usize).copied().unwrap_or(0.0);
+        let up = 100.0 * hangs.iter().filter(|a| **a > 90.0).count() as f32 / hangs.len().max(1) as f32;
+        l.push(format!("{:?} {this:x} of {bones} bones on {} ({}): hangs {:.0} degrees from straight down in the middle, 95 % within {:.0}, {up:.1} % of the time above level; {} frames in {:.1} s, a bone goes {:.3} m/s in the mean, half under {:.1}, 95 % under {:.1}, 99.9 % under {:.1}, the fastest {:.1}; above it {:.1} %", t.kind.unwrap_or(Kind::Single), h.root, unsafe { names(t.kind.unwrap_or(Kind::Single), *this) }, at(0.5), at(0.95), t.frames, t.time, t.way / t.time.max(1e-3) as f64 / bones.max(1) as f64, within(0.5), within(0.95), within(0.999), t.most, 100.0 * t.over[0] as f64 / t.over[1].max(1) as f64));
     }
     drop(g);
     l.sort();
@@ -472,10 +554,28 @@ pub fn tell(name: &str) {
     }
 }
 
-/// `SOTC_HUNG=N`.
-pub fn begin() {
+/// `native hung N [DISPLAY]`: so many steps a second, and what a net takes for the display's rate then.
+pub fn set(n: u32, display: f32) {
+    RATE.store(n, Relaxed);
+    let at = DISPLAY_AT.load(Relaxed);
+    if at != 0 {
+        // SAFETY: our own number beside the game's code.
+        unsafe { wr(at, display) };
+    }
+    crate::info!("native: hung: {}, a net's by {display} a second", if n == 0 { "a step a frame".into() } else { format!("{n} steps a second") });
+}
+
+/// The net's step reads the display's rate from a number of ours. (`SOTC_HUNG=N`: other steps for a run.)
+pub fn install(p: &mut crate::patch::Patcher) {
     if let Some(n) = std::env::var("SOTC_HUNG").ok().and_then(|v| v.trim().parse().ok()) {
         RATE.store(n, Relaxed);
+    }
+    let Some(at) = p.alloc_data(&DISPLAY.to_le_bytes()) else { return crate::warn!("hung: no room for the display's rate") };
+    let Some(record) = p.alloc_data(&(at - 0x28).to_le_bytes()) else { return crate::warn!("hung: no room for the display's record") };
+    if super::patch::redirect(p, 0x3742a2, 0x3742a9, 0x2ed3670, record - p.base) == 1 {
+        DISPLAY_AT.store(at, Relaxed);
+    } else {
+        crate::warn!("hung: +0x3742a2 doesn't read the display's record; left as it is");
     }
 }
 
@@ -499,6 +599,19 @@ mod tests {
         assert!(near(&between(&turn(0.2, [0.0; 3]), &turn(0.6, [2.0, 0.0, 0.0]), 0.5), &turn(0.4, [1.0, 0.0, 0.0])));
         // Turned right round: the newer one, in the place between.
         assert!(near(&between(&turn(0.0, [0.0; 3]), &turn(std::f32::consts::PI, [1.0, 0.0, 0.0]), 0.5), &turn(std::f32::consts::PI, [0.5, 0.0, 0.0])));
+    }
+
+    /// What goes evenly goes straight on; what turns back stops where it was; each stretch begins as fast as the one before it ended; nothing goes beyond either end.
+    #[test]
+    fn curves() {
+        let at = |a: f32, b: f32, c: f32, t: f32| curve([a; 3], [b; 3], [c; 3], t)[0];
+        assert!((0..=10).all(|k| (at(1.0, 2.0, 3.0, k as f32 / 10.0) - 2.0 - k as f32 / 10.0).abs() < 1e-5));
+        assert!(at(0.0, 1.0, 1.4, 0.0) == 1.0 && (at(0.0, 1.0, 1.4, 1.0) - 1.4).abs() < 1e-6);
+        let fast = |a: f32, b: f32, c: f32, t: f32| (at(a, b, c, t + 1e-3) - at(a, b, c, t)) * 1e3;
+        assert!((fast(0.0, 1.0, 1.4, 0.0) - fast(-0.5, 0.0, 1.0, 0.999)).abs() < 0.03);
+        for (a, b, c) in [(0.0f32, 1.0f32, 0.2f32), (0.0, 1.0, 1.0), (0.0, 1.0, 1.05), (3.0, 1.0, 0.9), (1.0, 1.0, 2.0)] {
+            assert!((0..=50).all(|k| (b.min(c) - 1e-5..=b.max(c) + 1e-5).contains(&at(a, b, c, k as f32 / 50.0))), "{a} {b} {c}");
+        }
     }
 
     /// What goes with a bone from where it was to where it is, and back.

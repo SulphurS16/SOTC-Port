@@ -257,7 +257,7 @@ pub fn control(line: &str) {
             let m = core().programs.merged.each_ref().map(|x| x.swap(0, Relaxed));
             crate::info!("native: {} steps went to the card as {}", m[0], m[1]);
         }
-        // hung N|tell NAME: what hangs from bones (reins, mane, tail) in N steps a second, 0: in one each frame, as the game does; how each went since the last time.
+        // hung N [RATE]|tell NAME|points N: what hangs from bones (mane, tail, straps) in N steps a second, 0: in one each frame, as the game does; how each went since the last time.
         // shares 0|1|tell|push 0|1: what the game's physics does by so much a frame made so much a time (`shares`); what the numbers are now.
         Some("shares") => match w.next() {
             Some("tell") => crate::shares::tell(),
@@ -272,10 +272,11 @@ pub fn control(line: &str) {
         },
         Some("hung") => match w.next() {
             Some("tell") => super::hung::tell(w.next().unwrap_or("")),
-            Some(n) => super::hung::RATE.store(n.parse().unwrap_or(60), Relaxed),
+            Some("points") => super::hung::POINTS.store(super::hung::FRAME.load(Relaxed) as u32 + w.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(300), Relaxed),
+            Some(n) => super::hung::set(n.parse().unwrap_or(30), w.next().and_then(|v| v.parse().ok()).unwrap_or(29.97)),
             None => {}
         },
-        // strands N|tell NAME: the original's own cloth (reins, hair, tails) in N steps a second, 0: in one each frame; what each did since the last time.
+        // strands N|tell NAME|points N: the original's own cloth (reins, tassels, hair, fins) in N steps a second, 0: in one each frame; what each did since the last time.
         // drapes on|tell|off: how fast every piece of cloth moves, a line for each half second into drapes.txt; drapes raw N: single corners in the next N frames, drapes_raw.bin.
         Some("drapes") => match w.next() {
             Some("tell") => super::drapes::write(),
@@ -287,6 +288,7 @@ pub fn control(line: &str) {
         },
         Some("strands") => match w.next() {
             Some("tell") => super::strands::tell(w.next().unwrap_or("")),
+            Some("points") => super::strands::POINTS.store(super::strands::FRAME.load(Relaxed) + w.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300), Relaxed),
             Some(n) => super::strands::RATE.store(n.parse().unwrap_or(30), Relaxed),
             None => {}
         },
