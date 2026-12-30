@@ -8,7 +8,7 @@
   <a href="https://www.patreon.com/SulphurS16"><img src="https://img.shields.io/badge/Support-Patreon-FF424D?style=for-the-badge&logo=patreon&logoColor=white" alt="Support me on Patreon" height="48"></a>
 </p>
 
-<p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/SOTC-Port/releases/latest">Download the latest release</a></b> to play.</p>
+<p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/SOTC-Port/releases/latest">Download the latest release</a></b> to play. Get the <b><a href="https://github.com/SulphurS16/Reshelve-Launcher">Reshelve Launcher</a></b> to have all my ports in one launcher.</p>
 
 An unofficial native PC port of Shadow of the Colossus (PS4, 2018) for Windows. The game's own code runs directly on your processor, and a renderer made for PC graphics cards draws it with Vulkan. There is no emulator in it.
 
@@ -40,7 +40,7 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 
 On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game runs at about 275 frames a second on average over 100 places from the whole game. That is with every setting at its highest and frames in between on.
 
-Press **Prepare Shaders** in the launcher before you play. It makes the game's shaders for your graphics card, once. This takes a few minutes on a fast PC and longer on others. You can play without it, but the game may stutter then. After a new graphics driver or a new version of the port it is needed again.
+Press **Prepare Shaders** in the launcher before you play. It makes the game's shaders for your graphics card, once. This takes a few minutes on a fast PC and longer on others. You can play without it, but the game may stutter then. After a new graphics driver or some new versions of the port it is needed again.
 
 ## Known issues
 
