@@ -1,0 +1,20 @@
+# What a build makes
+/target/
+/dist/
+
+# Game files, saves, settings and logs never belong here
+/local/
+*.pkg
+*.psarc
+*.prx
+*.sfo
+*.trp
+*.dds
+*.log
+
+# Editors and systems
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

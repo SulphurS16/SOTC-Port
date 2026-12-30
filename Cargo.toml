@@ -1,8 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# spvval compiles SPIRV-Tools (C++): built on request (-p spvval).
-default-members = ["crates/config", "crates/prep", "crates/runtime", "crates/gcn", "crates/sce-elf", "crates/sotcdis", "crates/sotcdbg"]
+default-members = ["crates/runtime", "crates/launcher"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,27 +13,14 @@ rust-version = "1.88"
 opt-level = 1
 panic = "abort"
 
+# For work on it: built again quickly.
 [profile.release]
 debug = "line-tables-only"
 panic = "abort"
-# Development builds: incremental with more codegen units (from another port: a one-file
-# runtime change took ~8.5 min to rebuild otherwise). Distribution builds use `--profile dist`.
 incremental = true
 codegen-units = 64
 
-# For quick turns between a change and a test run: as `release`, without the pass over all codegen units at the end (30 s of 80
-# for the main crate). Its processor times aren't those of `release`; the card's are.
-[profile.quick]
-inherits = "release"
-lto = "off"
-codegen-units = 128
-debug = false
-
-[profile.quick.package.sotc]
-opt-level = 1
-
-# Player packages: no debug information, symbols stripped. No pass over the whole program and nothing led by a played run (the
-# owner, 2026-12-27): built in minutes, so what is tested is what players get.
+# As players get it: without debug information.
 [profile.dist]
 inherits = "release"
 debug = false
@@ -42,12 +28,6 @@ strip = true
 incremental = false
 codegen-units = 16
 lto = "off"
-
-# The player build with line tables (profiles of it with SOTC_SAMPLE / tools\profile.py).
-[profile.distprof]
-inherits = "dist"
-debug = "line-tables-only"
-strip = false
 
 [profile.dev.package."*"]
 opt-level = 2
