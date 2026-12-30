@@ -121,6 +121,8 @@ pub struct Ui<'a> {
     pub hint: Option<String>,
     /// What is drawn from here on does nothing now, and why: greyed out.
     pub off: Option<String>,
+    /// The next list gives back its present entry too when that is chosen once more.
+    pub again: bool,
     /// Nothing on the page answers (something lies over it).
     pub deaf: bool,
 }
@@ -143,7 +145,7 @@ impl<'a> Ui<'a> {
             stay.keys = false;
         }
         let clip = [0.0, 0.0, paper.w as f32 / k, paper.h as f32 / k];
-        let mut u = Ui { paper, words, k, input, stay, places: Vec::new(), clip, over: None, hint: None, off: None, deaf: false };
+        let mut u = Ui { paper, words, k, input, stay, places: Vec::new(), clip, over: None, hint: None, off: None, again: false, deaf: false };
         u.fill(clip, BACK);
         u
     }
@@ -386,7 +388,7 @@ impl<'a> Ui<'a> {
             match key {
                 Some(Key::Up) => o.lit = o.lit.saturating_sub(1),
                 Some(Key::Down) => o.lit = (o.lit + 1).min(n - 1),
-                Some(Key::Ok) => return (o.lit != now).then_some(o.lit),
+                Some(Key::Ok) => return (o.lit != now || self.again).then_some(o.lit),
                 Some(Key::Back) => return None,
                 _ => {}
             }
@@ -394,7 +396,7 @@ impl<'a> Ui<'a> {
                 o.first = o.first.clamp((o.lit + 1).saturating_sub(seen), o.lit);
             }
             if click {
-                return under.filter(|e| *e != now);
+                return under.filter(|e| *e != now || self.again);
             }
             self.over = Some((list, values.to_vec(), o.lit, o.first));
             self.stay.open = Some(o);

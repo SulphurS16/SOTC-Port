@@ -36,6 +36,11 @@ pub const CRASH: u32 = 101;
 /// The game's program found its own memory damaged, or gave up.
 pub const GAVE_UP: u32 = 102;
 
+/// It was ended from outside: by Windows' task manager, with its console, or at the end of the session.
+pub fn outside(code: u32) -> bool {
+    matches!(code, ENDED | 0xC000_013A | 0x4001_0004)
+}
+
 /// What the game's program needs of a processor and this one lacks, by name; nothing: it can run here. (On Apple's own processors the question is another one.)
 pub fn lacks() -> Vec<&'static str> {
     #[cfg(target_arch = "x86_64")]
@@ -60,7 +65,7 @@ pub fn lacks() -> Vec<&'static str> {
 pub fn said(code: u32) -> Option<&'static str> {
     Some(match code {
         FINE => return None,
-        ENDED => "The game was closed by another program.",
+        c if outside(c) => "The game was closed by another program.",
         ARGUMENTS => "The game was started the wrong way. Use the launcher.",
         CARD_LOST => "The graphics driver stopped responding. Updating it may help.",
         RUNNING => "The game is already running.",
@@ -92,6 +97,7 @@ mod tests {
             assert_eq!(ALL.iter().filter(|o| said(**o) == said(c)).count(), 1, "{c}");
         }
         assert_eq!(said(0xC000_0005), said(GAVE_UP));
+        assert_eq!(said(0xC000_013A), said(ENDED));
         assert!(said(FINE).is_none() && [CRASH, GAVE_UP, START].iter().all(|c| *c < 256));
     }
 }

@@ -1189,7 +1189,7 @@ fn unclean_previous(paths: &config::Paths) -> Option<String> {
     Some(text.lines().find_map(|l| l.strip_prefix("run ")).unwrap_or("").trim().to_string())
 }
 
-fn process_alive(pid: u32) -> bool {
+pub fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {

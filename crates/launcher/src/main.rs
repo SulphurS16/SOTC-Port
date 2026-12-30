@@ -15,6 +15,7 @@
 
 mod app;
 mod dlss;
+mod http;
 mod icon;
 mod letters;
 mod remove;

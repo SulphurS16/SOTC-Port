@@ -215,13 +215,16 @@ fn reserve(from: u64, to: u64, watch: u32) -> bool {
     from < to && !unsafe { VirtualAlloc(from as _, (to - from) as usize, MEM_RESERVE | watch, PAGE_NOACCESS) }.is_null()
 }
 
-/// Where NVIDIA's driver puts what DLSS runs on as the device is made: a block of four gigabytes, at a place divisible by that. Below the game's range that is here or nowhere, and without one the
-/// program ends inside the driver without a word. What else this program asks for fills the places below from the bottom up, and a layer of an overlay's took these on a player's PC. So
-/// what of them is free is kept from the start until then, with some room below, for what the driver takes before that.
+/// Where NVIDIA's driver puts what DLSS runs on as the device is made: a block of four gigabytes or more, at a place divisible by that. Below the game's range that is here or nowhere, and without one the
+/// program ends inside the driver without a word, or there is no device. What else this program asks for fills the places below from the bottom up, and a layer of an overlay's took these on a player's PC. So
+/// what of them is free is kept from the start, with some room below, for what the driver takes in that call before it, and given free for that one call and nobody before (`with_room_for_dlss`). (Until 2026-12-29 it
+/// was free from before Vulkan's own start on, whose memory, and that of the layers other programs put there, may go there as well: players of another port with an RTX 50 had no DLSS for that,
+/// and two of them have it since its 0.3.1, from which this comes: its `mem::with_cuda_window`.)
 const DLSS: (u64, u64) = (0x2_0000_0000, GUEST_BASE);
 const DLSS_BLOCK: u64 = 4 << 30;
 const DLSS_BESIDE: (u64, u64) = (0x1_8000_0000, 0x2_0000_0000);
-static KEPT_FREE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// What is kept: where, how much.
+static KEPT_FREE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 fn keep_for_dlss() {
     let mut l = KEPT_FREE.lock();
     for (from, to) in [DLSS, DLSS_BESIDE] {
@@ -229,20 +232,84 @@ fn keep_for_dlss() {
         for (a, n) in held(from, to).into_iter().chain([(to, 0)]) {
             let end = align_down(a, 0x1_0000);
             if at < end && reserve(at, end, 0) {
-                l.push(at);
+                l.push((at, end - at));
             }
             at = at.max(align_up(a + n, 0x1_0000));
         }
     }
+    drop(l);
+    // To try it out: `SOTC_LOW_TAKEN=<GiB>` takes so much more from the bottom up, as a program that grows, or others' parts in it.
+    for _ in 0..std::env::var("SOTC_LOW_TAKEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0) * 16 {
+        // SAFETY: an own reservation wherever the system has room.
+        unsafe { VirtualAlloc(std::ptr::null(), 64 << 20, MEM_RESERVE, PAGE_NOACCESS) };
+    }
 }
-/// The device is about to be made. Whether there is room for DLSS.
-pub fn let_dlss_in() -> bool {
-    for a in std::mem::take(&mut *KEPT_FREE.lock()) {
+/// Whether one of the blocks DLSS could have is free but for what is kept there.
+pub fn has_room_for_dlss() -> bool {
+    let kept = KEPT_FREE.lock();
+    let within = |l: &[(u64, u64)], b: u64| l.iter().map(|&(a, n)| (a + n).min(b + DLSS_BLOCK).saturating_sub(a.max(b))).sum::<u64>();
+    (DLSS.0..DLSS.1).step_by(DLSS_BLOCK as usize).any(|b| within(&held(b, b + DLSS_BLOCK), b) == within(&kept, b))
+}
+/// `f` with what is kept given free: NVIDIA's driver may take its block in it. `last`: what is left of it isn't kept any more after that. (Else it is again, unless the block is there by then.)
+pub fn with_room_for_dlss<R>(last: bool, f: impl FnOnce() -> R) -> R {
+    let mut l = std::mem::take(&mut *KEPT_FREE.lock());
+    if l.is_empty() {
+        return f();
+    }
+    for &(a, _) in &l {
         // SAFETY: a place `keep_for_dlss` has taken, with nothing in it.
         unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
     }
-    let l = held(DLSS.0, DLSS.1);
-    (DLSS.0..DLSS.1).step_by(DLSS_BLOCK as usize).any(|b| l.iter().all(|&(a, n)| a >= b + DLSS_BLOCK || a + n <= b))
+    let r = f();
+    // (A piece of its own that begins there: what others took may lie side by side as well.)
+    let block = (DLSS.0..DLSS.1).step_by(DLSS_BLOCK as usize).find_map(|b| piece(b).filter(|(i, end)| i.State != MEM_FREE && i.AllocationBase as u64 == b && end - b >= DLSS_BLOCK).map(|(_, end)| (b, end - b)));
+    match block {
+        Some((a, n)) => crate::info!("memory: NVIDIA's driver has what DLSS runs on at {a:#x} ({:.2} GiB)", n as f64 / (1u64 << 30) as f64),
+        None if last => {}
+        None => {
+            // SAFETY: as above, where nothing has come meanwhile.
+            l.retain(|&(a, n)| !unsafe { VirtualAlloc(a as _, n as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null());
+            *KEPT_FREE.lock() = l;
+        }
+    }
+    r
+}
+/// What is at a place of this process, and where it ends: all of one allocation's as one.
+fn piece(a: u64) -> Option<(MEMORY_BASIC_INFORMATION, u64)> {
+    let look = |a: u64| {
+        // SAFETY: plain numbers for the system to fill, and a question about an address of this process.
+        let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        (unsafe { VirtualQuery(a as _, &mut i, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then_some((i, i.BaseAddress as u64 + i.RegionSize as u64))
+    };
+    let (i, mut end) = look(a)?;
+    while i.State != MEM_FREE
+        && let Some((_, to)) = look(end).filter(|(n, _)| n.State != MEM_FREE && n.AllocationBase == i.AllocationBase)
+    {
+        end = to;
+    }
+    Some((i, end))
+}
+/// What lies below the game's range, in pieces of 32 MiB and more or with a program's module in them, in words: for the log of a PC where the driver found no room.
+pub fn low_places() -> String {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let (mut s, mut free, mut at) = (String::new(), 0, 0x1_0000);
+    while at < GUEST_BASE {
+        let Some((i, to)) = piece(at) else { break };
+        let from = i.BaseAddress as u64;
+        let what = match (i.State, i.Type) {
+            (MEM_FREE, _) => {
+                free += to.min(GUEST_BASE) - from;
+                "free".to_string()
+            }
+            (_, MEM_IMAGE) => crate::exception::module_of(from),
+            _ => "taken".into(),
+        };
+        if to - from >= 32 << 20 || i.State != MEM_FREE && i.Type == MEM_IMAGE {
+            s += &format!(", {:.3}+{:.3} {what}", gib(from), gib(to - from));
+        }
+        at = to;
+    }
+    format!("{:.2} GiB free below {}{s}", gib(free), GUEST_BASE >> 30)
 }
 
 /// Parts of the game's ranges that something else in this process held as it started; the game goes around them.

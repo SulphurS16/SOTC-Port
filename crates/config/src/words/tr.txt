@@ -299,7 +299,9 @@ Yes	Evet
 No	Hayır
 OK	Tamam
 Not Now	Şimdi Değil
+Try Again	Yeniden Dene
 {} can't be used here.	{} burada kullanılamıyor.
+{} is used instead.	Yerine {} kullanılıyor.
 It stays off for now.	Şimdilik kapalı kalıyor.
 This version of the game is unknown.	Oyunun bu sürümü bilinmiyor.
 Some PC settings may not work.	Bazı PC ayarları çalışmayabilir.
@@ -373,6 +375,8 @@ License	Lisans
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS için NVIDIA'dan bir dosya gerekiyor. İndirilsin mi? İndirerek NVIDIA lisansını kabul edersin.
 Downloading DLSS, {} %	DLSS indiriliyor, %{}
 DLSS is ready.	DLSS hazır.
+{} couldn't start. Try it again at the next start?	{} başlatılamadı. Oyunun bir sonraki açılışında yeniden denensin mi?
+DLSS couldn't start. Choose it again to try it once more.	DLSS başlatılamadı. Yeniden denemek için tekrar seç.
 The file can't be saved. {}	Dosya kaydedilemedi. {}
 Settings and saves were carried over from {}.	Ayarlar ve kayıtlar {} klasöründen aktarıldı.
 Some settings or saves weren't carried over. {}	Bazı ayarlar veya kayıtlar aktarılamadı. {}

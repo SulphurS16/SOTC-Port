@@ -11,8 +11,11 @@
 //! view stores it (0xbbbb1), taken along with each dispatch (`capture`).
 //!
 //! The makers' libraries are the player's, from their SDKs (DLSS: NVIDIA's `nvngx_dlss.dll` with the driver's NGX; FSR: AMD's signed `amd_fidelityfx_loader_vk.dll` and
-//! `amd_fidelityfx_upscaler_vk.dll`; XeSS: Intel's `libxess.dll`), looked for in the upscalers folders (`sotc_config::Paths::upscalers`). A method that fails falls back to the
-//! game's TAA for the session (logged).
+//! `amd_fidelityfx_upscaler_vk.dll`; XeSS: Intel's `libxess.dll`), looked for in the upscalers folders (`sotc_config::Paths::upscalers`).
+//!
+//! **One that can't be had never keeps the game from starting** (after another port, 0.3.1). A device that can't be made with what they ask for is made with less, on the same card: without DLSS
+//! first, then without XeSS (`Extras::less`); AMD's asks for nothing and always stays. Where the driver ended the program in that call, the next start goes without DLSS (`sotc_config::trials`). In the place of one
+//! that isn't there, or fails while the game runs, AMD's makes the picture, else the game's own TAA (`settle`), and the player is told. It stays in the lists, and chosen again it is tried again.
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -80,6 +83,101 @@ impl gnm::gpu::Extras for Extras {
     fn features(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const std::ffi::c_void)> {
         xess::device_features(i, p)
     }
+    /// NVIDIA's driver takes the memory DLSS runs on in this one call, and may end the program in it. (`SOTC_DLSS_DEVICE`, tests: `refuse`, as if the driver said no; `crash`, as if it faulted; `hold`, time to end
+    /// it from outside. `SOTC_XESS_DEVICE=refuse`: no with XeSS's as well.)
+    fn making(&self, with: &[&std::ffi::CStr], make: &mut dyn FnMut()) {
+        let test = |k: &str| std::env::var(k).unwrap_or_default();
+        if asks(Method::Xess) && test("SOTC_XESS_DEVICE") == "refuse" {
+            return;
+        }
+        if !with.contains(&c"VK_NVX_binary_import") {
+            // (Nobody needs that place.)
+            return crate::mem::with_room_for_dlss(true, make);
+        }
+        trials().begin(DLSS, "the graphics device made with what DLSS asks for");
+        match test("SOTC_DLSS_DEVICE").as_str() {
+            "refuse" => {}
+            // SAFETY: it faults on purpose.
+            "crash" => unsafe { std::ptr::without_provenance_mut::<u64>(8).write_volatile(0) },
+            "hold" => std::thread::sleep(std::time::Duration::from_secs(30)),
+            _ => crate::mem::with_room_for_dlss(false, make),
+        }
+        trials().over(DLSS);
+    }
+    /// The one that asks for the most is left out next.
+    fn less(&self, why: &str) -> bool {
+        let Some(m) = [Method::Dlss, Method::Xess].into_iter().find(|m| asks(*m)) else { return false };
+        crate::info!("memory: {}", crate::mem::low_places());
+        leave_out(m, why);
+        true
+    }
+}
+
+/// Those this run goes without, and why: the device was made without what they ask for, so they can't be had before the next start.
+static OUT: Mutex<Vec<(Method, String)>> = Mutex::new(Vec::new());
+pub(crate) fn out(m: Method) -> Option<String> {
+    OUT.lock().iter().find(|o| o.0 == m).map(|o| o.1.clone())
+}
+fn leave_out(m: Method, why: &str) {
+    crate::warn!("upscaler: {} is left out this time: {why}", m.vendor_name());
+    OUT.lock().push((m, why.to_string()));
+}
+/// Whether one asks for something of the device that is made next.
+fn asks(m: Method) -> bool {
+    out(m).is_none()
+        && match m {
+            Method::Dlss => !dlss::extensions().1.is_empty(),
+            Method::Xess => folders().iter().any(|d| d.join("libxess.dll").is_file()),
+            _ => false,
+        }
+}
+
+/// The names the notes about them have.
+const DLSS: &str = "dlss";
+fn trials() -> sotc_config::trials::Trials {
+    sotc_config::paths::Paths::current().trials()
+}
+
+/// Before the device is made: whether anything speaks against asking for what DLSS wants.
+pub fn before_the_device() {
+    let Some(now) = dlss::driver() else { return };
+    if let Some(step) = trials().ended(DLSS, &format!("{now} {}", env!("CARGO_PKG_VERSION")), crate::process_alive) {
+        leave_out(Method::Dlss, &format!("the last start with it ended in NVIDIA's driver ({step})"));
+    } else if !crate::mem::has_room_for_dlss() {
+        leave_out(Method::Dlss, "something else in this process, an overlay or a recorder, holds the memory NVIDIA's driver needs for it");
+        crate::info!("memory: {}", crate::mem::low_places());
+    }
+}
+/// It is made: noted for the launcher, which offers DLSS all the same and says that it didn't start.
+pub fn after_the_device() {
+    trials().lacks(DLSS, out(Method::Dlss).as_deref());
+}
+
+/// Why one can't be had now, where the player can do something about it: it stands in the lists all the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lack {
+    /// NVIDIA's own file for DLSS isn't there, on a card that can do it.
+    File,
+    /// The device couldn't be made with it: the next start may try it again.
+    Start,
+}
+pub fn lack(m: Method) -> Option<Lack> {
+    match m {
+        Method::Dlss if !rtx() || !dlss::has_ngx() => None,
+        Method::Dlss if out(m).is_none() && !has_dlss_file() => Some(Lack::File),
+        _ => out(m).map(|_| Lack::Start),
+    }
+}
+/// The player has the next start try it again as if nothing had been. (Until then AMD's goes on in its place.)
+static NEXT: AtomicU8 = AtomicU8::new(0);
+pub fn next_time(m: Method) {
+    NEXT.fetch_or(1 << m as u8, Ordering::Relaxed);
+    if m == Method::Dlss {
+        trials().again(DLSS);
+    }
+}
+pub fn waits_for_next(m: Method) -> bool {
+    NEXT.load(Ordering::Relaxed) & (1 << m as u8) != 0
 }
 
 /// Whether a vendor's upscaler is chosen in the settings (the renderer's device is then made for them).
@@ -201,39 +299,54 @@ pub fn lod_bias_bits() -> u32 {
     if b.abs() < 0.01 { 0 } else { b.to_bits() }
 }
 
+/// The one the player has chosen, and the one at work: the same, or what stands in for it.
+static CHOSEN: AtomicU8 = AtomicU8::new(0);
 static METHOD: AtomicU8 = AtomicU8::new(0);
-/// Methods that failed this session (bit per method): the title's TAA again.
+/// Methods that failed since they were chosen (bit per method).
 static FAILED: AtomicU8 = AtomicU8::new(0);
+/// None can work in this run (`install`).
+static NONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_method(m: Method) {
-    if m == Method::Dlss && dlss::NO_ROOM.load(Ordering::Relaxed) {
-        mark_failed(m);
+    if CHOSEN.swap(m as u8, Ordering::Relaxed) != m as u8 {
+        // (Chosen again, one that failed is tried again.)
+        FAILED.fetch_and(!(1 << m as u8), Ordering::Relaxed);
     }
+    settle();
+}
+
+/// The chosen one goes to work; where it can't be had AMD's in its place, which every card can do, else the game's own TAA. The player is told once (a notice over the picture).
+fn settle() {
+    static TOLD: Mutex<Option<(Method, Method)>> = Mutex::new(None);
+    let works = |m: Method| m == Method::Game || FAILED.load(Ordering::Relaxed) & (1 << m as u8) == 0 && available(m).is_ok();
+    let chosen = Method::from_u8(CHOSEN.load(Ordering::Relaxed));
+    let m = [chosen, Method::Fsr, Method::Game].into_iter().find(|m| works(*m)).unwrap_or(Method::Game);
     if METHOD.swap(m as u8, Ordering::Relaxed) != m as u8 {
         let k = Key { render: crate::window::render_size(), output: crate::window::output_size() };
-        crate::info!("upscaler: {}", m.name_for(k));
+        crate::info!("upscaler: {}{}", m.name_for(k), if m == chosen { String::new() } else { format!(" in place of {}", chosen.vendor_name()) });
+    }
+    let told = (m != chosen).then_some((chosen, m));
+    if std::mem::replace(&mut *TOLD.lock(), told) != told && m != chosen && !waits_for_next(chosen) {
+        let instead = if m == Method::Fsr { format!("{} is used instead.", m.vendor_name()) } else { "It stays off for now.".into() };
+        crate::achievements::notice(&format!("{} can't be used here.", chosen.vendor_name()), &instead);
     }
     update_jitter();
 }
 
-/// A method that failed: the game's anti-aliasing for the rest of the
-/// session, its jitter as the title's; the player is told (a notice over
-/// the picture).
+/// A method that failed: another takes its place until it is chosen again.
 fn mark_failed(m: Method) {
-    if FAILED.fetch_or(1 << m as u8, Ordering::Relaxed) & (1 << m as u8) == 0 {
-        crate::achievements::notice(&format!("{} can't be used here.", m.vendor_name()), "It stays off for now.");
-    }
-    update_jitter();
+    FAILED.fetch_or(1 << m as u8, Ordering::Relaxed);
+    settle();
 }
 
+/// The one at work.
 pub fn method() -> Method {
     Method::from_u8(METHOD.load(Ordering::Relaxed))
 }
 
 /// Whether the title's TAA is to be replaced now.
 pub fn wanted() -> bool {
-    let m = METHOD.load(Ordering::Relaxed);
-    m != 0 && FAILED.load(Ordering::Relaxed) & (1 << m) == 0
+    method() != Method::Game && !NONE.load(Ordering::Relaxed)
 }
 
 /// The folders the vendors' libraries are looked for in.
@@ -255,9 +368,9 @@ pub fn rtx() -> bool {
     }
 }
 
-/// Whether nothing but NVIDIA's own file is wanting for DLSS here: it stands in the list all the same, and whoever comes to it is asked whether to fetch that (`pcmenu::fetch`).
-pub fn lacks_only_the_file() -> bool {
-    rtx() && dlss::has_ngx() && !dlss::NO_ROOM.load(Ordering::Relaxed) && available(Method::Dlss).is_err()
+/// Whether NVIDIA's own file for DLSS is there.
+pub fn has_dlss_file() -> bool {
+    std::iter::once(sotc_config::paths::Paths::current().exe_dir.clone()).chain(folders()).any(|d| d.join("nvngx_dlss.dll").is_file())
 }
 
 /// Whether `m` can run on this PC as far as can be told before its first
@@ -266,6 +379,9 @@ pub fn lacks_only_the_file() -> bool {
 pub fn available(m: Method) -> Result<(), String> {
     if m != Method::Game && !has_device() {
         return Err("the renderer started without the upscalers (chosen after the start: from the next start)".into());
+    }
+    if let Some(why) = out(m) {
+        return Err(format!("{} was left out of this start: {why}", m.vendor_name()));
     }
     let has = |name: &str| folders().iter().any(|d| d.join(name).is_file());
     match m {
@@ -278,7 +394,6 @@ pub fn available(m: Method) -> Result<(), String> {
             }
         }
         Method::Xess => if has("libxess.dll") { microsofts().map_err(|n| format!("Intel XeSS {n}")) } else { Err("Intel XeSS's libxess.dll is not in the upscalers folder".into()) },
-        Method::Dlss if dlss::NO_ROOM.load(Ordering::Relaxed) => Err("another program holds the memory NVIDIA DLSS needs".into()),
         Method::Dlss => {
             let c = ctx();
             if unsafe { c.instance.get_physical_device_properties(c.pdev) }.vendor_id != 0x10DE {
@@ -287,12 +402,7 @@ pub fn available(m: Method) -> Result<(), String> {
             if !dlss::has_ngx() {
                 return Err("this NVIDIA driver has no NGX (DLSS needs an RTX card and a recent driver)".into());
             }
-            let beside = sotc_config::paths::Paths::current().exe_dir.join("nvngx_dlss.dll").is_file();
-            if beside || has("nvngx_dlss.dll") {
-                Ok(())
-            } else {
-                Err("NVIDIA's nvngx_dlss.dll is not in the upscalers folder (see the readme: it is not included)".into())
-            }
+            if has_dlss_file() { Ok(()) } else { Err("NVIDIA's nvngx_dlss.dll is not in the upscalers folder (see the readme: it is not included)".into()) }
         }
     }
 }
@@ -448,7 +558,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     });
     if let Err(e) = r {
         crate::warn!("upscaler: the title's jitter not captured ({e}): upscalers off");
-        FAILED.store(0xFF, Ordering::Relaxed);
+        NONE.store(true, Ordering::Relaxed);
     }
 }
 
@@ -749,7 +859,7 @@ pub fn ready_for(size: (u32, u32), output: (u32, u32)) -> bool {
         }
         Some((_, _, Ok(None))) => g.0 = None,
         Some((mm, _, Ok(Some(Err(e))))) => {
-            crate::warn!("upscaler: {} could not be made ({e}): the game's anti-aliasing for this session", mm.vendor_name());
+            crate::warn!("upscaler: {} could not be made ({e})", mm.vendor_name());
             mark_failed(mm);
             g.0 = None;
         }
@@ -843,7 +953,7 @@ fn run(cb: vk::CommandBuffer, m: Method, i: &Inputs, jitter: (f32, f32)) {
     let mut g = STATE.lock();
     let st = g.get_or_insert_with(State::default);
     if let Err(e) = st.run(cb, m, i, jitter) {
-        crate::warn!("upscaler: {} failed ({e}): the game's anti-aliasing for this session", m.vendor_name());
+        crate::warn!("upscaler: {} failed ({e})", m.vendor_name());
         mark_failed(m);
         if let Some(old) = st.backend.take() {
             let_go(Old::Backend(old.2));

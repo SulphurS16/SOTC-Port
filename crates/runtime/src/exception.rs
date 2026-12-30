@@ -1034,7 +1034,7 @@ fn whereabouts(addr: u64) -> String {
 }
 
 /// A module of the system's or a driver's, and how far into it an address lies.
-fn module_of(addr: u64) -> String {
+pub(crate) fn module_of(addr: u64) -> String {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
     // SAFETY: a question about an address, whatever it is.
     unsafe {

@@ -379,7 +379,7 @@ impl Even {
 /// Waits until it is time to show a frame begun then, which is ready now. (Where the display itself shows frames in step there is nothing to wait for.)
 pub(super) fn turn(began: Option<Instant>) {
     let (Some(began), Some(rate)) = (began, limit()) else { return };
-    if super::latency::paced() || super::hold::progress().is_some() {
+    if super::latency::paced() || super::hold::progress().is_some() || super::hold::loading() {
         return;
     }
     let after = EVEN.lock().turn(began.elapsed(), Duration::from_secs_f64(1.0 / rate));

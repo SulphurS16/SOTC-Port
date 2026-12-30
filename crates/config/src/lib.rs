@@ -19,6 +19,7 @@ pub mod saves;
 pub mod settings;
 pub mod sfo;
 pub mod table;
+pub mod trials;
 pub mod words;
 
 /// The release version (workspace version).

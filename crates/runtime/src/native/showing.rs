@@ -198,8 +198,13 @@ pub static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// the card's times of it (`latency`).
 pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, timed: Option<[u32; 2]>) -> u64 {
     let waits = Instant::now();
+    // (While a place is loaded no frame waits for the window, and only as many are seen as the limit allows: `hold::due`.)
+    let loads = super::hold::loading();
     let mut g = WINDOW.lock();
     let next = loop {
+        if loads && !super::hold::due() {
+            break None;
+        }
         let Some(w) = g.as_mut() else { break None };
         if !fits(w) {
             break None;
@@ -207,8 +212,9 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
         // (While pictures wait for their moments another thread shows them: it needs the window too.)
         // (Looked at once: a picture shown between the question and a second look had "none is free yet" taken for a window that changed, and its images made anew.)
         let waits = TIMES.waiting();
-        match w.chain.acquire(if waits { 0 } else { 1_000_000_000 }) {
+        match w.chain.acquire(if waits || loads { 0 } else { 1_000_000_000 }) {
             Ok(Next::Image(n)) => break Some(Free { next: n, made: w.made, number: 0 }),
+            Ok(Next::NoneFree) if loads => break None,
             Ok(Next::NoneFree) if waits => MutexGuard::unlocked(&mut g, || std::thread::sleep(Duration::from_micros(200))),
             Ok(Next::NoneFree) => {
                 crate::window::resized("none became free");
@@ -232,6 +238,9 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
         super::latency::handed(number, timed, false);
         return n;
     };
+    if loads {
+        super::hold::seen();
+    }
     let mut shot = None;
     let mut window = None;
     let drawn = into(&w.chain, f.next.index, picture, entry, false, &mut shot);

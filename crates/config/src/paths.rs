@@ -206,6 +206,11 @@ impl Paths {
         self.game_root.join(UPDATE_DIR)
     }
 
+    /// What is known of the upscalers' starts, kept with the shaders prepared for this card.
+    pub fn trials(&self) -> crate::trials::Trials {
+        crate::trials::Trials::at(self.cache.clone())
+    }
+
     /// What the game found this PC to offer, for the launcher (`table::Here`).
     pub fn this_pc(&self) -> PathBuf {
         self.cache.join("this-pc.txt")

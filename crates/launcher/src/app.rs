@@ -155,6 +155,8 @@ pub struct App {
     release: Release,
     /// How far NVIDIA's file is.
     dlss: Option<f32>,
+    /// DLSS didn't start the last time (`sotc_config::trials`).
+    no_dlss: bool,
     /// The control whose new key (false) or button (true) is waited for.
     catching: Option<(usize, bool)>,
     /// A PlayStation controller is connected: its buttons' names are shown.
@@ -162,6 +164,9 @@ pub struct App {
     pub work: Work,
     pub acts: Vec<Act>,
 }
+
+/// The upscaler that may not start, by the settings' name for it, which the notes about it have too.
+const DLSS: &str = "dlss";
 
 fn stamp(f: &Path) -> Option<SystemTime> {
     std::fs::metadata(f).and_then(|m| m.modified()).ok()
@@ -182,8 +187,9 @@ impl App {
         let mut a = App {
             paths, own, program, files: Default::default(), stamps: [None; 2], unread: false, measuring: false, first: false, here: Here::default(), tab: 0, turned: false, game: PathBuf::new(), parts: Vec::new(),
             add_ons: Vec::new(), whole: false, reading: None, looking: None, card: Card::Unknown, preparing: None, turn: 0, pressed: None, running: false, safe: false, custom_rate: false, trophy_key: false,
-            status: Default::default(), ask: None, backups: Vec::new(), found: Default::default(), imported: String::new(), release: Release::None, dlss: None, catching: None, playstation: false, work, acts: Vec::new(),
+            status: Default::default(), ask: None, backups: Vec::new(), found: Default::default(), imported: String::new(), release: Release::None, dlss: None, no_dlss: false, catching: None, playstation: false, work, acts: Vec::new(),
         };
+        a.work.notes(a.paths.trials());
         a.read_again();
         a.this_pc();
         a.look();
@@ -283,6 +289,7 @@ impl App {
             (self.files[i], self.stamps[i]) = (all, now);
         }
         self.speak();
+        self.no_dlss = self.paths.trials().lacked(DLSS);
         self.backups = saves::backups(&self.save_dirs().1);
         self.trophy_key = sotc_trophy::read_key(&self.paths.user).is_some();
         let set = self.get("game_dir");
@@ -411,6 +418,10 @@ impl App {
     // ---- What comes from outside -------------------------------------------------------------------------------------------------------------------------
 
     pub fn told(&mut self, t: Told) {
+        // (Both open the card as the game does.)
+        if matches!(t, Told::There(_) | Told::Prepared(..)) {
+            self.no_dlss = self.paths.trials().lacked(DLSS);
+        }
         match t {
             Told::Picked(_, None) => {}
             Told::Picked(For::Game, Some(p)) => {
@@ -530,7 +541,7 @@ impl App {
                         self.here.dlss = true;
                         let known = Here { sound: Vec::new(), ..self.here.clone() };
                         let _ = sotc_config::kv::write_atomic(&self.paths.this_pc(), known.text().as_bytes());
-                        self.set("upscaling", "dlss");
+                        self.choose("upscaling", "dlss");
                         self.say("DLSS is ready.");
                     }
                     Err(e) => self.fail(&e),
@@ -591,6 +602,10 @@ impl App {
     fn ended(&mut self, code: u32) {
         (self.running, self.safe) = (false, false);
         self.acts.push(Act::Show);
+        // (Whatever it was at when somebody ended it isn't what ended it.)
+        if exit::outside(code) {
+            self.paths.trials().stopped();
+        }
         self.stamps = [None; 2];
         self.read_again();
         self.this_pc();
@@ -608,7 +623,7 @@ impl App {
             (self.tab, self.turned) = (0, true);
             return self.fail(said);
         }
-        let logs = !matches!(code, exit::ENDED | exit::ARGUMENTS | exit::RUNNING | exit::GRAPHICS | exit::FOLDER | exit::ADDRESSES | exit::PROCESSOR | exit::MEMORY);
+        let logs = !exit::outside(code) && !matches!(code, exit::ARGUMENTS | exit::RUNNING | exit::GRAPHICS | exit::FOLDER | exit::ADDRESSES | exit::PROCESSOR | exit::MEMORY);
         self.ask = if logs { asks(said, &["Open Logs", "Close"], Then::Logs) } else { asks(said, &["Close"], Then::Nothing) };
     }
 
@@ -1000,7 +1015,9 @@ impl App {
     fn row(&mut self, ui: &mut Ui, y: f32, key: &'static str) {
         let Some(d) = table::def(key) else { return };
         let now = table::now(key, |k| Some(self.get(k)));
-        let help = self.t(table::help(d, &self.here)) + &if d.later { format!(" {}", self.t(table::RESTART)) } else { String::new() };
+        // (DLSS didn't start: said here, and chosen once more it is tried again.)
+        let again = key == "upscaling" && self.no_dlss && self.here.dlss;
+        let help = if again { self.t("DLSS couldn't start. Choose it again to try it once more.") } else { self.t(table::help(d, &self.here)) + &if d.later { format!(" {}", self.t(table::RESTART)) } else { String::new() } };
         let name = self.t(d.label);
         let mut v = table::values(key, &self.here, &now);
         ui.off = table::idle(key, |k| Some(self.get(k)), &self.here).map(|why| self.t(why));
@@ -1023,8 +1040,9 @@ impl App {
         }
         let names: Vec<String> = v.iter().map(|(_, n)| self.t(n)).collect();
         let at = if key == "frame_limit" && self.custom_rate { v.len() - 1 } else { table::index(&v, &now).unwrap_or(0) };
-        let chosen = ui.combo(id(key), (LIST.0, y, LIST.1, 26.0), &names, at, &help);
-        ui.off = None;
+        ui.again = again;
+        let chosen = ui.combo(id(key), (LIST.0, y, LIST.1, 26.0), &names, at, &help).filter(|i| *i != at || v[*i].0 == DLSS);
+        (ui.off, ui.again) = (None, false);
         if let Some(i) = chosen {
             let to = v[i].0.clone();
             if to == OWN {
@@ -1053,7 +1071,17 @@ impl App {
             // (The player's own mix is no step to go to.)
             (table::PRESET, table::CUSTOM) => {}
             // (NVIDIA's file for it isn't here: it is offered right away, and DLSS is chosen once it is.)
-            ("upscaling", "dlss") if self.here.lacks_dlss() => self.pressed("dlss"),
+            ("upscaling", DLSS) if self.here.lacks_dlss() => self.pressed("dlss"),
+            // (It didn't start: tried as if nothing had been, right away by the look at the card, which nobody sees.)
+            ("upscaling", DLSS) if self.no_dlss => {
+                self.paths.trials().again(DLSS);
+                self.no_dlss = false;
+                self.set(key, to);
+                if self.preparing.is_none() && self.card != Card::LookedAt {
+                    self.card = Card::Unknown;
+                    self.look_at_card();
+                }
+            }
             _ => self.set(key, to),
         }
     }

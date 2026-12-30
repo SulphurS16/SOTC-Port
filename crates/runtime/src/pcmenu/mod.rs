@@ -273,9 +273,10 @@ pub fn here() -> table::Here {
         // (The game has a page of its own for them.)
         languages: Vec::new(),
         sound: if crate::testrun::no_devices() { Vec::new() } else { crate::audio::device_names() },
-        dlss: can(A::Dlss).is_ok(),
+        // (NVIDIA's file for it is there; whether it started is another question.)
+        dlss: crate::upscale::rtx() && crate::upscale::has_dlss_file(),
         fsr: can(A::Fsr).is_ok(),
-        xess: can(A::Xess).is_ok(),
+        xess: can(A::Xess).is_ok() || crate::upscale::lack(crate::upscale::Method::Xess).is_some(),
         reflex: crate::native::latency::has_reflex(),
         anti_lag: crate::native::latency::has_anti_lag(),
         rtx: crate::upscale::rtx(),
@@ -641,10 +642,15 @@ pub fn apply(i: u32, v: u32) {
     if old == v {
         return;
     }
-    // (NVIDIA's file for DLSS isn't there: whoever comes to it is asked whether to fetch it, and it is chosen once it is. Whoever doesn't want that now goes on past it.)
+    // (NVIDIA's file for DLSS isn't there: whoever comes to it is asked whether to fetch it, and it is chosen once it is. Or an upscaler didn't start: whether the next start shall try it again. Whoever
+    // doesn't want that now goes on past it.)
     let mut v = v;
-    if r.id == "upscaling" && setting == "dlss" && crate::upscale::available(crate::upscale::Method::Dlss).is_err() {
-        if fetch::asks() {
+    if r.id == "upscaling"
+        && let Some(m) = sotc_config::settings::Upscaling::ALL.iter().find(|a| a.key() == setting).map(|a| crate::upscale::Method::from_setting(*a))
+        && crate::upscale::available(m).is_err()
+        && !crate::upscale::waits_for_next(m)
+    {
+        if fetch::asks(m) {
             return;
         }
         let on = v as i64 + if v == old + 1 || v == 0 { 1 } else { -1 };

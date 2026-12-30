@@ -106,6 +106,11 @@ pub fn has_ngx() -> bool {
     core_dir().is_some_and(|d| d.join("_nvngx.dll").is_file())
 }
 
+/// Which driver it is: its package's folder has a name of its own for each. None: it has no NGX core.
+pub fn driver() -> Option<String> {
+    core_dir().filter(|d| d.join("_nvngx.dll").is_file()).map(|d| d.file_name().unwrap_or_default().to_string_lossy().into_owned())
+}
+
 /// The NGX core's folder (NVIDIA's registry value).
 fn core_dir() -> Option<std::path::PathBuf> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
@@ -151,17 +156,10 @@ fn ngx() -> Result<&'static Ngx, String> {
 
 use super::WideNul;
 
-/// Something else in this process sits where NVIDIA's driver would put what DLSS runs on (`mem::let_dlss_in`): the device is made without it, or the program would end inside the driver.
-pub fn no_room() {
-    crate::warn!("upscaler: DLSS is left out this time: something else in this process (an overlay, a recorder) holds the place in memory NVIDIA's driver needs for it");
-    NO_ROOM.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-pub static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// The Vulkan instance and device extensions NGX asks for (before the
-/// instance is made; empty without NGX).
+/// instance is made; empty without NGX, and where this run goes without DLSS).
 pub fn extensions() -> (Vec<CString>, Vec<CString>) {
-    if NO_ROOM.load(std::sync::atomic::Ordering::Relaxed) {
+    if super::out(super::Method::Dlss).is_some() {
         return (Vec::new(), Vec::new());
     }
     static EXT: OnceLock<(Vec<CString>, Vec<CString>)> = OnceLock::new();
@@ -209,8 +207,7 @@ pub fn ready_or_start() -> bool {
     if READY.load(Acquire) {
         return true;
     }
-    if NO_ROOM.load(Relaxed) {
-        super::mark_failed(super::Method::Dlss);
+    if super::available(super::Method::Dlss).is_err() {
         return false;
     }
     if !WARMING.swap(true, AcqRel) {
@@ -234,7 +231,8 @@ fn init() -> Result<&'static Ngx, String> {
         let w: Vec<u16> = dir.as_os_str().encode_wide_nul();
         let id = CString::new(PROJECT_ID).unwrap();
         let ver = CString::new(env!("CARGO_PKG_VERSION")).unwrap();
-        let r = unsafe { (n.init_project)(id.as_ptr(), 0, ver.as_ptr(), w.as_ptr(), c.instance.handle(), c.pdev, c.device.handle(), SDK_VERSION, std::ptr::null()) };
+        // (Should a driver take the memory DLSS runs on here, and not as the device is made.)
+        let r = crate::mem::with_room_for_dlss(true, || unsafe { (n.init_project)(id.as_ptr(), 0, ver.as_ptr(), w.as_ptr(), c.instance.handle(), c.pdev, c.device.handle(), SDK_VERSION, std::ptr::null()) });
         if !ok(r) {
             return Err(format!("NGX init returned {r:#x}"));
         }

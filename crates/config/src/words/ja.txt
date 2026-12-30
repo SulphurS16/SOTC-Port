@@ -299,7 +299,9 @@ Yes	はい
 No	いいえ
 OK	OK
 Not Now	今はしない
+Try Again	もう一度
 {} can't be used here.	このPCでは{}を使えません。
+{} is used instead.	代わりに{}を使用します。
 It stays off for now.	今はオフのままです。
 This version of the game is unknown.	このゲームのバージョンは不明です。
 Some PC settings may not work.	一部のPC設定が機能しないことがあります。
@@ -373,6 +375,8 @@ License	ライセンス
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSSにはNVIDIAのファイルが必要です。NVIDIAのライセンスに同意してダウンロードしますか？
 Downloading DLSS, {} %	DLSSをダウンロード中 ({}%)
 DLSS is ready.	DLSSの準備ができました。
+{} couldn't start. Try it again at the next start?	{}を開始できませんでした。次回の起動時にもう一度試しますか？
+DLSS couldn't start. Choose it again to try it once more.	DLSSを開始できませんでした。もう一度選ぶと再試行します。
 The file can't be saved. {}	ファイルを保存できません。{}
 Settings and saves were carried over from {}.	{}から設定とセーブデータを引き継ぎました。
 Some settings or saves weren't carried over. {}	一部の設定やセーブデータを引き継げませんでした。{}

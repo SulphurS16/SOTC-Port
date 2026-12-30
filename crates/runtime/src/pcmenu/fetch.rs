@@ -1,25 +1,57 @@
 //! NVIDIA's file for DLSS, fetched while the game runs, once the player has come to DLSS in the menu and said yes. The game itself reaches no network: the launcher's program does it
 //! (`sotc-launcher --fetch-dlss`), says how far it is, and puts the file among the player's things, where the upscalers are looked for as well (`Paths::upscalers`). Then DLSS is on. (After the owner's
-//! another port, its `crates/iss/src/fetch.rs`.)
+//! another port, its `crates/iss/src/fetch.rs`.) And what is asked where an upscaler didn't start.
 
+use crate::upscale::{Lack, Method};
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-/// The player doesn't want it fetched in this run.
+/// The player doesn't want it fetched, or one tried again, in this run.
 static LATER: AtomicBool = AtomicBool::new(false);
+static NOT_AGAIN: AtomicBool = AtomicBool::new(false);
 /// How far it is, in percent (above 100: nothing is fetched).
 static GOING: AtomicU32 = AtomicU32::new(u32::MAX);
 pub fn progress() -> Option<u32> {
     Some(GOING.load(Relaxed)).filter(|n| *n <= 100)
 }
 
-/// Asks the player whether to fetch it, on a thread of the game's. False: there is nothing to ask, for they don't want it now, or the card can't do DLSS at all.
-pub fn asks() -> bool {
+/// Asks the player what to do about an upscaler that can't be had as things are, on a thread of the game's. False: there is nothing to ask, for they don't want it now, or the card can't do it at all.
+pub fn asks(m: Method) -> bool {
+    match crate::upscale::lack(m) {
+        Some(Lack::File) => asks_for_the_file(),
+        Some(Lack::Start) => asks_again(m),
+        None => false,
+    }
+}
+/// The device was made without it, so nothing but the next start can bring it.
+fn asks_again(m: Method) -> bool {
+    if NOT_AGAIN.load(Relaxed) || !crate::ask::can() {
+        return false;
+    }
+    let t = sotc_config::words::t;
+    // (As the list has it: NVIDIA DLSS, Intel XeSS.)
+    let name = m.vendor_name();
+    let mut b = crate::ask::empty();
+    b.title = name.into();
+    b.text = t(&format!("{} couldn't start. Try it again at the next start?", name.rsplit(' ').next().unwrap_or(name)));
+    b.rows = ["Try Again", "Not Now"].map(|n| crate::ask::Row { title: t(n), ..Default::default() }).into();
+    b.done = Box::new(move |a| match a {
+        Some(0) => {
+            crate::upscale::next_time(m);
+            if let Err(e) = super::set("upscaling", if m == Method::Xess { "xess" } else { "dlss" }) {
+                crate::warn!("upscaler: {}: {e}", m.vendor_name());
+            }
+        }
+        _ => NOT_AGAIN.store(true, Relaxed),
+    });
+    crate::ask::open(b)
+}
+fn asks_for_the_file() -> bool {
     if progress().is_some() {
         return true;
     }
-    if LATER.load(Relaxed) || !crate::upscale::lacks_only_the_file() || !launcher().is_file() || !crate::ask::can() {
+    if LATER.load(Relaxed) || !launcher().is_file() || !crate::ask::can() {
         return false;
     }
     let t = sotc_config::words::t;

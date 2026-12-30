@@ -18,8 +18,8 @@
 //! is stands in the picture (`progress`).
 
 use super::patch::{own, rd};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 own! {
     area_loaded: 0x4c47f0, fn(u64) -> u8, area_loaded;
@@ -34,9 +34,31 @@ static SINCE: parking_lot::Mutex<Option<(Instant, u32)>> = parking_lot::Mutex::n
 /// When the game last asked for a place that wasn't there yet.
 static ASKED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
 /// The game waits for a place at this moment. It takes its loading in steps, one a frame: a limit of 30 made starts some seconds longer (HISTORY.md, seventeenth turn, item 26), so
-/// the limit waits as long as this says yes. (Not while the port holds the loading screen for its programs: more frames help nobody then. The finding is another port's, c9f1581.)
+/// the engine's frames don't keep to the limit as long as this says yes. (Not while the port holds the loading screen for its programs: more frames help nobody then. The finding is another port's, c9f1581.)
 pub fn loading() -> bool {
     LOADING.load(Relaxed) && ASKED.lock().is_some_and(|t| t.elapsed().as_millis() < 100)
+}
+
+/// When the next of the frames that come meanwhile is to be seen.
+static DUE: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+/// Frames seen since the load under way began.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+/// Whether the engine's frame is to be seen now while a place is loaded. They come as fast as they can then, but the player's limit still says how many are shown: the others are drawn and never go to
+/// the window, which would hold them up as well. (After another port, 0.3.1, its `render::present::seen_while_loading`. Until 2026-12-30 all of them were shown.)
+pub fn due() -> bool {
+    super::frame::held().is_none() || DUE.lock().is_none_or(|d| Instant::now() >= d)
+}
+/// One of them went to the window.
+pub fn seen() {
+    SEEN.fetch_add(1, Relaxed);
+    if let Some(rate) = super::frame::held() {
+        let mut d = DUE.lock();
+        *d = Some(next(*d, Instant::now(), Duration::from_secs_f64(1.0 / rate)));
+    }
+}
+/// On a line of even steps, so that as many come as the limit allows whatever the engine's own pace is: one that came late has the next come sooner, but no more is made up for.
+fn next(due: Option<Instant>, now: Instant, step: Duration) -> Instant {
+    (due.unwrap_or(now) + step).max(now)
 }
 
 /// The hold under way: since when, what was left to make when it began, and how much was left when it last got less, and when.
@@ -52,7 +74,15 @@ extern "sysv64" fn area_loaded(loader: u64) -> u8 {
     // SAFETY: the game passes its area loader, as to its own function.
     let v: u8 = unsafe { rd(loader + 0xa6) };
     let mut g = SINCE.lock();
-    if v == 0 {
+    // (`SOTC_LOADING_LASTS=<seconds>`, tests: the first loading screen goes on for so long, as a slow disk has it.)
+    static LASTS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let lasts = *LASTS.get_or_init(|| std::env::var("SOTC_LOADING_LASTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let began = || {
+        crate::info!("native: the loading screen lasts {lasts} s (SOTC_LOADING_LASTS, a test)");
+        Instant::now()
+    };
+    if lasts > 0 && BEGAN.get_or_init(began).elapsed().as_secs() < lasts || v == 0 {
         LOADING.store(true, Relaxed);
         let l = g.get_or_insert((Instant::now(), 0));
         l.1 += 1;
@@ -65,7 +95,7 @@ extern "sysv64" fn area_loaded(loader: u64) -> u8 {
         }
         LOADING.store(false, Relaxed);
         if let Some((since, frames)) = g.take() {
-            crate::info!("native: a place was loaded in {:.2} s, {frames} frames", since.elapsed().as_secs_f32());
+            crate::info!("native: a place was loaded in {:.2} s, {frames} frames, {} of them shown", since.elapsed().as_secs_f32(), SEEN.swap(0, Relaxed));
         }
     }
     v
@@ -145,5 +175,34 @@ fn holds() -> bool {
             *h = None;
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many of the frames that come every `each` seconds are seen in two seconds at a limit of 60, and the most of them within any one second.
+    fn seen(each: f64) -> (usize, usize) {
+        let (from, mut due) = (Instant::now(), None::<Instant>);
+        let mut l = Vec::new();
+        for t in (0..(2.0 / each) as usize).map(|k| k as f64 * each) {
+            let now = from + Duration::from_secs_f64(t);
+            if due.is_none_or(|d| now >= d) {
+                due = Some(next(due, now, Duration::from_secs_f64(1.0 / 60.0)));
+                l.push(t);
+            }
+        }
+        (l.len(), l.iter().map(|a| l.iter().filter(|b| (*a..*a + 1.0).contains(*b)).count()).max().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_loading_screen_shows_as_many_as_the_limit_and_no_more() {
+        for each in [0.0011, 0.0043, 0.0077, 0.0109, 0.0151] {
+            let (all, most) = seen(each);
+            assert!((118..=121).contains(&all) && most <= 61, "{each}: {all}, {most} in a second");
+        }
+        // (Slower than the limit: every one of them.)
+        assert_eq!(seen(0.02).0, 100);
     }
 }

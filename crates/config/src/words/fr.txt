@@ -299,7 +299,9 @@ Yes	Oui
 No	Non
 OK	OK
 Not Now	Plus tard
+Try Again	Réessayer
 {} can't be used here.	{} n'est pas utilisable ici.
+{} is used instead.	{} est utilisé à la place.
 It stays off for now.	Elle reste désactivée pour le moment.
 This version of the game is unknown.	Cette version du jeu est inconnue.
 Some PC settings may not work.	Certains réglages PC peuvent ne pas fonctionner.
@@ -373,6 +375,8 @@ License	Licence
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	Le DLSS nécessite un fichier de NVIDIA. Le télécharger ? Vous acceptez ainsi la licence de NVIDIA.
 Downloading DLSS, {} %	Téléchargement du DLSS, {} %
 DLSS is ready.	Le DLSS est prêt.
+{} couldn't start. Try it again at the next start?	{} n'a pas pu démarrer. Réessayer au prochain lancement du jeu ?
+DLSS couldn't start. Choose it again to try it once more.	Le DLSS n'a pas pu démarrer. Choisissez-le de nouveau pour réessayer.
 The file can't be saved. {}	Impossible d'enregistrer le fichier. {}
 Settings and saves were carried over from {}.	Paramètres et sauvegardes récupérés depuis {}.
 Some settings or saves weren't carried over. {}	Certains paramètres ou sauvegardes n'ont pas pu être récupérés. {}

@@ -538,6 +538,11 @@ fn show(p: Popup) {
                 next
             };
             let Some(p) = next else { return };
+            // (Said as the game starts: once there is a picture to say it in.)
+            let since = std::time::Instant::now();
+            while matches!(p, Popup::Notice(..)) && !crate::native::pictures_come() && since.elapsed() < Duration::from_secs(120) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
             let (_, fh) = crate::window::output_size();
             {
                 let (size, px) = match &p {

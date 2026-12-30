@@ -3,11 +3,12 @@
 
 use crate::update::{self, Offer};
 use sotc_config::game::{self, Part};
+use sotc_config::trials::Trials;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What a folder was picked for.
@@ -77,6 +78,8 @@ struct Prepares {
     /// Which time it was asked for last, and which of them is still wanted (0: none).
     turns: AtomicU32,
     wanted: AtomicU32,
+    /// What is noted of steps that may end it.
+    trials: OnceLock<Trials>,
 }
 impl Prepares {
     /// Ends the one that is at it: what it has made by then is kept.
@@ -92,6 +95,10 @@ impl Prepares {
         }
         let _ = p.program.kill();
         let _ = p.program.wait();
+        // (What it was at just then isn't what ended it.)
+        if let Some(t) = self.trials.get() {
+            t.stopped();
+        }
     }
     /// None goes on after this.
     fn leave(&self) {
@@ -144,6 +151,9 @@ impl Work {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Work {
         let (to, from) = channel();
         Work { tell: Tell { to, wake }, from, stop: Arc::default(), prepares: Arc::default(), test: false }
+    }
+    pub fn notes(&self, t: Trials) {
+        let _ = self.prepares.trials.set(t);
     }
     pub fn next(&self) -> Option<Told> {
         self.from.try_recv().ok()
@@ -203,7 +213,8 @@ impl Work {
             }
         });
     }
-    /// Asks the game's program whether everything is ready for this graphics card (`sotc --prepared`). It makes nothing.
+    /// Asks the game's program whether everything is ready for this graphics card (`sotc --prepared`). It makes nothing. (Where the driver ended it, as it did for a player as the card was opened for DLSS, it is asked
+    /// once more: it goes around that then.)
     pub fn is_prepared(&self, program: &Path) {
         if self.idle() {
             return self.tell.tell(Told::There(Ok(true)));
@@ -211,9 +222,13 @@ impl Work {
         let mut c = game(program, &["--prepared"]);
         c.stdout(Stdio::piped());
         self.on(move |t| {
-            t.tell(Told::There(match c.output() {
+            let mut asked = || match c.output() {
                 Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "ready")),
                 r => Err(r.ok().and_then(|o| o.status.code()).map_or(sotc_config::exit::CRASH, |c| c as u32)),
+            };
+            t.tell(Told::There(match asked() {
+                Err(code) if !matches!(code, sotc_config::exit::ENDED..=sotc_config::exit::OTHER_PROGRAM) => asked(),
+                r => r,
             }))
         });
     }

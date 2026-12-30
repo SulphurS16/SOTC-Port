@@ -63,6 +63,11 @@ fn api() -> Result<&'static Api, String> {
     .map_err(|e| e.clone())
 }
 
+/// The same for what it wants of the device: nothing where this run goes without it.
+fn asked() -> Result<&'static Api, String> {
+    super::out(super::Method::Xess).map_or_else(api, Err)
+}
+
 fn list(p: *const *const c_char, n: u32) -> Vec<CString> {
     (0..n as usize).filter_map(|i| unsafe { p.add(i).as_ref() }.filter(|s| !s.is_null()).map(|&s| unsafe { std::ffi::CStr::from_ptr(s) }.to_owned())).collect()
 }
@@ -70,7 +75,7 @@ fn list(p: *const *const c_char, n: u32) -> Vec<CString> {
 /// The instance extensions XeSS asks for (before the instance is made;
 /// empty without its library).
 pub fn instance_extensions() -> Vec<CString> {
-    let Ok(a) = api() else { return Vec::new() };
+    let Ok(a) = asked() else { return Vec::new() };
     let (mut n, mut p, mut ver) = (0u32, std::ptr::null(), 0u32);
     if unsafe { (a.instance_extensions)(&mut n, &mut p, &mut ver) } != 0 {
         return Vec::new();
@@ -80,7 +85,7 @@ pub fn instance_extensions() -> Vec<CString> {
 
 /// The device extensions XeSS asks for on this physical device.
 pub fn device_extensions(instance: vk::Instance, pdev: vk::PhysicalDevice) -> Vec<CString> {
-    let Ok(a) = api() else { return Vec::new() };
+    let Ok(a) = asked() else { return Vec::new() };
     let (mut n, mut p) = (0u32, std::ptr::null());
     if unsafe { (a.device_extensions)(instance, pdev, &mut n, &mut p) } != 0 {
         return Vec::new();
@@ -91,7 +96,7 @@ pub fn device_extensions(instance: vk::Instance, pdev: vk::PhysicalDevice) -> Ve
 /// The device features XeSS asks for, as the structure types of the chain
 /// it builds (logged; the port enables what it can of them itself).
 pub fn device_features(instance: vk::Instance, pdev: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const c_void)> {
-    let Ok(a) = api() else { return Vec::new() };
+    let Ok(a) = asked() else { return Vec::new() };
     let mut chain: *mut c_void = std::ptr::null_mut();
     if unsafe { (a.device_features)(instance, pdev, &mut chain) } != 0 {
         return Vec::new();

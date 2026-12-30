@@ -815,8 +815,9 @@ impl Between {
             let room = self.room.frame(showing::work(), super::frame::waited(), limit, MOST as usize);
             // (None while a menu is open: what moves there is drawn anew by the engine alone, pictures between only repeated it, and the menus had half the rate or a third of it. Seen in the map
             // as it opens, by the check of a run's pictures.)
+            // (Nor while a place is loaded: the engine's own frames are more than the limit allows then.)
             let n = match MODE.load(Relaxed) {
-                _ if crate::title_patches::in_menu() == Some(true) => 0,
+                _ if crate::title_patches::in_menu() == Some(true) || super::hold::loading() => 0,
                 AUTO => room,
                 n => self.leaves.frame(showing::work(), (n as usize).min(super::room::allowed(super::frame::held(), MOST as usize))),
             };

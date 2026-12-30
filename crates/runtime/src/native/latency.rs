@@ -559,8 +559,8 @@ pub(super) fn begin(frame: u64) {
             }
         }
     }
-    // (While programs are made before the game goes on nobody plays.)
-    let loading = super::hold::progress().is_some();
+    // (While programs are made before the game goes on, or a place is loaded, nobody plays, and the loading goes on with every frame.)
+    let loading = super::hold::progress().is_some() || super::hold::loading();
     let mut used = 0.0;
     let start = Instant::now();
     step(frame, "the limit's wait is over");

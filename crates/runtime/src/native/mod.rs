@@ -148,6 +148,11 @@ pub fn takes_hdr() -> bool {
     showing::takes_hdr()
 }
 
+/// The game's pictures come and no place is being loaded: a notice is seen now.
+pub fn pictures_come() -> bool {
+    crate::picture::FRAMES.load(std::sync::atomic::Ordering::Relaxed) > 60 && !hold::loading()
+}
+
 /// Where the game's program lies (0: not yet).
 pub fn game() -> u64 {
     patch::base()
@@ -256,8 +261,11 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     gnm::gpu::QUEUES.store(beside, std::sync::atomic::Ordering::Relaxed);
     gnm::tape::BESIDE.store(beside, std::sync::atomic::Ordering::Relaxed);
     *gnm::gpu::DEVICE.lock() = crate::config::settings().gpu.clone();
-    if !crate::mem::let_dlss_in() && ups {
-        crate::upscale::dlss::no_room();
+    if ups {
+        crate::upscale::before_the_device();
+    } else {
+        // (Nobody will need it.)
+        crate::mem::with_room_for_dlss(true, || ());
     }
     // (`SOTC_VRAM=6144`: as on a card with so many MiB, for test runs.)
     let as_with = std::env::var("SOTC_VRAM").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -268,6 +276,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     g.when_lost(crate::card_lost);
     g.binaries_from(gnm::translations::version());
     if ups {
+        crate::upscale::after_the_device();
         let r = g.raw();
         crate::upscale::use_device(crate::upscale::Vkx::new(r.instance, r.physical, r.device, Box::new(move |f| g.alone(f))));
         // (NGX's own start, seconds long, behind the start's other work rather than in the first frame with DLSS.)

@@ -159,6 +159,14 @@ pub trait Extras {
     fn device(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<CString>;
     /// Structures of features by their type, alive as long as the library.
     fn features(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const std::ffi::c_void)>;
+    /// Around the one call that makes the device; `with`: the extensions it is made with, everybody's.
+    fn making(&self, _with: &[&CStr], make: &mut dyn FnMut()) {
+        make();
+    }
+    /// The device couldn't be made with what they ask for. Whether they ask for less from now on: then the same card is tried once more.
+    fn less(&self, _why: &str) -> bool {
+        false
+    }
 }
 pub struct Raw<'a> {
     pub instance: &'a ash::Instance,
@@ -283,6 +291,18 @@ impl Gpu {
     /// leaves what came from there out of the caches given to it: they were no help to a start (2026-12-22), and cost 0.6 GB of
     /// memory and a file as large written at each end. There the port keeps none (`GPU_CACHES=1`: it does).
     pub fn open(cache: &dyn Fn() -> Vec<u8>, warm: bool, validate: bool, extras: Option<&dyn Extras>) -> Result<&'static Gpu, String> {
+        loop {
+            // (Only where it was the device itself that couldn't be made: no other fault is theirs.)
+            let asked = std::cell::Cell::new(false);
+            match Gpu::open_with(cache, warm, validate, extras, &asked) {
+                Err(e) if asked.get() && extras.is_some_and(|x| x.less(&e)) => gpu_log!(1, "{e}: the device is made with less"),
+                r => return r,
+            }
+        }
+    }
+
+    /// `asked`: the driver was asked for the device.
+    fn open_with(cache: &dyn Fn() -> Vec<u8>, warm: bool, validate: bool, extras: Option<&dyn Extras>, asked: &std::cell::Cell<bool>) -> Result<&'static Gpu, String> {
         // SAFETY: Vulkan's own rules, followed throughout this function.
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("no Vulkan: {e}"))?;
@@ -745,7 +765,22 @@ impl Gpu {
                 info = info.push_next(&mut w_mutable);
             }
             let info = info.enabled_extension_names(&names);
-            let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
+            asked.set(true);
+            let mut made = None;
+            let mut make = || made = Some(instance.create_device(pdev, &info, None));
+            match extras {
+                Some(x) => x.making(&names.iter().map(|&p| CStr::from_ptr(p)).collect::<Vec<_>>(), &mut make),
+                None => make(),
+            }
+            let dev = match made {
+                Some(Ok(d)) => d,
+                r => {
+                    // (What a driver that said no left behind may still be looked at, by it or by another program's layer: Vulkan stays loaded.)
+                    std::mem::forget(entry.clone());
+                    return Err(r.and_then(Result::err).map_or("device: it wasn't asked for".into(), |e| format!("device: {e}")));
+                }
+            };
+            asked.set(false);
             let families = [family, beside.unwrap_or(family), copies.unwrap_or(family)];
             let mut queue = families.map(|f| if offline { vk::Queue::null() } else { dev.get_device_queue(f, 0) });
             if two {

@@ -299,7 +299,9 @@ Yes	是
 No	否
 OK	确定
 Not Now	以后再说
+Try Again	再试一次
 {} can't be used here.	此电脑无法使用 {}。
+{} is used instead.	改为使用 {}。
 It stays off for now.	目前保持关闭。
 This version of the game is unknown.	无法识别此游戏版本。
 Some PC settings may not work.	部分 PC 设置可能无效。
@@ -373,6 +375,8 @@ License	许可协议
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS 需要 NVIDIA 提供的文件。现在下载吗？下载即表示你接受 NVIDIA 的许可协议。
 Downloading DLSS, {} %	正在下载 DLSS，{}%
 DLSS is ready.	DLSS 已就绪。
+{} couldn't start. Try it again at the next start?	{} 无法启动。下次启动游戏时再试一次吗？
+DLSS couldn't start. Choose it again to try it once more.	DLSS 无法启动。再次选择它即可重试。
 The file can't be saved. {}	无法保存文件。{}
 Settings and saves were carried over from {}.	已从 {} 继承设置和存档。
 Some settings or saves weren't carried over. {}	部分设置或存档未能继承。{}

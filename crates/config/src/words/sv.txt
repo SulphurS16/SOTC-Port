@@ -299,7 +299,9 @@ Yes	Ja
 No	Nej
 OK	OK
 Not Now	Inte nu
+Try Again	Försök igen
 {} can't be used here.	{} kan inte användas här.
+{} is used instead.	{} används i stället.
 It stays off for now.	Den är avstängd tills vidare.
 This version of the game is unknown.	Den här versionen av spelet är okänd.
 Some PC settings may not work.	Vissa PC-inställningar kanske inte fungerar.
@@ -373,6 +375,8 @@ License	Licens
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS behöver en fil från NVIDIA. Vill du ladda ner den nu? Då godkänner du NVIDIAs licens.
 Downloading DLSS, {} %	Laddar ner DLSS, {} %
 DLSS is ready.	DLSS är klart.
+{} couldn't start. Try it again at the next start?	{} kunde inte starta. Försöka igen vid nästa start?
+DLSS couldn't start. Choose it again to try it once more.	DLSS kunde inte starta. Välj det igen för att försöka en gång till.
 The file can't be saved. {}	Filen kan inte sparas. {}
 Settings and saves were carried over from {}.	Inställningar och sparfiler har förts över från {}.
 Some settings or saves weren't carried over. {}	Vissa inställningar eller sparfiler fördes inte över. {}

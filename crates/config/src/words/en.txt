@@ -326,7 +326,9 @@ Yes
 No
 OK
 Not Now
+Try Again
 {} can't be used here.
+{} is used instead.
 It stays off for now.
 This version of the game is unknown.
 Some PC settings may not work.
@@ -404,6 +406,8 @@ License
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.
 Downloading DLSS, {} %
 DLSS is ready.
+{} couldn't start. Try it again at the next start?
+DLSS couldn't start. Choose it again to try it once more.
 The file can't be saved. {}
 Settings and saves were carried over from {}.
 Some settings or saves weren't carried over. {}
