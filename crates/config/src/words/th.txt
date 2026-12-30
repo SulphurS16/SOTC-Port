@@ -327,6 +327,8 @@ The logs list all of them.	บันทึกมีรายชื่อทั�
 Play	เล่น
 Open Logs	เปิดบันทึก
 Join the Discord	เข้าร่วม Discord
+Reshelve Launcher	Reshelve Launcher
+One launcher for all of SulphurS16's ports.	ตัวเปิดเกมเดียวสำหรับเวอร์ชัน PC ทั้งหมดของ SulphurS16
 Uninstall	ถอนการติดตั้ง
 Uninstall...	ถอนการติดตั้ง...
 Update	อัปเดต

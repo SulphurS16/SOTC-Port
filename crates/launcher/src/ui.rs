@@ -198,6 +198,10 @@ impl<'a> Ui<'a> {
     pub fn width(&self, t: &str) -> f32 {
         self.words.width(t, self.k, false) / self.k
     }
+    /// The same of the words on the button that matters most.
+    pub fn width_large(&self, t: &str) -> f32 {
+        self.words.width(t, self.k, true) / self.k
+    }
     /// A line of text in the middle of the place's height, cut with dots where it is too long.
     fn text(&mut self, r: Rect, t: &str, side: Side, c: Colour, bold: bool) {
         let k = self.k;
@@ -290,8 +294,12 @@ impl<'a> Ui<'a> {
 
     /// `main`: the one Enter is for, its words larger.
     pub fn button(&mut self, id: Id, r: Place, t: &str, main: bool, works: bool) -> bool {
+        self.button_for(id, r, t, main, works, "")
+    }
+    /// The same with what it is for, which is said while the pointer is over it.
+    pub fn button_for(&mut self, id: Id, r: Place, t: &str, main: bool, works: bool, help: &str) -> bool {
         let r = at(r);
-        let (lit, pressed) = if works { self.place(id, r, "") } else { (false, false) };
+        let (lit, pressed) = if works { self.place(id, r, help) } else { (false, false) };
         // (The system draws it one smaller than its place.)
         let b = [r[0] + 1.0, r[1] + 1.0, r[2] - 1.0, r[3] - 1.0];
         let down = lit && self.input.held;

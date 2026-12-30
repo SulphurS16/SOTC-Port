@@ -327,6 +327,8 @@ The logs list all of them.	La liste complète est dans les logs.
 Play	Jouer
 Open Logs	Ouvrir les logs
 Join the Discord	Rejoindre le Discord
+Reshelve Launcher	Reshelve Launcher
+One launcher for all of SulphurS16's ports.	Un seul launcher pour tous les portages de SulphurS16.
 Uninstall	Désinstaller
 Uninstall...	Désinstaller...
 Update	Mettre à jour

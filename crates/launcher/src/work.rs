@@ -41,6 +41,8 @@ pub enum Told {
     Ended(u32),
     NotStarted(String),
     Release(Result<Option<Offer>, String>),
+    /// Whether the owner's launcher for all of their ports is out.
+    Reshelve(bool),
     /// How far a download is.
     Far(f32),
     Fetched(Offer, Result<Vec<String>, String>),
@@ -320,6 +322,9 @@ impl Work {
 
     pub fn release(&self) {
         self.on(|t| t.tell(Told::Release(update::check())));
+    }
+    pub fn reshelve(&self) {
+        self.on(|t| t.tell(Told::Reshelve(update::reshelve())));
     }
     pub fn fetch(&self, root: &Path, o: &Offer) {
         let (root, o) = (root.to_path_buf(), o.clone());

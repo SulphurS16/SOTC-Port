@@ -327,6 +327,8 @@ The logs list all of them.	De volledige lijst staat in de logs.
 Play	Spelen
 Open Logs	Logs openen
 Join the Discord	Join de Discord
+Reshelve Launcher	Reshelve Launcher
+One launcher for all of SulphurS16's ports.	Eén launcher voor alle pc-ports van SulphurS16.
 Uninstall	De-installeren
 Uninstall...	De-installeren...
 Update	Updaten

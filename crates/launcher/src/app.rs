@@ -20,7 +20,15 @@ use sotc_config::{carry, exit, languages, words};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-const LINKS: [(&str, &str); 1] = [("Join the Discord", "https://discord.gg/rSr5JhxxtZ")];
+/// Where the launcher leads, and what stands above the buttons while the pointer is over one.
+const LINKS: [(&str, &str, &str); 2] = [
+    ("Join the Discord", "https://discord.gg/rSr5JhxxtZ", ""),
+    // (The owner's one launcher for all of their ports. Its button is hidden until that one is out: `App::links`.)
+    (RESHELVE, "https://github.com/SulphurS16/Reshelve-Launcher", "One launcher for all of SulphurS16's ports."),
+];
+const RESHELVE: &str = "Reshelve Launcher";
+/// That it is out was seen once: with this file in the player's folder nobody is asked for it again. (All of the owner's ports call it so.)
+pub const RESHELVE_OUT: &str = "reshelve.txt";
 
 /// While this file is there the launcher doesn't look for new versions.
 pub const NO_CHECK: &str = "no-update-check.txt";
@@ -153,6 +161,8 @@ pub struct App {
     found: (PathBuf, Vec<(PathBuf, String)>),
     imported: String,
     release: Release,
+    /// The Reshelve Launcher is out.
+    reshelve: bool,
     /// How far NVIDIA's file is.
     dlss: Option<f32>,
     /// DLSS didn't start the last time (`sotc_config::trials`).
@@ -161,6 +171,8 @@ pub struct App {
     catching: Option<(usize, bool)>,
     /// A PlayStation controller is connected: its buttons' names are shown.
     pub playstation: bool,
+    /// What stands above the buttons in the last picture.
+    pub above: String,
     pub work: Work,
     pub acts: Vec<Act>,
 }
@@ -184,10 +196,12 @@ impl App {
         // (An update by hand is unzip and play: what the version before left is taken over.)
         let (paths, taken) = carry::take_over(&paths);
         let program = update::program(own.parent().unwrap_or(&paths.exe_dir), update::GAME);
+        let reshelve = paths.user.join(RESHELVE_OUT).is_file();
         let mut a = App {
             paths, own, program, files: Default::default(), stamps: [None; 2], unread: false, measuring: false, first: false, here: Here::default(), tab: 0, turned: false, game: PathBuf::new(), parts: Vec::new(),
             add_ons: Vec::new(), whole: false, reading: None, looking: None, card: Card::Unknown, preparing: None, turn: 0, pressed: None, running: false, safe: false, custom_rate: false, trophy_key: false,
-            status: Default::default(), ask: None, backups: Vec::new(), found: Default::default(), imported: String::new(), release: Release::None, dlss: None, no_dlss: false, catching: None, playstation: false, work, acts: Vec::new(),
+            status: Default::default(), ask: None, backups: Vec::new(), found: Default::default(), imported: String::new(), release: Release::None, reshelve, dlss: None, no_dlss: false, catching: None, playstation: false,
+            above: String::new(), work, acts: Vec::new(),
         };
         a.work.notes(a.paths.trials());
         a.read_again();
@@ -224,6 +238,9 @@ impl App {
         }
         if a.updates() && update::possible(&a.paths.exe_dir) {
             a.work.release();
+            if !a.reshelve {
+                a.work.reshelve();
+            }
         }
         a
     }
@@ -513,6 +530,11 @@ impl App {
                 }
             }
             Told::Release(_) => {}
+            Told::Reshelve(false) => {}
+            Told::Reshelve(true) => {
+                self.reshelve = true;
+                let _ = sotc_config::kv::write_atomic(&self.paths.user.join(RESHELVE_OUT), b"The Reshelve Launcher is out.\r\n");
+            }
             Told::Far(f) => match &mut self.release {
                 Release::Fetching(_, far) => *far = f,
                 _ => self.dlss = self.dlss.map(|_| f),
@@ -808,16 +830,12 @@ impl App {
             _ => (self.status.0.clone(), if self.status.1 { BAD } else { TEXT }),
         }
     }
-    /// That line, and the buttons every page has.
+    /// The links that have a button now.
+    fn links(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        LINKS.into_iter().filter(|l| l.0 != RESHELVE || self.reshelve).collect()
+    }
+    /// The buttons every page has, and that line above them.
     fn bottom(&mut self, ui: &mut Ui) {
-        let (said, colour) = match ui.hint.clone().filter(|_| self.catching.is_none()) {
-            Some(h) => (h, DIM),
-            None => {
-                let (t, c) = self.line();
-                (self.t(&t), c)
-            }
-        };
-        ui.label((LEFT, 518.0, WIDE, 20.0), &said, colour);
         let busy = matches!(self.release, Release::Fetching(..) | Release::Installing);
         let mut l: Vec<(&str, String, f32, bool)> =
             vec![("play", self.t("Play"), 120.0, self.can_play()), ("reset", self.t("Reset Settings..."), 130.0, !self.running && !self.measuring), ("logs", self.t("Open Logs"), 100.0, true)];
@@ -829,26 +847,35 @@ impl App {
             Release::None if self.package() && update::earlier(&self.paths.exe_dir).is_some() => l.push(("back", self.t("Undo Update"), 100.0, !self.running)),
             _ => {}
         }
-        // (At the row's right end.)
-        l.extend(LINKS.iter().map(|(n, _)| (*n, self.t(n), 150.0, true)));
-        // (Wider where a language's words are longer, narrower where they then don't fit in the row.)
-        let mut wide: Vec<f32> = l.iter().map(|(_, n, w, _)| w.max(ui.width(n) + 24.0)).collect();
-        let (room, all) = (WIDE - 8.0 * (l.len() - 1) as f32, wide.iter().sum::<f32>());
-        if all > room {
-            let words: Vec<f32> = l.iter().map(|(_, n, ..)| ui.width(n) + 12.0).collect();
-            let spare = (room - words.iter().sum::<f32>()).max(0.0) / l.len() as f32;
-            wide = words.iter().map(|w| w + spare).collect();
-        }
-        let mut x = LEFT;
-        let links = l.len() - LINKS.len();
+        // (At the row's right end. Two of them are as wide as leaves the others their places.)
+        let links = self.links();
+        let (first, each) = (l.len(), if links.len() > 1 { 124.0 } else { 150.0 });
+        l.extend(links.iter().map(|(n, ..)| (*n, self.t(n), each, true)));
+        let words: Vec<(f32, f32)> = l.iter().enumerate().map(|(i, (_, n, w, _))| (if i == 0 { ui.width_large(n) } else { ui.width(n) }, *w)).collect();
+        let (wide, gap) = row(&words, WIDE);
+        let (mut x, mut pressed) = (LEFT, None);
         for (i, ((k, n, _, works), w)) in l.iter().zip(&wide).enumerate() {
-            if i == links {
-                x = x.max(LEFT + WIDE - wide[links..].iter().sum::<f32>() - 8.0 * (LINKS.len() - 1) as f32);
+            if i == first {
+                x = x.max(LEFT + WIDE - wide[first..].iter().sum::<f32>() - gap * (links.len() - 1) as f32);
             }
-            if ui.button(id(k), (x, 548.0, *w, 36.0), n, i == 0, *works) {
-                self.pressed(k);
+            let help = if i < first { String::new() } else { self.t(links[i - first].2) };
+            if ui.button_for(id(k), (x, 548.0, *w, 36.0), n, i == 0, *works, &help) {
+                pressed = Some(*k);
             }
-            x += w + 8.0;
+            x += w + gap;
+        }
+        // (After the buttons: one of them may have something to say.)
+        let (said, colour) = match ui.hint.clone().filter(|_| self.catching.is_none()) {
+            Some(h) => (h, DIM),
+            None => {
+                let (t, c) = self.line();
+                (self.t(&t), c)
+            }
+        };
+        ui.label((LEFT, 518.0, WIDE, 20.0), &said, colour);
+        self.above = said;
+        if let Some(k) = pressed {
+            self.pressed(k);
         }
     }
 
@@ -890,7 +917,7 @@ impl App {
                 }
             }
             _ => {
-                if let Some((_, to)) = LINKS.iter().find(|(n, _)| *n == k) {
+                if let Some((_, to, _)) = LINKS.iter().find(|l| l.0 == k) {
                     self.acts.push(Act::Open(to.to_string()));
                 }
             }
@@ -1378,6 +1405,23 @@ impl App {
     }
 }
 
+/// How wide the buttons of a row are, and how far apart, from their words and the width each is meant to have. Wider where a language's words are longer. Where all of them don't fit then, each gives up
+/// its part of what it has beside its words, so that the row looks as before; at last they stand closer. The words stay whole as long as there is room for them at all.
+fn row(l: &[(f32, f32)], most: f32) -> (Vec<f32>, f32) {
+    let room = |gap: f32| most - gap * l.len().saturating_sub(1) as f32;
+    let wide: Vec<f32> = l.iter().map(|(words, w)| w.max(words + 24.0)).collect();
+    let all: f32 = wide.iter().sum();
+    if all <= room(8.0) {
+        return (wide, 8.0);
+    }
+    // (What a button takes for itself: `Ui::button_for`.)
+    let least: Vec<f32> = l.iter().map(|b| b.0 + 9.0).collect();
+    let need: f32 = least.iter().sum();
+    let gap = if need <= room(8.0) { 8.0 } else { 4.0 };
+    let left = (room(gap) - need) / (all - need);
+    (least.iter().zip(&wide).map(|(l, w)| if left >= 0.0 { l + (w - l) * left } else { l * room(gap) / need }).collect(), gap)
+}
+
 /// A time as the player's clock had it, for a list: `2026-12-24 17:29`.
 fn when(t: i64) -> String {
     if t <= 0 {
@@ -1390,4 +1434,54 @@ fn when(t: i64) -> String {
 /// The letters for the player's language.
 pub fn letters() -> Box<dyn letters::Words> {
     letters::best(words::spoken())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_keeps_its_words_whole() {
+        // As wanted where there is room, to the last point of it.
+        let l = [(20.0, 120.0), (80.0, 130.0), (60.0, 100.0)];
+        assert_eq!(row(&l, 366.0), (vec![120.0, 130.0, 100.0], 8.0));
+        // Narrower: the widest gives up the most, and all of the room is used.
+        let (w, gap) = row(&l, 330.0);
+        assert!(gap == 8.0 && w[0] > 95.0 && w[0] < 110.0 && w[1] > 115.0 && (w.iter().sum::<f32>() + 16.0 - 330.0).abs() < 0.01, "{w:?}");
+        // Closer together, and never beyond its end, whatever there is to say.
+        let (w, gap) = row(&l, 200.0);
+        assert!(gap == 4.0 && l.iter().zip(&w).all(|(l, w)| *w >= l.0 + 8.0) && w.iter().sum::<f32>() + 8.0 <= 200.01, "{w:?}");
+        assert!((row(&l, 100.0).0.iter().sum::<f32>() + 8.0 - 100.0).abs() < 0.01);
+    }
+
+    /// With an update waiting, or one to undo, and both links the row is full: every word of it stays whole in every language, at the sizes Windows has for its desktop.
+    #[test]
+    fn the_buttons_fit_in_every_language() {
+        let all: Vec<&str> = include_str!("../../config/src/words/en.txt").lines().collect();
+        for n in ["Play", "Reset Settings...", "Open Logs", "Uninstall...", "Update", "Undo Update", LINKS[0].0, LINKS[1].0, LINKS[1].2] {
+            assert!(all.contains(&n), "{n}");
+        }
+        let mut bad = Vec::new();
+        for language in ["en", "ar", "da", "de", "es-419", "es", "fi", "fr", "it", "ja", "ko", "nl", "no", "pl", "pt-br", "pt", "ru", "sv", "th", "tr", "zh-mo", "zh"] {
+            let (words, t) = (letters::best(language), |n: &str| words::say(language, n));
+            assert_eq!(t(RESHELVE), RESHELVE);
+            for k in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+                let wide = |n: &str, large: bool| words.width(&t(n), k, large) / k;
+                for more in ["Update", "Undo Update"] {
+                    let l = [("Play", 120.0), ("Reset Settings...", 130.0), ("Open Logs", 100.0), ("Uninstall...", 110.0), (more, 100.0), (LINKS[0].0, 124.0), (LINKS[1].0, 124.0)];
+                    let l: Vec<(f32, f32)> = l.iter().enumerate().map(|(i, (n, w))| (wide(n, i == 0), *w)).collect();
+                    let (w, gap) = row(&l, WIDE);
+                    let end = w.iter().sum::<f32>() + gap * (w.len() - 1) as f32;
+                    // (A point too little is what `Ui::text` lets pass.)
+                    if end > WIDE + 0.01 || l.iter().zip(&w).any(|(l, w)| l.0 > w - 8.0 + 1.0 / k) {
+                        bad.push(format!("{language} at {k} with {more}: words {:.0}, to {end:.0}", l.iter().map(|b| b.0).sum::<f32>()));
+                    }
+                }
+                if wide(LINKS[1].2, false) > WIDE {
+                    bad.push(format!("{language} at {k}: the line"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
 }

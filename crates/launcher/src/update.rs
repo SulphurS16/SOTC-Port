@@ -1,5 +1,5 @@
-//! Updates. At its start the launcher asks GitHub for the newest release (one request, which can be turned off); a newer one is offered, and nothing is downloaded or changed until
-//! the player says so. Then: the release's signature and its zip are fetched, the signature is checked against the key built in here, the files are unpacked beside the
+//! Updates. At its start the launcher asks GitHub for the newest release (one request, which can be turned off, and another one until the owner's Reshelve Launcher is out: `reshelve`); a newer one is
+//! offered, and nothing is downloaded or changed until the player says so. Then: the release's signature and its zip are fetched, the signature is checked against the key built in here, the files are unpacked beside the
 //! installed ones and must be of the version offered (the zip's README says it, so an old zip can't pass for a new one), the installed files go into a folder of their own
 //! and the new ones in their place, written down before the first and after the last so that a start after an interruption puts everything back. The new launcher then says
 //! that it is up; if it doesn't, the old files come back. What isn't in the package's own list (`files.txt`), such as saves and settings, is never touched.
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// Where the releases are. (The owner names the repository when the first one is published.)
 const LATEST: &str = "https://api.github.com/repos/SulphurS16/SOTC-Port/releases/latest";
+/// And those of the owner's launcher for all of their ports.
+const RESHELVE: &str = "https://api.github.com/repos/SulphurS16/Reshelve-Launcher/releases/latest";
 /// The public half of the key the releases are signed with, in base64. Its private half is the owner's, made before the first release (`tools/release/key.sh`). Nothing in it:
 /// there is no such key yet, and nothing is offered.
 const KEY: &str = include_str!("../update-key.txt");
@@ -75,8 +77,11 @@ fn up(root: &Path) -> PathBuf {
 
 /// A test's own release and key, on this PC only.
 fn test() -> Option<(String, String)> {
-    let u = std::env::var("SOTC_UPDATE_URL").ok()?;
-    ["http://127.0.0.1:", "http://localhost:"].iter().any(|h| u.starts_with(h)).then(|| (u, std::env::var("SOTC_UPDATE_KEY").unwrap_or_default()))
+    Some((on_this_pc("SOTC_UPDATE_URL")?, std::env::var("SOTC_UPDATE_KEY").unwrap_or_default()))
+}
+/// An address a test gives, where it leads to this PC itself.
+fn on_this_pc(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|u| ["http://127.0.0.1:", "http://localhost:"].iter().any(|h| u.starts_with(h)))
 }
 
 pub fn tested() -> bool {
@@ -133,6 +138,10 @@ pub enum By {
 
 fn get(url: &str, most: usize) -> Result<Vec<u8>, String> {
     by_curl(url, most).or_else(|e| {
+        // (The server's own word that there is nothing: the other way would only hear it once more.)
+        if e.ends_with(" 404") {
+            return Err(e);
+        }
         let mut all = Vec::new();
         let r = crate::http::get(url, 0, "*/*", &mut |_, b| {
             all.extend_from_slice(b);
@@ -235,6 +244,16 @@ pub fn check() -> Result<Option<Offer>, String> {
     let url = test().map_or(LATEST.to_string(), |t| t.0);
     let v = serde_json::from_slice(&get(&url, 1 << 20)?).map_err(|e| e.to_string())?;
     Ok(offer(&v, env!("CARGO_PKG_VERSION")))
+}
+
+/// Whether the owner's Reshelve Launcher, one for all of their ports, is out: its repository has a release. (Until then GitHub answers 404; that, no answer and any other one are no.)
+pub fn reshelve() -> bool {
+    // (A test asks nobody outside this PC.)
+    let url = if tested() { on_this_pc("SOTC_RESHELVE_URL") } else { Some(RESHELVE.to_string()) };
+    url.and_then(|u| get(&u, 1 << 20).ok()).is_some_and(|b| has_release(&b))
+}
+fn has_release(said: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(said).is_ok_and(|v| v.get("tag_name").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty()))
 }
 
 fn offer(v: &serde_json::Value, now: &str) -> Option<Offer> {
@@ -575,7 +594,17 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_has_a_release_or_not() {
+        assert!(has_release(br#"{"tag_name":"v1.0.0","assets":[]}"#));
+        for t in ["", "<html>Sign in</html>", "{}", "[]", r#"{"message":"Not Found","status":"404"}"#, r#"{"tag_name":""}"#, r#"{"tag_name":null}"#] {
+            assert!(!has_release(t.as_bytes()), "{t}");
+        }
+    }
+
+    #[test]
     fn a_reason_is_a_plain_line() {
+        // (`get` goes by this one's end.)
+        assert_eq!(plain_reason("curl: (22) The requested URL returned error: 404\n"), "The requested URL returned error 404");
         assert_eq!(plain_reason("curl: (6) Could not resolve host: api.github.com\n"), "Could not resolve host api.github.com");
         assert_eq!(plain_reason(""), "");
     }

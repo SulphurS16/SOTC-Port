@@ -428,10 +428,10 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// What a preparing holds for: the card, its driver, the translator and this version of the port (another one may prepare more, or mend a program: what is kept already isn't made again then), with the
-/// file that notes it; whether this driver compiled for all that before, and whether everything was made then.
+/// What a preparing holds for: the card, its driver, the translator and the port, by the version since which it makes the same (a later one may prepare more, or mend a program: what is kept already isn't
+/// made again then), with the file that notes it; whether this driver compiled for all that before, and whether everything was made then.
 fn noted(g: &gnm::gpu::Gpu, cache: &std::path::Path) -> ((std::path::PathBuf, String), bool, bool) {
-    let stamp = format!("{} {} {:x} {}\n", g.caps.name, g.caps.driver, gnm::translations::version(), env!("CARGO_PKG_VERSION"));
+    let stamp = format!("{} {} {:x} {}\n", g.caps.name, g.caps.driver, gnm::translations::version(), sotc_config::PREPARES);
     let file = cache.with_file_name("native-prepared.txt");
     let kept = sotc_config::files::read_text(&file).ok().flatten().unwrap_or_default();
     let warm = !cold() && kept.starts_with(&stamp);

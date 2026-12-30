@@ -403,7 +403,8 @@ fn picture(app: &mut App, paper: &mut Canvas, fonts: &dyn Words, (w, h): (u32, u
 
 /// The same without a window, by a file's lines, for tests: `opened play|CODE` (why it was opened), `size W H SCALE`, `language NAME`, `at X Y`, `click X Y`, `wheel N`, `key NAME`, `text ...`,
 /// `page NAME`, `choose KEY VALUE` (from its list), `catch KEY`, `button NAME` (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes until then, or until one of these came,
-/// with a picture every twentieth of a second as long as something moves), `ended CODE`, `value KEY`, `said`, `files`, `shot FILE`. What it finds goes to `FILE.out`.
+/// with a picture every twentieth of a second as long as something moves), `ended CODE`, `value KEY`, `said`, `above` (what stands above the buttons, in the player's language), `files`, `shot FILE`. What
+/// it finds goes to `FILE.out`.
 fn script(own: PathBuf, file: &Path) {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let paths = Paths::for_exe(&own);
@@ -475,6 +476,7 @@ fn script(own: PathBuf, file: &Path) {
             }
             "value" => out += &format!("{rest} = {}\n", app.value(rest)),
             "said" => out += &format!("said: {}\n", app.said()),
+            "above" => out += &format!("above: {}\n", app.above),
             "files" => out += &format!("files: {}\n", app.files()),
             "shot" => {
                 // (What came of the line before is seen.)
