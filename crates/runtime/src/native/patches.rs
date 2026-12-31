@@ -36,11 +36,11 @@ pub fn set_reach(percent: u32) {
 }
 /// How many times the game's own room there is for plants.
 static ROOM: AtomicU32 = AtomicU32::new(2);
-/// Room for more plants, for all views (98,304 and 147,456 of 80 bytes; the card's programs take the limit from the buffers): `mov ecx` before the engine makes each (0xd8f40). Twice, and four
-/// times on cards with more than 9 GB (80 MB in all), where they may reach farther than any preset has them; there the bundles they come in get as much more, whose limit (32,768) the card is told as well (0xda220, 0xddf80).
+/// Room for more plants, for all views (98,304 and 147,456 of 80 bytes; the card's programs take the limit from the buffers): `mov ecx` before the engine makes each (0xd8f40). Four times as much (80 MB in all),
+/// for they may reach farther than any preset has them, and as much more for the bundles they come in, whose limit (32,768) the card is told as well (0xda220, 0xddf80); twice, and not beyond 200 %, on cards of 4 GB.
 pub fn install(p: &mut crate::patch::Patcher) {
     let card = std::env::var("SOTC_VRAM").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(core().g.caps.video_memory, |m| m << 20);
-    let more = if card > 9 << 30 { 4 } else { 2 };
+    let more = if card > 5 << 30 { 4 } else { 2 };
     let mov = [0xB9u8].as_slice();
     let tell = [0xC7u8, 0x85, 0xE0, 0xF8, 0xFF, 0xFF].as_slice();
     let plants = [(0xd92b9usize, 0x18000u32, mov), (0xd92e5, 0x18000, mov), (0xd9311, 0x24000, mov)];
