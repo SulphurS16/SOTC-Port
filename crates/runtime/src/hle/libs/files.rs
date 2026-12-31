@@ -710,9 +710,20 @@ fn next_piece() -> Piece {
         MORE.wait(&mut w);
     }
 }
+/// `SOTC_STARVE=<from>,<for>` (seconds), a test: what the game reads of its sounds' files comes so much too late, as from a disk that has other things to do.
+fn starve(f: &Open) {
+    static WHEN: OnceLock<Option<(f64, f64)>> = OnceLock::new();
+    let Some((from, long)) = *WHEN.get_or_init(|| std::env::var("SOTC_STARVE").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))))) else { return };
+    let now = crate::log::elapsed_ms() / 1e3;
+    if f.path.contains(".sxd") && (from..from + long).contains(&now) {
+        crate::info!("files: {} has to wait {:.1} s (SOTC_STARVE)", f.path, from + long - now);
+        std::thread::sleep(std::time::Duration::from_secs_f64(from + long - now));
+    }
+}
 fn read_on() {
     loop {
         let p = next_piece();
+        starve(&p.file);
         let t = Instant::now();
         let r = if p.op.off.load(Relaxed) { Err(CANCELLED) } else { p.file.read(p.to, p.n, p.at) };
         match r {
@@ -793,6 +804,7 @@ fn wait(op: &Op) {
 }
 /// A read the title waits for: small ones right here.
 fn read_now(file: &Arc<Open>, to: u64, n: usize, at: u64) -> i64 {
+    starve(file);
     COUNTS[4].fetch_add(1, Relaxed);
     if n <= PIECE {
         COUNTS[2].fetch_add(1, Relaxed);

@@ -40,6 +40,7 @@ mod jolts;
 mod loader;
 mod mem;
 mod mouse;
+mod music;
 mod native;
 mod focus;
 mod fov;
@@ -1830,6 +1831,7 @@ fn main() {
         if ticks % 8 == 0 && exception::break_stats_enabled() {
             exception::dump_break_stats();
         }
+        music::look();
         crate::log::try_flush();
         if let Some((path, offset)) = control.as_mut() {
             poll_control(path, offset);

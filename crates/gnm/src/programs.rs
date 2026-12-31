@@ -654,8 +654,9 @@ impl Programs {
         }));
         ALL.set(p).ok();
         let n = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // (`GNM_HELPERS=N`: so many, to try. In play a quarter of the processor stays the game's; nobody plays while everything is prepared.)
-        let (usual, most) = if NOBODY_PLAYS.load(Relaxed) { (n, 24) } else { (n * 3 / 4, 16) };
+        // (`GNM_HELPERS=N`: so many, to try. In play a quarter of the processor stays the game's. While everything is prepared a third stays free for whatever else the player does, and the rest works
+        // below everybody's priority: a player's wish of 2026-12-30, whose PC was no use for minutes. Until then as many as the processor has. It takes less memory, too.)
+        let (usual, most) = if NOBODY_PLAYS.load(Relaxed) { (n - (n / 3).max(1).min(n - 1), 24) } else { (n * 3 / 4, 16) };
         let helpers = std::env::var("GNM_HELPERS").ok().and_then(|v| v.parse().ok()).unwrap_or(usual).clamp(1, most);
         BUSY.store(helpers, Relaxed);
         for i in 0..helpers {

@@ -646,6 +646,9 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                     sm.rate = u32_at(16).max(1);
                     sm.config = u32_at(20);
                     v.channels = sm.channels;
+                    if trace_voices() {
+                        crate::info!("NGS2 voice {vh:#x}: set up ({size} bytes): {}", (0..(size as usize - 8) / 4).map(|i| format!("{:x}", u32_at(8 + 4 * i))).collect::<Vec<_>>().join(" "));
+                    }
                     if sm.wf_type == WF_ATRAC9 {
                         match atrac9::Decoder::new(sm.config.to_be_bytes()) {
                             Ok(d) => {

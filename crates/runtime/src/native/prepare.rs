@@ -55,11 +55,8 @@ pub fn tick() -> bool {
     let Some(c) = super::CORE.get() else { return false };
     let p = &c.programs;
     let mut s = STATE.lock();
-    let s = s.get_or_insert_with(|| {
-        // (The player waits for it: at an ordinary priority.)
-        p.hurry(true);
-        State { count: 0, since: Instant::now(), done: 0, of: 0, again: None }
-    });
+    // (Its threads stay below everybody's priority, unlike behind a loading screen: the player may well be doing something else meanwhile.)
+    let s = s.get_or_insert_with(|| State { count: 0, since: Instant::now(), done: 0, of: 0, again: None });
     let n = p.count();
     if n != s.count {
         (s.count, s.since) = (n, Instant::now());
@@ -89,7 +86,6 @@ pub fn tick() -> bool {
         s.again = Some(l.kept + l.pipelines + l.computes + l.others);
         return false;
     }
-    p.hurry(false);
     gnm::gpu::CACHE_READ.store(1, Relaxed);
     super::prepared(true);
     // (Nothing needs the translations' words any more, nor what an earlier driver left in its cache.)
