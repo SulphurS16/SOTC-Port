@@ -314,6 +314,7 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if sparing {
         crate::info!("native: sparing with the card's memory{}", if spread { ", which lies only behind what is in use of the game's buffers" } else { "" });
     }
+    after_a_lost_card();
     let core = gnm::Core::new(g, window(memory::START)..=window(memory::SEEN_END), spread)?;
     CORE.set(core).map_err(|_| "started twice")?;
     texture_filtering(crate::picture::texture_filtering());
@@ -595,6 +596,45 @@ pub fn last() {
         let t = std::time::Instant::now();
         let done = c.g.last(std::time::Duration::from_millis(1500));
         crate::info!("native: the card {} ({} ms)", if done { "is through" } else { "didn't get through what it had" }, t.elapsed().as_millis());
+    }
+}
+
+/// Until when this start keeps the trail (ms since it began); 0: it doesn't.
+static TRAIL_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn lost_file() -> Option<std::path::PathBuf> {
+    crate::config::try_paths().map(|p| p.cache.join("card-lost.txt"))
+}
+/// The start before this one lost the card in its first minutes: this one notes what the card does (`gnm::trail`) for as long as that took and half a minute more. A frame takes four times as long
+/// meanwhile, but whoever sends the log then says at which program it stopped, on a card nobody here has.
+fn after_a_lost_card() {
+    let Some(f) = lost_file() else { return };
+    let Some(s) = std::fs::read_to_string(&f).ok().and_then(|t| t.trim().parse::<f64>().ok()) else { return };
+    let _ = std::fs::remove_file(&f);
+    if cold() || !(0.0..300.0).contains(&s) {
+        return;
+    }
+    let until = s + 30.0;
+    crate::info!("native: the last start lost the card after {s:.0} s: what the card does is noted for the first {until:.0} s of this one, which is slower meanwhile");
+    gnm::trail::WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    TRAIL_UNTIL.store((until * 1e3) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+/// Called a few times a second.
+pub fn trail_goes() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let until = TRAIL_UNTIL.load(Relaxed);
+    if until > 0 && crate::log::elapsed_ms() > until as f64 {
+        TRAIL_UNTIL.store(0, Relaxed);
+        gnm::trail::enough();
+        crate::info!("native: the card goes on: nothing is noted any more");
+    }
+}
+/// The card is lost: what it was at, if that was noted, and a word for the next start.
+pub fn lost_card() {
+    for l in gnm::trail::on().map(|t| t.report()).unwrap_or_default() {
+        crate::error!("native: {l}");
+    }
+    if let Some(f) = lost_file() {
+        let _ = std::fs::write(f, format!("{:.1}", crate::log::elapsed_ms() / 1e3));
     }
 }
 

@@ -1149,6 +1149,7 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
 pub fn card_lost() {
     // (Before anything else: what is being compiled right now had no part in it, and would be left out for good after a second time. 0.1.0 did that to players with an RX 9070.)
     native::not_compiling();
+    native::lost_card();
     window::restore_display();
     config::user_error(sotc_config::exit::said(exit::CARD_LOST).unwrap_or_default(), "");
     fatal_exit(exit::CARD_LOST, "the graphics card stopped working for the game");
@@ -1846,6 +1847,7 @@ fn main() {
             exception::dump_break_stats();
         }
         music::look();
+        native::trail_goes();
         crate::log::try_flush();
         if let Some((path, offset)) = control.as_mut() {
             poll_control(path, offset);

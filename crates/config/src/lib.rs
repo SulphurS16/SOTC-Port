@@ -26,4 +26,4 @@ pub mod words;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The version since which preparing the shaders makes the same. A version that changes something of what is made ahead for the graphics card, or how, names itself here, and players prepare once more; one that doesn't
 /// leaves it, and what they have stays good. (`tools/build/package.py` holds it against the sources.)
-pub const PREPARES: &str = "0.1.0";
+pub const PREPARES: &str = "0.1.1";

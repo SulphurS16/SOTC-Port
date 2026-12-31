@@ -502,8 +502,8 @@ impl App {
                     (self.card, self.preparing, self.pressed) = (Card::Unable, None, None);
                     self.fail(exit::said(code).unwrap_or_default());
                 }
-                // (No room on the disk for them. With some made the player can go on from there.)
-                exit::FOLDER => {
+                // (No room on the disk for them, or the card was lost on the way: said as in the game. With some made the player can go on from there.)
+                exit::FOLDER | exit::CARD_LOST => {
                     (self.card, self.preparing, self.pressed) = (Card::Bare, None, None);
                     self.fail(exit::said(code).unwrap_or_default());
                 }

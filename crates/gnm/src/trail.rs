@@ -1,5 +1,6 @@
 //! A trail of marks behind every dispatch and pass, to find out what the card was doing when it stopped answering
-//! (`SOTC_NATIVE_TRAIL=1`; slow, for looking for faults only).
+//! (`SOTC_NATIVE_TRAIL=1`; a frame takes four times as long, for looking for faults only). It comes by itself in the start after one that lost the card in its first minutes, and for as long only
+//! (`native::lost_before`): on cards nobody here has, the player's next log then says at which program it was.
 
 use gpu::{Access, Buffer, Commands, Gpu};
 use parking_lot::Mutex;
@@ -165,14 +166,21 @@ pub fn naming() -> bool {
     PARTS.load(Relaxed) || tracing() || timing() || WHOLE.load(Relaxed) > 0 || on().is_some()
 }
 
+/// It is wanted (before `start`); it isn't any more.
+pub static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ENOUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn enough() {
+    ENOUGH.store(true, Relaxed);
+}
+
 pub fn start(g: &'static Gpu) {
-    let on = std::env::var("SOTC_NATIVE_TRAIL").is_ok_and(|v| v == "1");
+    let on = WANTED.load(Relaxed) || std::env::var("SOTC_NATIVE_TRAIL").is_ok_and(|v| v == "1");
     TRAIL.set(on.then(|| g.readback_buffer(MARKS as u64 * 4).ok()).flatten().map(|buffer| Trail { buffer, next: AtomicU32::new(1), steps: Default::default() })).ok();
 }
 
 #[inline]
 pub fn on() -> Option<&'static Trail> {
-    TRAIL.get().and_then(|t| t.as_ref())
+    TRAIL.get().and_then(|t| t.as_ref()).filter(|_| !ENOUGH.load(Relaxed))
 }
 
 impl Trail {
