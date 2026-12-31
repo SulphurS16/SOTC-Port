@@ -1245,3 +1245,21 @@ fn storer(tr: &mut T) -> R<Word> {
     ok(tr.b.end_function())?;
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table behind the code, found by the program's own address: what most of the console's programs with constants do.
+    #[test]
+    fn a_programs_own_table_is_found() {
+        let sop1 = |op: u32, d: u32, s: u32| 0xBE80_0000 | d << 16 | op << 8 | s;
+        let sop2 = |op: u32, d: u32, a: u32, b: u32| 0x8000_0000 | op << 23 | d << 16 | b << 8 | a;
+        // s_getpc_b64 s0; s_add_u32 s0, 0x20, s0; s_addc_u32 s1, 0, s1; s_mov_b32 s2, 20; s_mov_b32 s3, 0x2000c004; s_buffer_load_dword s4, s[0:3], 0x4; s_endpgm; the table.
+        let words = [sop1(31, 0, 0), sop2(0, 0, 255, 0), 0x20, sop2(4, 1, 128, 1), sop1(3, 2, 128 + 20), sop1(3, 3, 255), 0x2000_C004, 0xC000_0000 | 8 << 22 | 4 << 15 | 1 << 8 | 1, 0xBF81_0000];
+        let code = gcn::decode_program(&words).unwrap();
+        assert_eq!(code.iter().map(|i| i.name()).collect::<Vec<_>>(), ["s_getpc_b64", "s_add_u32", "s_addc_u32", "s_mov_b32", "s_mov_b32", "s_buffer_load_dword", "s_endpgm"]);
+        let plan = gcn::analysis::analyze_ex(&code, 0, CODE_BASE, true);
+        assert_eq!(own_constants(&plan, &code[5]), Some([words.len() as u32 * 4, (CODE_BASE >> 32) as u32, 20, 0x2000_C004]));
+    }
+}
