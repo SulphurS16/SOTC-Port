@@ -16,8 +16,9 @@ One PC with a Ryzen 9 5900X, 32 GB of memory, an NVIDIA RTX 4090 and Windows 11.
 
 - The game takes about 6 GB of memory. At 2560x1440 with every setting at its highest it takes about 10 GB of graphics memory, and less on cards that have less.
 - With 4 GB of graphics memory the game fits at 1920x1080, with a few softer textures.
+- Detail Distance and Foliage Distance above the Max preset are for strong graphics cards.
 - Preparing the game's shaders took under 6 minutes on this PC.
-- AMD and Intel graphics cards have not been tested here. The port uses only what the drivers of AMD's cards and Intel's Arc cards offer too, and AMD's own driver takes all of the game's shaders. What players found on the RX 9070 and on Arc graphics should be fixed, but could not be tried on such a card.
+- AMD and Intel graphics cards have not been tested with this version. The port uses only what the drivers of AMD's cards and Intel's Arc cards offer too, and AMD's own driver takes all of the game's shaders.
 - Intel's built-in graphics from before Arc, such as Iris Xe and UHD 770, can't run the port yet. A newer driver doesn't help there.
 - Cards before the GeForce GTX 16 and the Radeon RX 6000, and Intel's Arc A cards, get their picture in a slightly different way. That way was tried here, its speed on such a card was not.
 - Intel processors have not been tested. The game ran here with all that they lack switched off.

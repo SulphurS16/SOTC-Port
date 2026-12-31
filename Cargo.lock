@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "canvas"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fontdue",
  "miniz_oxide",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "gnm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gcn",
  "gpu",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "shaders"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gcn",
  "gpu",
@@ -433,7 +433,7 @@ checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
 
 [[package]]
 name = "sotc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "bpdata",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "sotc-config"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bpdata",
  "sce-elf",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "sotc-launcher"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "canvas",
  "ed25519-compact",
@@ -556,7 +556,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "watch"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpu",
 ]

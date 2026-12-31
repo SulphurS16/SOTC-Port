@@ -9,7 +9,7 @@
 - Your own copy of Shadow of the Colossus for PS4 with update 1.01, with its files decrypted. It takes about 14.5 GB.
 - About 3.5 GB of free disk space for prepared shaders, saves and backups.
 
-Every release of the game should work in the same way. Only the European one was tested.
+Every release of the game should work in the same way. The European one was tested.
 
 | Release | Number |
 | --- | --- |
@@ -31,6 +31,8 @@ The easiest way is the [Reshelve Launcher](https://github.com/SulphurS16/Reshelv
 4. Choose your game folder. The launcher checks it and says what is missing.
 5. Click **Prepare Shaders** and wait until it says **Ready**. This takes a few minutes. You can play without it, but the game may stutter then.
 6. Click **Play**.
+
+If the launcher says that `sotc.exe` is missing, an antivirus program such as Windows Defender probably took it away by mistake. Get it back there or unzip the download again.
 
 DLSS needs a file from NVIDIA. Choose **NVIDIA DLSS** under **Upscaling** and the port offers the download.
 

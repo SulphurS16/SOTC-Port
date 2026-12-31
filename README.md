@@ -25,7 +25,9 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 - Any screen shape without stretching, ultrawide ones included. You choose where the HUD sits, how large it is and how large the menus are.
 - NVIDIA DLSS, AMD FSR and Intel XeSS for upscaling or as anti-aliasing at full size.
 - Ray-traced sun shadows and ambient occlusion.
-- Sharper shadows and textures, farther detail, more grass, field of view and camera distance. Motion blur, depth of field, bloom, vignette and film grain can be turned off.
+- Less pop-in. **Detail Distance** is the LOD distance of objects and **Foliage Distance** that of grass and plants. Both go far beyond the PS4.
+- A better picture than on a PS4 Pro, in 4K and higher, with sharper shadows and textures and farther detail. No Pro mode is needed for it.
+- Field of view, camera distance and a camera that doesn't center itself. Motion blur, depth of field, bloom, vignette and film grain can be turned off.
 - HDR through the game's own HDR mode.
 - Keyboard and mouse with raw mouse look and a pointer in every menu. Every key can be changed, and the game shows your own keys.
 - Xbox and PlayStation controllers by cable or Bluetooth, with vibration and touchpad where they have them.
@@ -38,16 +40,16 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 
 ## Performance
 
-On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game runs at about 275 frames a second on average over 100 places from the whole game. That is with every setting at its highest and frames in between on.
+On the test PC (Ryzen 9 5900X, RTX 4090) at 2560x1440 without upscaling the game runs at about 275 frames a second on average over 100 places from the whole game. That is with the Max preset and Frames In Between on Automatic.
 
-Press **Prepare Shaders** in the launcher before you play. It makes the game's shaders for your graphics card, once. This takes a few minutes on a fast PC and longer on others. You can play without it, but the game may stutter then. After a new graphics driver or some new versions of the port it is needed again.
+Before you play, **Prepare Shaders** in the launcher makes the game's shaders for your graphics card. This takes less than ten minutes on a fast PC and longer on others. It is needed once, and again after a new graphics driver and some new versions of the port. You can play without it, but the game may stutter then.
 
 ## Known issues
 
 - Nobody has played the port from start to finish yet. It was tested by scripts on one PC.
-- AMD and Intel graphics cards, Intel processors, HDR screens and real controllers have not been tested here.
+- AMD and Intel graphics cards, Intel processors, HDR screens and real controllers have not been tested with this version.
 - Intel's built-in graphics from before Arc can't run the port yet.
-- Only the European release of the game was tested here. The American one runs for a player, and the Japanese, Asian and Chinese ones should work.
+- Only the European release of the game was tested. A player runs the American one. The Japanese, Asian and Chinese ones should work.
 
 See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report it](docs/report-a-bug.md).
 
@@ -55,12 +57,12 @@ See [all known issues](docs/known-issues.md). Found a bug? Here is [how to repor
 
 Goals, roughly in order. They are aims, not promises or dates.
 
-- Fixes for what you report.
-- AMD, Intel and small graphics cards tested and tuned with your help.
+- Fix what players find first.
+- Tune the port for AMD, Intel and small graphics cards.
 - Higher frame rates, on modest PCs most of all.
-- A native Linux version, the Steam Deck included.
-- Mods in a folder of their own, so your game files stay as they are.
-- A native version for Macs with Apple's processors.
+- A native Linux version that also runs on the Steam Deck.
+- Mod support that never changes your game files.
+- A native macOS version for Apple silicon.
 
 ## More
 

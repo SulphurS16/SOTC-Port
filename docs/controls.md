@@ -31,6 +31,8 @@ PlayStation controllers keep the game's own layout. All ten the game has are in 
 
 Hold the attack to raise the sword, then press it again to stab.
 
+The camera turns back behind Wander while he moves. **Auto-Center Camera** in the PC settings turns that off.
+
 The letters are places on a US keyboard. On other keyboards the same places count.
 
 In menus the mouse is a pointer. Click to choose, right click to go back, and use the wheel to scroll. Enter, Esc and the arrow keys work too.
