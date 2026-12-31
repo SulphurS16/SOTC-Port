@@ -457,6 +457,7 @@ fn script(own: PathBuf, file: &Path) {
                 app.told(Told::Picked(match w { "saves" => For::Saves, "import" => For::Import, _ => For::Game }, Some(p.into())));
             }
             "ended" => app.told(Told::Ended(rest.parse().unwrap_or(1))),
+            "updated" => app.updated(),
             "wait" => {
                 let (ms, names) = rest.split_once(' ').unwrap_or((rest, "-"));
                 let end = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(1000));
