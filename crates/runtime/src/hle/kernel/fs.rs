@@ -251,12 +251,39 @@ fn console_write(fd: i32, data: &[u8]) {
     }
 }
 
+/// (`stall SECONDS`, test runs: no file of the game's is read for so long, as on a disk that is busy with something else.) Until when, in milliseconds since the start.
+pub static STALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn stall(seconds: f64) {
+    STALLED.store(started().elapsed().as_millis() as u64 + (seconds * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+/// (`stall disk 10 100`: from now on as on a hard disk that takes 10 ms to get to another place and reads 100 MB a second, one read after the other; `stall disk`: as it is.)
+pub static DISK: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+fn started() -> std::time::Instant {
+    static AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(std::time::Instant::now)
+}
+fn while_stalled(file: &File, off: u64, bytes: usize) {
+    static HEAD: Mutex<(usize, u64)> = Mutex::new((0, 0));
+    let disk = *DISK.lock();
+    if let Some((seek, rate)) = disk {
+        let mut at = HEAD.lock();
+        let which = std::os::windows::io::AsRawHandle::as_raw_handle(file) as usize;
+        let goes = if at.0 == which && off.abs_diff(at.1) < 256 << 10 { 0.0 } else { seek / 1000.0 };
+        std::thread::sleep(std::time::Duration::from_secs_f64(goes + bytes as f64 / (rate.max(1.0) * 1e6)));
+        *at = (which, off + bytes as u64);
+    }
+    while (started().elapsed().as_millis() as u64) < STALLED.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// One read into the game's memory. The system fails on pages closed to writes (ERROR_NOACCESS: no fault for our handler to serve), and the game takes a failed read as
 /// data, half loaded. The pages the renderer gave back to the system once their pixels were on the card are the ones that are (`native::memory::touched` opens them).
 pub(super) fn guest_read(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     const ERROR_NOACCESS: i32 = 998;
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut tries = 0;
+    while_stalled(file, off, buf.len());
     loop {
         match patiently(|| file.seek_read(buf, off)) {
             Err(e) if e.raw_os_error() == Some(ERROR_NOACCESS) && tries < 16 => {
@@ -304,6 +331,7 @@ pub fn copy_to_guest(buf: &mut [u8], from: &[u8]) {
 
 /// All of `buf` from there on into memory of our own; false: it isn't there.
 pub fn read_whole(file: &File, buf: &mut [u8], off: u64) -> bool {
+    while_stalled(file, off, buf.len());
     let mut done = 0;
     while done < buf.len() {
         match patiently(|| file.seek_read(&mut buf[done..], off + done as u64)) {

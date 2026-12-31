@@ -159,6 +159,10 @@ struct Sampler {
     rate: u32,
     config: u32,
     blocks: VecDeque<Block>,
+    /// More blocks follow (bit 0 of the flags its last list came with). The game adds every block so, and says after the last one, by a list of none without the bit, that no more
+    /// will come (0x94b2c0). A voice that runs dry before that stays, silent, and plays on when more is there; the game counts it (0x94a200) and thinks nothing of it. Until 2026-12-31 it
+    /// ended here, and the game closed the stream: no more music in that fight, on PCs whose disk was late once.
+    more: bool,
     /// Decoding position in the front block: bytes consumed, samples produced.
     byte_pos: u32,
     sample_pos: u32,
@@ -192,6 +196,7 @@ impl Default for Sampler {
             rate: 48000,
             config: 0,
             blocks: VecDeque::new(),
+            more: false,
             byte_pos: 0,
             sample_pos: 0,
             repeats_left: 0,
@@ -668,8 +673,15 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                     // {const void *data; u32 flags; u32 numBlocks; const SceNgs2SamplerWaveformBlock *aBlock}
                     // block: {u32 offset, size, numRepeats, numSkipSamples, numSamples, reserved; uintptr userData}
                     let data = u64_at(8);
-                    v.sampler.data = data;
                     let count = u32_at(20).min(256);
+                    v.sampler.more = u32_at(16) & 1 != 0;
+                    if count > 0 {
+                        v.sampler.data = data;
+                        // (It ran dry and goes on: faded in, as it broke off.)
+                        if v.flags & (STATE_PLAYING | STATE_EMPTY) == STATE_PLAYING | STATE_EMPTY {
+                            v.fade_in = FADE_FRAMES as u32;
+                        }
+                    }
                     let mut blocks = u64_at(24) as *const u32;
                     // (A list in memory that is not readable is refused, not
                     // read. SotC builds its lists on the sound thread's stack:
@@ -705,7 +717,9 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                         }
                         v.sampler.blocks.push_back(blk);
                     }
-                    v.flags &= !STATE_EMPTY;
+                    if count > 0 {
+                        v.flags &= !STATE_EMPTY;
+                    }
                 }
                 SAMPLER_REPLACE_ADDRESS => {
                     // {const void *from; const void *to}: queued blocks move with the data.
@@ -1239,6 +1253,15 @@ fn render_sampler(v: &mut Voice, grain: usize, rate: u32, out: &mut Vec<[f32; MA
     // (A grain cut short by the envelope's end: silence for the rest.)
     out.resize(grain, [0.0; MAX_CH]);
     if ended && sm.pcm.is_empty() && sm.blocks.is_empty() {
+        // (More is to come: it waits.)
+        if sm.more && !v.env.done() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if v.flags & STATE_EMPTY == 0 && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                crate::info!("NGS2: a stream of {} channels ran dry after {:.1} s and waits for more", sm.channels, sm.decoded_samples as f64 / sm.rate.max(1) as f64);
+            }
+            v.flags |= STATE_EMPTY;
+            return;
+        }
         if trace_voices() {
             crate::info!("NGS2 voice (rack {:#x} #{}) ran out of data after {} samples ({} bytes decoded) at dump frame {}", v.rack, v.index, sm.decoded_samples, sm.decoded_bytes, crate::audio::dumped_frames(0));
         }
@@ -2268,6 +2291,57 @@ mod tests {
         }
         route(&mut s, sam, &[[1.0; MAX_CH]; 4], 1);
         assert!(s.voices[&send].input.iter().chain(&s.voices[&dry].input).all(|f| f[0] == 0.0));
+    }
+
+    /// As the game does it: every block with the mark that more will come, and after the last one a list of none without it. (Until 2026-12-31 a stream whose next block came late was over.)
+    #[test]
+    fn a_stream_that_runs_dry_waits_until_its_list_is_closed() {
+        let sound: Vec<i16> = vec![8000; 480];
+        let block: Vec<u32> = vec![0, 960, 0, 0, 480, 0, 0, 0];
+        let mut s = State::default();
+        let sam = 0x1_0000u64;
+        let mut v = Voice::new(0x100, Kind::Sampler, 0);
+        (v.sampler.wf_type, v.sampler.channels, v.sampler.rate) = (WF_PCM_I16L, 1, 48000);
+        s.voices.insert(sam, v);
+        let list = |more: bool| {
+            let (d, b) = if more { (sound.as_ptr() as u64, block.as_ptr() as u64) } else { (0, 0) };
+            param(SAMPLER_ADD_BLOCKS, &[d as u32, (d >> 32) as u32, more as u32, more as u32, b as u32, (b >> 32) as u32])
+        };
+        let tell = |s: &mut State, b: Vec<u64>| assert_eq!(unsafe { control(s, sam, b.as_ptr() as *const u8) }, 0);
+        // How loud its next grains are, and what the game is told of it.
+        let hear = |s: &mut State, grains: usize| {
+            let (v, mut out, mut most) = (s.voices.get_mut(&sam).unwrap(), Vec::new(), 0f32);
+            for _ in 0..grains {
+                if v.flags & STATE_PLAYING != 0 {
+                    render_sampler(v, 256, 48000, &mut out);
+                    most = out.iter().fold(most, |m, f| m.max(f[0].abs()));
+                }
+            }
+            (most > 0.1, v.flags & (STATE_IN_USE | STATE_PLAYING | STATE_STOPPED | STATE_EMPTY))
+        };
+        tell(&mut s, list(true));
+        tell(&mut s, param(PARAM_EVENT, &[EVENT_PLAY]));
+        assert_eq!(hear(&mut s, 1), (true, STATE_IN_USE | STATE_PLAYING));
+        // Dry: silent, but there, for as long as it takes; and on it goes.
+        hear(&mut s, 2);
+        for _ in 0..100 {
+            assert_eq!(hear(&mut s, 1), (false, STATE_IN_USE | STATE_PLAYING | STATE_EMPTY));
+        }
+        tell(&mut s, list(true));
+        assert_eq!(hear(&mut s, 1), (true, STATE_IN_USE | STATE_PLAYING));
+        // The last one: it ends with it.
+        tell(&mut s, list(false));
+        assert_eq!(hear(&mut s, 4).1, STATE_STOPPED | STATE_EMPTY);
+        // A sound of one block, closed at once, ends by itself; one that is closed while it is dry, too.
+        tell(&mut s, list(true));
+        tell(&mut s, list(false));
+        tell(&mut s, param(PARAM_EVENT, &[EVENT_PLAY]));
+        assert_eq!(hear(&mut s, 4), (true, STATE_STOPPED | STATE_EMPTY));
+        tell(&mut s, list(true));
+        tell(&mut s, param(PARAM_EVENT, &[EVENT_PLAY]));
+        assert_eq!(hear(&mut s, 5).1, STATE_IN_USE | STATE_PLAYING | STATE_EMPTY);
+        tell(&mut s, list(false));
+        assert_eq!(hear(&mut s, 1).1, STATE_STOPPED | STATE_EMPTY);
     }
 
     #[test]

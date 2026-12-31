@@ -978,6 +978,15 @@ fn command(line: &str) {
             let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).min(4096);
             debug_mem::peek(a, n)
         }
+        // `stall SECONDS`, `stall disk 10 100`: a disk that is late, or slow (what streams make of it).
+        "stall" => {
+            use crate::hle::kernel::fs;
+            match parts.next() {
+                Some("disk") => *fs::DISK.lock() = parts.next().and_then(|v| v.parse().ok()).zip(parts.next().and_then(|v| v.parse().ok())),
+                s => fs::stall(s.and_then(|v| v.parse().ok()).unwrap_or(3.0)),
+            }
+            Ok(())
+        }
         "poke" => {
             // Debug: `poke <addr> <hex u32>...` (code pages included).
             let a = parts.next().unwrap_or("").to_string();
