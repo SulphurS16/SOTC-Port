@@ -61,9 +61,9 @@ How sharp shadows are.	Określa ostrość cieni.
 Shadow Distance	Zasięg cieni
 How far away shadows are drawn.	Określa, z jak daleka widać cienie.
 Detail Distance	Zasięg szczegółów
-How far away objects keep their detail.	Określa, z jak daleka widać szczegóły obiektów.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	Zasięg LOD obiektów. Większy ogranicza pop-in, ale obniża FPS.
 Foliage Distance	Zasięg roślinności
-How far away grass and plants are drawn.	Jak daleko widać trawę i rośliny.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Zasięg LOD trawy i roślin. Większy ogranicza pop-in, ale obniża FPS.
 Ray-Traced Shadows	Cienie z ray tracingiem
 More realistic shadows from the sun. Needs a fast graphics card.	Bardziej realistyczne cienie rzucane przez słońce. Wymaga mocnej karty graficznej.
 Ray-Traced AO	AO z ray tracingiem
@@ -122,6 +122,8 @@ Invert Mouse X	Odwróć oś X myszy
 Moving the mouse right looks left.	Ruch myszy w prawo obraca kamerę w lewo.
 Invert Mouse Y	Odwróć oś Y myszy
 Moving the mouse forward looks down.	Ruch myszy do przodu obraca kamerę w dół.
+Auto-Center Camera	Automatyczne centrowanie kamery
+Turns the camera back behind you while you move.	Ustawia kamerę z powrotem za postacią, gdy się poruszasz.
 Button Prompts	Ikony przycisków
 The buttons the game shows. Automatic follows what you play with.	Przyciski, które pokazuje gra. Automatycznie dopasowują się do tego, na czym grasz.
 Keyboard & Mouse	Klawiatura i mysz
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	To jest {}. Port wymaga Shado
 {} is untested but should work.	Wersja {} nie była testowana, ale powinna działać.
 DLC found. {}	Znaleziono DLC. {}
 {} is missing.	Brakuje {}.
+{} is missing. Unzip the whole download again.	Brakuje {}. Rozpakuj jeszcze raz cały pobrany plik.
 {} is missing. Trophies have no pictures without it.	Brakuje pliku {}. Bez niego trofea nie mają obrazków.
 {} is damaged.	Plik {} jest uszkodzony.
 {} files are missing.	Brakuje {} plików.

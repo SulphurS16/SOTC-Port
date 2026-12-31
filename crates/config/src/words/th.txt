@@ -61,9 +61,9 @@ How sharp shadows are.	ความคมชัดของเงา
 Shadow Distance	ระยะแสดงเงา
 How far away shadows are drawn.	ระยะที่แสดงเงา
 Detail Distance	ระยะแสดงรายละเอียด
-How far away objects keep their detail.	ระยะที่วัตถุยังคงรายละเอียดไว้
+LOD distance of objects. Higher reduces pop-in but costs FPS.	ระยะ LOD ของวัตถุ ยิ่งสูงวัตถุยิ่งโผล่กะทันหัน (pop-in) น้อยลง แต่ FPS จะลดลง
 Foliage Distance	ระยะแสดงพืชพรรณ
-How far away grass and plants are drawn.	ระยะไกลสุดที่แสดงหญ้าและพืช
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	ระยะ LOD ของหญ้าและพืช ยิ่งสูงยิ่งโผล่กะทันหัน (pop-in) น้อยลง แต่ FPS จะลดลง
 Ray-Traced Shadows	เงาแบบ Ray-Traced
 More realistic shadows from the sun. Needs a fast graphics card.	เงาจากดวงอาทิตย์ที่สมจริงขึ้น ต้องใช้การ์ดจอแรง
 Ray-Traced AO	Ray-Traced AO
@@ -122,6 +122,8 @@ Invert Mouse X	กลับด้านเมาส์แกน X
 Moving the mouse right looks left.	เลื่อนเมาส์ไปทางขวาแล้วกล้องจะหันไปทางซ้าย
 Invert Mouse Y	กลับด้านเมาส์แกน Y
 Moving the mouse forward looks down.	เลื่อนเมาส์ไปข้างหน้าแล้วกล้องจะก้มลง
+Auto-Center Camera	จัดกล้องให้อยู่กึ่งกลางอัตโนมัติ
+Turns the camera back behind you while you move.	หมุนกล้องกลับไปอยู่ด้านหลังตัวละครขณะเคลื่อนที่
 Button Prompts	สัญลักษณ์ปุ่ม
 The buttons the game shows. Automatic follows what you play with.	ปุ่มที่แสดงในเกม อัตโนมัติจะแสดงตามอุปกรณ์ที่คุณใช้เล่น
 Keyboard & Mouse	คีย์บอร์ดและเมาส์
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	นี่คือ {} เว�
 {} is untested but should work.	ยังไม่ได้ทดสอบ {} แต่น่าจะใช้ได้
 DLC found. {}	พบ DLC {}
 {} is missing.	ไม่พบไฟล์ {}
+{} is missing. Unzip the whole download again.	ไม่พบ {} แตกไฟล์ที่ดาวน์โหลดทั้งหมดใหม่
 {} is missing. Trophies have no pictures without it.	ไม่พบไฟล์ {} ถ้าไม่มีไฟล์นี้ ถ้วยรางวัลจะไม่มีรูปภาพ
 {} is damaged.	ไฟล์ {} เสียหาย
 {} files are missing.	ไม่พบไฟล์ {} ไฟล์

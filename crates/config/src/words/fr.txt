@@ -61,9 +61,9 @@ How sharp shadows are.	Netteté des ombres.
 Shadow Distance	Portée des ombres
 How far away shadows are drawn.	Distance jusqu'à laquelle les ombres sont visibles.
 Detail Distance	Niveau de détail
-How far away objects keep their detail.	Distance jusqu'à laquelle les objets restent détaillés.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	Distance LOD des objets. L'augmenter réduit le pop-in, mais coûte des FPS.
 Foliage Distance	Distance de la végétation
-How far away grass and plants are drawn.	Distance jusqu'à laquelle l'herbe et les plantes s'affichent.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Distance LOD de l'herbe et des plantes. L'augmenter réduit le pop-in, mais coûte des FPS.
 Ray-Traced Shadows	Ombres en ray tracing
 More realistic shadows from the sun. Needs a fast graphics card.	Ombres du soleil plus réalistes. Nécessite une carte graphique puissante.
 Ray-Traced AO	AO en ray tracing
@@ -122,6 +122,8 @@ Invert Mouse X	Inverser l'axe X (souris)
 Moving the mouse right looks left.	Souris vers la droite pour regarder à gauche.
 Invert Mouse Y	Inverser l'axe Y (souris)
 Moving the mouse forward looks down.	Souris vers l'avant pour regarder en bas.
+Auto-Center Camera	Recentrage auto de la caméra
+Turns the camera back behind you while you move.	Ramène la caméra derrière vous quand vous vous déplacez.
 Button Prompts	Touches affichées
 The buttons the game shows. Automatic follows what you play with.	Type de touches montrées en jeu. En automatique, selon ce que vous utilisez.
 Keyboard & Mouse	Clavier et souris
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Ce dossier contient {}. Le po
 {} is untested but should work.	{} n'a pas été testé, mais devrait fonctionner.
 DLC found. {}	DLC trouvés. {}
 {} is missing.	Il manque {}.
+{} is missing. Unzip the whole download again.	{} est introuvable. Décompresser à nouveau tout le téléchargement.
 {} is missing. Trophies have no pictures without it.	{} est introuvable. Sans ce fichier, les trophées n'ont pas d'image.
 {} is damaged.	{} est corrompu.
 {} files are missing.	Il manque {} fichiers.

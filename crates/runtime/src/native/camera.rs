@@ -27,6 +27,11 @@
 //!
 //! **How far it stands off** (0x7c24a0) is the player's to say, too (`camera_distance`): the ways it follows in (on foot, riding, climbing, ...) are records of
 //! the game's data, a name first, the distance at +0x1A8, which all that needs it reads through that one function, before rocks push the eye nearer.
+//!
+//! **Whether it goes back behind who it follows** (0x7a95c0, `auto_center_camera`, 2026-12-31). What Wander does says in two bits whether the view turns after him (across, up and down), and where he rides what
+//! the horse does says it. The camera asks once a frame, after the player's own turning and the seconds it waits for more of it (`shadow_CameraAutoRotDelayTime`), and before that for the
+//! button that turns it back. Off, the answer is no, and nothing drags the view after him either: it moves along with him as the player left it. The button, a colossus looked at, aiming and the game's own shots
+//! have ways of their own.
 
 use super::patch::{own, rd, redirect, wr};
 use super::view::Rows;
@@ -42,6 +47,18 @@ own! {
     blur(also): 0xb5b10, fn(u64, u64, u64), blur;
     blur_too(also): 0xb50c0, fn(u64, u64, u64), blur_too;
     distance: 0x7c24a0, fn(u64) -> f32, distance;
+    turns(also): 0x7a95c0, fn(u64) -> u32, turns;
+}
+
+// --- Whether it goes back behind who it follows --------------------------------------------------------------------------------------
+
+/// `auto_center_camera`.
+static CENTERS: AtomicBool = AtomicBool::new(true);
+pub fn set_centers(on: bool) {
+    CENTERS.store(on, Relaxed);
+}
+extern "sysv64" fn turns(follows: u64) -> u32 {
+    if CENTERS.load(Relaxed) { own::turns().map_or(0, |f| f(follows)) } else { 0 }
 }
 
 // --- How far it stands off ---------------------------------------------------------------------------------------------------------
@@ -372,6 +389,7 @@ const LITTLE_WAY: (u32, u32, u64) = (0x7adb80, 0x7adc50, 0x12869c4);
 /// Lets those places read our numbers. How many it were (33 all told).
 pub fn install(p: &mut crate::patch::Patcher) -> usize {
     set_distance(crate::config::settings().camera_distance);
+    set_centers(crate::config::settings().auto_center_camera);
     let mut n = 0;
     let mut give = |k: usize, v: f32, l: &[(u32, u32, u64)]| {
         let Some(at) = p.alloc_data(&v.to_le_bytes()) else { return crate::error!("native: the camera: no room for its limits") };
@@ -449,6 +467,10 @@ extern "sysv64" fn drag(step: f32, at: u64, view: u64, camera: u64) -> u64 {
                 wr(at + LIMIT, FILTERS * part(step));
             }
         }
+    }
+    // (`auto_center_camera` off: nothing drags it, it moves along as it stands.)
+    if !CENTERS.load(Relaxed) {
+        return 0;
     }
     own::drag().map_or(0, |f| f(step, at, view, camera))
 }

@@ -61,9 +61,9 @@ How sharp shadows are.	Nitidezza delle ombre.
 Shadow Distance	Distanza ombre
 How far away shadows are drawn.	Distanza fino a cui si vedono le ombre.
 Detail Distance	Distanza dettagli
-How far away objects keep their detail.	Distanza fino a cui gli oggetti restano dettagliati.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	Distanza LOD degli oggetti. Aumentarla riduce il pop-in, ma costa FPS.
 Foliage Distance	Distanza della vegetazione
-How far away grass and plants are drawn.	Fino a che distanza si vedono erba e piante.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Distanza LOD di erba e piante. Aumentarla riduce il pop-in, ma costa FPS.
 Ray-Traced Shadows	Ombre in ray tracing
 More realistic shadows from the sun. Needs a fast graphics card.	Ombre del sole più realistiche. Richiede una scheda video potente.
 Ray-Traced AO	AO in ray tracing
@@ -122,6 +122,8 @@ Invert Mouse X	Inverti asse X del mouse
 Moving the mouse right looks left.	Sposta il mouse a destra per guardare a sinistra.
 Invert Mouse Y	Inverti asse Y del mouse
 Moving the mouse forward looks down.	Sposta il mouse in avanti per guardare in basso.
+Auto-Center Camera	Centra visuale automaticamente
+Turns the camera back behind you while you move.	Riporta la visuale dietro di te mentre ti muovi.
 Button Prompts	Icone dei tasti
 The buttons the game shows. Automatic follows what you play with.	Tasti mostrati nel gioco. In automatico seguono il dispositivo in uso.
 Keyboard & Mouse	Tastiera e mouse
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Questa cartella contiene {}. 
 {} is untested but should work.	{} non è stato testato, ma dovrebbe funzionare.
 DLC found. {}	DLC trovati. {}
 {} is missing.	Manca {}.
+{} is missing. Unzip the whole download again.	Manca {}. Estrai di nuovo tutto il download.
 {} is missing. Trophies have no pictures without it.	Manca {}. Senza questo file i trofei non hanno immagini.
 {} is damaged.	{} è danneggiato.
 {} files are missing.	Mancano {} file.

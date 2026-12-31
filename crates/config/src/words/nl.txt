@@ -61,9 +61,9 @@ How sharp shadows are.	Hoe scherp schaduwen zijn.
 Shadow Distance	Schaduwafstand
 How far away shadows are drawn.	Tot op welke afstand je schaduwen ziet.
 Detail Distance	Detailafstand
-How far away objects keep their detail.	Tot op welke afstand objecten hun details behouden.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	LOD-afstand van objecten. Hoger geeft minder pop-in, maar kost FPS.
 Foliage Distance	Begroeiingsafstand
-How far away grass and plants are drawn.	Tot welke afstand gras en planten te zien zijn.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	LOD-afstand van gras en planten. Hoger geeft minder pop-in, maar kost FPS.
 Ray-Traced Shadows	Ray-traced schaduwen
 More realistic shadows from the sun. Needs a fast graphics card.	Realistischere schaduwen van de zon. Vraagt om een snelle videokaart.
 Ray-Traced AO	Ray-traced AO
@@ -122,6 +122,8 @@ Invert Mouse X	X-as van muis omkeren
 Moving the mouse right looks left.	Muis naar rechts laat je naar links kijken.
 Invert Mouse Y	Y-as van muis omkeren
 Moving the mouse forward looks down.	Muis naar voren laat je omlaag kijken.
+Auto-Center Camera	Camera automatisch centreren
+Turns the camera back behind you while you move.	Draait de camera weer achter je terwijl je beweegt.
 Button Prompts	Knopiconen
 The buttons the game shows. Automatic follows what you play with.	Welke knoppen de game toont. Automatisch volgt waarmee je speelt.
 Keyboard & Mouse	Toetsenbord & muis
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Dit is {}. De pc-port heeft S
 {} is untested but should work.	{} is niet getest, maar zou moeten werken.
 DLC found. {}	DLC gevonden. {}
 {} is missing.	{} ontbreekt.
+{} is missing. Unzip the whole download again.	{} ontbreekt. Pak de hele download opnieuw uit.
 {} is missing. Trophies have no pictures without it.	{} ontbreekt. Zonder dit bestand hebben trofeeën geen afbeelding.
 {} is damaged.	{} is beschadigd.
 {} files are missing.	{} bestanden ontbreken.

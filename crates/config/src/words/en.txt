@@ -70,9 +70,9 @@ How sharp shadows are.
 Shadow Distance
 How far away shadows are drawn.
 Detail Distance
-How far away objects keep their detail.
+LOD distance of objects. Higher reduces pop-in but costs FPS.
 Foliage Distance
-How far away grass and plants are drawn.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.
 Ray-Traced Shadows
 More realistic shadows from the sun. Needs a fast graphics card.
 Ray-Traced AO
@@ -139,6 +139,8 @@ Invert Mouse X
 Moving the mouse right looks left.
 Invert Mouse Y
 Moving the mouse forward looks down.
+Auto-Center Camera
+Turns the camera back behind you while you move.
 Button Prompts
 The buttons the game shows. Automatic follows what you play with.
 Keyboard & Mouse
@@ -345,6 +347,7 @@ This is {}. The port needs Shadow of the Colossus.
 {} is untested but should work.
 DLC found. {}
 {} is missing.
+{} is missing. Unzip the whole download again.
 {} is missing. Trophies have no pictures without it.
 {} is damaged.
 {} files are missing.

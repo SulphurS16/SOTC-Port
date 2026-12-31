@@ -61,9 +61,9 @@ How sharp shadows are.	Define a nitidez das sombras.
 Shadow Distance	Distância das sombras
 How far away shadows are drawn.	Define até onde as sombras aparecem.
 Detail Distance	Distância dos detalhes
-How far away objects keep their detail.	Define até onde os objetos mantêm os detalhes.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	Distância LOD dos objetos. Aumentar reduz o pop-in, mas custa FPS.
 Foliage Distance	Distância da vegetação
-How far away grass and plants are drawn.	Até que distância a grama e as plantas aparecem.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Distância LOD da grama e das plantas. Aumentar reduz o pop-in, mas custa FPS.
 Ray-Traced Shadows	Sombras com ray tracing
 More realistic shadows from the sun. Needs a fast graphics card.	Sombras do sol mais realistas. Exige uma placa de vídeo potente.
 Ray-Traced AO	AO com ray tracing
@@ -122,6 +122,8 @@ Invert Mouse X	Inverter eixo X do mouse
 Moving the mouse right looks left.	Mover o mouse para a direita vira a câmera para a esquerda.
 Invert Mouse Y	Inverter eixo Y do mouse
 Moving the mouse forward looks down.	Mover o mouse para frente vira a câmera para baixo.
+Auto-Center Camera	Centralizar câmera automaticamente
+Turns the camera back behind you while you move.	Traz a câmera de volta para trás do personagem quando ele se move.
 Button Prompts	Ícones dos botões
 The buttons the game shows. Automatic follows what you play with.	Os botões que o jogo mostra. No modo automático, se adaptam ao que você está usando.
 Keyboard & Mouse	Teclado e mouse
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Este jogo é {}. O port preci
 {} is untested but should work.	{} não foi testado, mas deve funcionar.
 DLC found. {}	DLC encontrado. {}
 {} is missing.	{} não foi encontrado.
+{} is missing. Unzip the whole download again.	Falta {}. Extraia de novo todo o download.
 {} is missing. Trophies have no pictures without it.	Falta {}. Sem ele, os troféus ficam sem imagens.
 {} is damaged.	{} está corrompido.
 {} files are missing.	Faltam {} arquivos.

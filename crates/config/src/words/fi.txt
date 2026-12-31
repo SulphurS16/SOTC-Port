@@ -61,9 +61,9 @@ How sharp shadows are.	Kuinka teräviä varjot ovat.
 Shadow Distance	Varjojen etäisyys
 How far away shadows are drawn.	Kuinka kauas varjot piirretään.
 Detail Distance	Yksityiskohtien etäisyys
-How far away objects keep their detail.	Kuinka kauas kohteet piirretään tarkasti.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	Kohteiden LOD-etäisyys. Suurempi arvo vähentää pop-in-ilmiötä, mutta laskee FPS-lukemaa.
 Foliage Distance	Kasvillisuuden etäisyys
-How far away grass and plants are drawn.	Kuinka kaukana ruoho ja kasvit näkyvät.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Ruohon ja kasvien LOD-etäisyys. Suurempi arvo vähentää pop-in-ilmiötä, mutta laskee FPS-lukemaa.
 Ray-Traced Shadows	Ray Tracing -varjot
 More realistic shadows from the sun. Needs a fast graphics card.	Realistisemmat auringon varjot. Vaatii nopean näytönohjaimen.
 Ray-Traced AO	Ray Tracing -AO
@@ -122,6 +122,8 @@ Invert Mouse X	Käännä hiiren X-akseli
 Moving the mouse right looks left.	Hiiren liike oikealle kääntää kameraa vasemmalle.
 Invert Mouse Y	Käännä hiiren Y-akseli
 Moving the mouse forward looks down.	Hiiren liike eteenpäin kääntää kameraa alas.
+Auto-Center Camera	Keskitä kamera automaattisesti
+Turns the camera back behind you while you move.	Kääntää kameran takaisin taaksesi, kun liikut.
 Button Prompts	Painikekuvakkeet
 The buttons the game shows. Automatic follows what you play with.	Pelissä näkyvät painikkeet. Automaattinen mukautuu siihen, millä pelaat.
 Keyboard & Mouse	Näppäimistö ja hiiri
@@ -241,7 +243,7 @@ The files can't be copied.	Tiedostoja ei voi kopioida.
 Restart the game to see the names.	Käynnistä peli uudelleen, niin näet nimet.
 Trophy {}	Trophy {}
 Its name needs your PS4 trophy key.	Nimi vaatii PS4-trophy-avaimesi.
-Hidden Trophy	Piilotettu trophy
+Hidden Trophy	Piilotettu pokaali
 Its name shows once you earn it.	Nimi näkyy, kun ansaitset sen.
 Locked	Lukittu
 Unlocked	Avattu
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Tämä on {}. Tarvitset pelin
 {} is untested but should work.	{} on testaamaton, mutta sen pitäisi toimia.
 DLC found. {}	Lisäsisältö löytyi. {}
 {} is missing.	{} puuttuu.
+{} is missing. Unzip the whole download again.	{} puuttuu. Pura koko lataus uudelleen.
 {} is missing. Trophies have no pictures without it.	{} puuttuu. Ilman sitä trophyilla ei ole kuvia.
 {} is damaged.	{} on vioittunut.
 {} files are missing.	{} tiedostoa puuttuu.

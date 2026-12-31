@@ -46,5 +46,11 @@ pub fn frame() {
             l.time += crate::bytime::last_step() as f64;
         }
     }
-    due.iter().for_each(|c| crate::command(c));
+    for c in &due {
+        // (`now LINE`: a line for the game's own console within this frame, this being the thread it runs on; `con` takes it a few frames.)
+        match c.strip_prefix("now ") {
+            Some(line) => drop(crate::devcon::run_now(line)),
+            None => crate::command(c),
+        }
+    }
 }

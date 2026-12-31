@@ -61,9 +61,9 @@ How sharp shadows are.	Определяет чёткость теней.
 Shadow Distance	Дальность теней
 How far away shadows are drawn.	Определяет, как далеко видны тени.
 Detail Distance	Детализация вдали
-How far away objects keep their detail.	Определяет, как далеко видны детали объектов.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	Дальность LOD объектов. Чем она больше, тем меньше pop-in, но и FPS ниже.
 Foliage Distance	Дальность растительности
-How far away grass and plants are drawn.	На каком расстоянии видны трава и растения.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Дальность LOD травы и растений. Чем она больше, тем меньше pop-in, но и FPS ниже.
 Ray-Traced Shadows	Тени с Ray Tracing
 More realistic shadows from the sun. Needs a fast graphics card.	Более реалистичные тени от солнца. Нужна мощная видеокарта.
 Ray-Traced AO	AO с Ray Tracing
@@ -122,6 +122,8 @@ Invert Mouse X	Инверсия мыши по X
 Moving the mouse right looks left.	Движение мыши вправо поворачивает камеру влево.
 Invert Mouse Y	Инверсия мыши по Y
 Moving the mouse forward looks down.	Движение мыши вперёд поворачивает камеру вниз.
+Auto-Center Camera	Автоцентрирование камеры
+Turns the camera back behind you while you move.	Возвращает камеру за спину героя во время движения.
 Button Prompts	Значки кнопок
 The buttons the game shows. Automatic follows what you play with.	Кнопки, которые показывает игра. Автоматически подстраиваются под то, на чём вы играете.
 Keyboard & Mouse	Клавиатура и мышь
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Это {}. Для порта 
 {} is untested but should work.	Версия {} не проверялась, но должна работать.
 DLC found. {}	Найдены дополнения. {}
 {} is missing.	Не хватает {}.
+{} is missing. Unzip the whole download again.	Нет файла {}. Распакуйте всю загрузку еще раз.
 {} is missing. Trophies have no pictures without it.	Нет файла {}. Без него у трофеев не будет картинок.
 {} is damaged.	Файл {} повреждён.
 {} files are missing.	Не хватает {} файлов.

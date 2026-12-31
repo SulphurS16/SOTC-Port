@@ -61,9 +61,9 @@ How sharp shadows are.	Nitidez de las sombras.
 Shadow Distance	Alcance de sombras
 How far away shadows are drawn.	Distancia hasta la que se ven las sombras.
 Detail Distance	Nivel de detalle
-How far away objects keep their detail.	Distancia hasta la que los objetos conservan el detalle.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	Distancia LOD de los objetos. Subirla reduce el popping, pero cuesta FPS.
 Foliage Distance	Distancia de la vegetación
-How far away grass and plants are drawn.	A qué distancia se ven la hierba y las plantas.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Distancia LOD de la hierba y las plantas. Subirla reduce el popping, pero cuesta FPS.
 Ray-Traced Shadows	Sombras con ray tracing
 More realistic shadows from the sun. Needs a fast graphics card.	Sombras del sol más realistas. Requiere una tarjeta gráfica potente.
 Ray-Traced AO	AO con ray tracing
@@ -122,6 +122,8 @@ Invert Mouse X	Invertir eje X del ratón
 Moving the mouse right looks left.	Mueve el ratón a la derecha para mirar a la izquierda.
 Invert Mouse Y	Invertir eje Y del ratón
 Moving the mouse forward looks down.	Mueve el ratón hacia delante para mirar hacia abajo.
+Auto-Center Camera	Centrar cámara automáticamente
+Turns the camera back behind you while you move.	Vuelve a poner la cámara detrás de ti mientras te mueves.
 Button Prompts	Iconos de botones
 The buttons the game shows. Automatic follows what you play with.	Botones que muestra el juego. En automático se adaptan a lo que uses.
 Keyboard & Mouse	Teclado y ratón
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Esta carpeta contiene {}. El 
 {} is untested but should work.	{} no se ha probado, pero debería funcionar.
 DLC found. {}	DLC encontrado. {}
 {} is missing.	Falta {}.
+{} is missing. Unzip the whole download again.	Falta {}. Descomprime de nuevo toda la descarga.
 {} is missing. Trophies have no pictures without it.	Falta {}. Sin él, los trofeos no tienen imágenes.
 {} is damaged.	{} está dañado.
 {} files are missing.	Faltan {} archivos.

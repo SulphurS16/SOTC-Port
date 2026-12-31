@@ -130,6 +130,8 @@ pub struct App {
     /// The graphics card is being measured for the settings that suit it, and whether there were none before.
     measuring: bool,
     first: bool,
+    /// The game's program wasn't there the last time it was looked for.
+    gone: bool,
     here: Here,
     tab: usize,
     /// Another page is shown: nothing stays open of the last one.
@@ -197,8 +199,9 @@ impl App {
         let (paths, taken) = carry::take_over(&paths);
         let program = update::program(own.parent().unwrap_or(&paths.exe_dir), update::GAME);
         let reshelve = paths.user.join(RESHELVE_OUT).is_file();
+        let gone = !program.is_file();
         let mut a = App {
-            paths, own, program, files: Default::default(), stamps: [None; 2], unread: false, measuring: false, first: false, here: Here::default(), tab: 0, turned: false, game: PathBuf::new(), parts: Vec::new(),
+            paths, own, program, files: Default::default(), stamps: [None; 2], unread: false, measuring: false, first: false, gone, here: Here::default(), tab: 0, turned: false, game: PathBuf::new(), parts: Vec::new(),
             add_ons: Vec::new(), whole: false, reading: None, looking: None, card: Card::Unknown, preparing: None, turn: 0, pressed: None, running: false, safe: false, custom_rate: false, trophy_key: false,
             status: Default::default(), ask: None, backups: Vec::new(), found: Default::default(), imported: String::new(), release: Release::None, reshelve, dlss: None, no_dlss: false, catching: None, playstation: false,
             above: String::new(), work, acts: Vec::new(),
@@ -210,7 +213,10 @@ impl App {
         if !a.paths.settings_file().is_file() && !a.unread {
             // (A first start: what suits this PC is chosen before anything is played.)
             a.first = true;
-            a.measure();
+            // (Without the game's program nobody can say; the page says that it is missing.)
+            if !a.gone {
+                a.measure();
+            }
         }
         let marker = std::fs::read_to_string(a.paths.running_marker()).unwrap_or_default();
         let pid = marker.lines().find_map(|l| l.strip_prefix("pid ")).and_then(|p| p.trim().parse::<u32>().ok());
@@ -577,6 +583,11 @@ impl App {
         self.measuring = false;
         let f = self.paths.settings_file();
         let Some((set, about)) = r else {
+            // (Taken away meanwhile: that is said on the page, and the card is no part of it.)
+            if self.lacks_program().is_some() {
+                (self.gone, self.status) = (true, Default::default());
+                return;
+            }
             // (What is wrong with the card or its driver, the game would say too.)
             return self.fail(exit::said(if too_old() { exit::PROCESSOR } else { exit::GRAPHICS }).unwrap_or_default());
         };
@@ -1187,6 +1198,19 @@ impl App {
         }
     }
 
+    /// What there is to say where the game's program isn't beside the launcher (a virus scanner may have taken it): there is nothing to play then, and Play stays grey.
+    fn lacks_program(&self) -> Option<String> {
+        (!self.program.is_file()).then(|| format!("{} is missing. Unzip the whole download again.", self.program.file_name().unwrap_or_default().to_string_lossy()))
+    }
+    /// It is back: what couldn't be asked of it is asked now.
+    pub fn look_at_program(&mut self) {
+        let gone = !self.program.is_file();
+        if std::mem::replace(&mut self.gone, gone) && !gone && !self.measuring {
+            self.this_pc();
+            if self.first { self.measure() } else { self.look_at_card() }
+        }
+    }
+
     fn game_page(&mut self, ui: &mut Ui) {
         let (there, shown) = (self.there(), self.game.display().to_string());
         match self.folder(ui, 64.0, "Game Folder", &shown, if there { &[("Choose...", true), ("Open", true)] } else { &[("Choose...", true)] }) {
@@ -1229,6 +1253,9 @@ impl App {
             let names = self.add_ons.iter().map(|n| game::add_on_name(n)).collect::<Vec<_>>().join(", ");
             let t = self.t(&format!("DLC found. {names}"));
             y = ui.paragraph(LEFT, y + 2.0, room, &t, DIM);
+        }
+        if let Some(t) = self.lacks_program() {
+            y = ui.paragraph(LEFT, y + 2.0, room, &self.t(&t), BAD);
         }
         // (The game in an older version's folder would go with it.)
         if self.there() && let Some(_) = carry::other_version(&self.game, &self.paths.exe_dir).filter(|_| self.package()) {
@@ -1401,7 +1428,8 @@ impl App {
     /// How the game's files stand.
     pub fn files(&self) -> String {
         let l = game::problems(&self.parts);
-        if self.parts.is_empty() { "not looked at".into() } else if l.is_empty() { format!("fine{}", if self.whole { ", every byte" } else { "" }) } else { l.join(" / ") }
+        let said = if self.parts.is_empty() { "not looked at".into() } else if l.is_empty() { format!("fine{}", if self.whole { ", every byte" } else { "" }) } else { l.join(" / ") };
+        self.lacks_program().map_or(said.clone(), |p| format!("{said} / {p}"))
     }
 }
 

@@ -61,9 +61,9 @@ How sharp shadows are.	影の鮮明さを設定します。
 Shadow Distance	シャドウ距離
 How far away shadows are drawn.	影を描画する距離を設定します。
 Detail Distance	ディテール距離
-How far away objects keep their detail.	物体の細部を描画する距離を設定します。
+LOD distance of objects. Higher reduces pop-in but costs FPS.	物体のLOD距離です。上げるとポップインが減りますが、FPSは下がります。
 Foliage Distance	草木の描画距離
-How far away grass and plants are drawn.	草や植物を表示する距離です。
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	草や植物のLOD距離です。上げるとポップインが減りますが、FPSは下がります。
 Ray-Traced Shadows	Ray Tracing シャドウ
 More realistic shadows from the sun. Needs a fast graphics card.	太陽の影がよりリアルになります。高性能なGPUが必要です。
 Ray-Traced AO	Ray Tracing AO
@@ -122,6 +122,8 @@ Invert Mouse X	マウスX軸反転
 Moving the mouse right looks left.	マウスを右に動かすと左を向きます。
 Invert Mouse Y	マウスY軸反転
 Moving the mouse forward looks down.	マウスを前に動かすと下を向きます。
+Auto-Center Camera	カメラの自動センタリング
+Turns the camera back behind you while you move.	移動中、カメラを自動でキャラクターの背後に戻します。
 Button Prompts	ボタンアイコン
 The buttons the game shows. Automatic follows what you play with.	ゲーム内のボタン表示を選びます。「自動」は使用中の機器に合わせます。
 Keyboard & Mouse	キーボードとマウス
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	これは{}です。Shadow of
 {} is untested but should work.	{}は動作未確認ですが、問題なく動くはずです。
 DLC found. {}	DLCが見つかりました。{}
 {} is missing.	{}がありません。
+{} is missing. Unzip the whole download again.	{}がありません。ダウンロードしたファイルをもう一度すべて展開してください。
 {} is missing. Trophies have no pictures without it.	{}がありません。このままではトロフィーの画像が表示されません。
 {} is damaged.	{}が破損しています。
 {} files are missing.	{}個のファイルがありません。
@@ -342,13 +345,13 @@ Check Files	ファイルを確認
 Stop	中止
 Cancel	キャンセル
 Close	閉じる
-Checking the game's files, {} %	ゲームファイルを確認中 ({}%)
+Checking the game's files, {} %	ゲームファイルを確認中 ({} %)
 The game is in the folder of an older version.	ゲームは以前の版のフォルダーにあります。
 Move It Here	ここに移動
 The game can't be moved. {}	ゲームを移動できません。{}
 Shaders	Shader
 Not prepared yet, takes a few minutes	未準備 (数分かかります)
-Preparing shaders, {} %	Shaderを準備中 ({}%)
+Preparing shaders, {} %	Shaderを準備中 ({} %)
 Ready	準備完了
 Ready, except for some shaders	一部のShaderは準備できません
 Prepare Shaders	Shaderを準備
@@ -375,7 +378,7 @@ All keys and buttons are back to default.	すべてのキーとボタンをデ�
 Download	ダウンロード
 License	ライセンス
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSSにはNVIDIAのファイルが必要です。NVIDIAのライセンスに同意してダウンロードしますか？
-Downloading DLSS, {} %	DLSSをダウンロード中 ({}%)
+Downloading DLSS, {} %	DLSSをダウンロード中 ({} %)
 DLSS is ready.	DLSSの準備ができました。
 {} couldn't start. Try it again at the next start?	{}を開始できませんでした。次回の起動時にもう一度試しますか？
 DLSS couldn't start. Choose it again to try it once more.	DLSSを開始できませんでした。もう一度選ぶと再試行します。
@@ -389,7 +392,7 @@ The port is removed. Delete the rest by hand. {}	PC版をアンインストー�
 There are no logs yet.	ログはまだありません。
 The launcher can't open its window. Unzip the whole download again.	ランチャーの画面を開けません。ダウンロードしたファイルをもう一度すべて展開してください。
 Version {} is out.	バージョン{}が公開されました。
-Downloading version {}, {} %	バージョン{}をダウンロード中 ({}%)
+Downloading version {}, {} %	バージョン{}をダウンロード中 ({} %)
 Installing...	インストール中...
 Version {} is installed.	バージョン{}をインストールしました。
 The download stopped. {}	ダウンロードが中断しました。{}

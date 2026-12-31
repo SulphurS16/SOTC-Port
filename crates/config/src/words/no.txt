@@ -61,9 +61,9 @@ How sharp shadows are.	Hvor skarpe skyggene er.
 Shadow Distance	Skyggeavstand
 How far away shadows are drawn.	Hvor langt unna du ser skygger.
 Detail Distance	Detaljavstand
-How far away objects keep their detail.	Hvor langt unna ting beholder detaljene.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	LOD-avstand for ting. Høyere gir mindre pop-in, men koster FPS.
 Foliage Distance	Vegetasjonsavstand
-How far away grass and plants are drawn.	Hvor langt unna gress og planter vises.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	LOD-avstand for gress og planter. Høyere gir mindre pop-in, men koster FPS.
 Ray-Traced Shadows	Ray-traced skygger
 More realistic shadows from the sun. Needs a fast graphics card.	Mer realistiske skygger fra solen. Krever et raskt skjermkort.
 Ray-Traced AO	Ray-traced AO
@@ -122,6 +122,8 @@ Invert Mouse X	Inverter musens X-akse
 Moving the mouse right looks left.	Når du flytter musen til høyre, ser du til venstre.
 Invert Mouse Y	Inverter musens Y-akse
 Moving the mouse forward looks down.	Når du flytter musen fremover, ser du ned.
+Auto-Center Camera	Sentrer kameraet automatisk
+Turns the camera back behind you while you move.	Dreier kameraet tilbake bak deg mens du beveger deg.
 Button Prompts	Knappeikoner
 The buttons the game shows. Automatic follows what you play with.	Knappene spillet viser. Automatisk følger det du spiller med.
 Keyboard & Mouse	Tastatur og mus
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Dette er {}. PC-porten trenge
 {} is untested but should work.	{} er ikke testet, men burde fungere.
 DLC found. {}	DLC funnet. {}
 {} is missing.	{} mangler.
+{} is missing. Unzip the whole download again.	{} mangler. Pakk ut hele nedlastingen på nytt.
 {} is missing. Trophies have no pictures without it.	{} mangler. Uten den har trofeene ingen bilder.
 {} is damaged.	{} er skadet.
 {} files are missing.	{} filer mangler.

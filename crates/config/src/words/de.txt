@@ -61,9 +61,9 @@ How sharp shadows are.	Wie scharf Schatten sind.
 Shadow Distance	Schattendistanz
 How far away shadows are drawn.	Bis zu welcher Entfernung Schatten zu sehen sind.
 Detail Distance	Detaildistanz
-How far away objects keep their detail.	Bis zu welcher Entfernung Objekte ihre Details behalten.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	LOD-Distanz von Objekten. Höhere Werte mindern Pop-in, kosten aber FPS.
 Foliage Distance	Vegetationsdistanz
-How far away grass and plants are drawn.	Bis zu welcher Entfernung Gras und Pflanzen gezeigt werden.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	LOD-Distanz von Gras und Pflanzen. Höhere Werte mindern Pop-in, kosten aber FPS.
 Ray-Traced Shadows	Ray-Tracing-Schatten
 More realistic shadows from the sun. Needs a fast graphics card.	Realistischere Sonnenschatten. Braucht eine schnelle Grafikkarte.
 Ray-Traced AO	Ray-Tracing-AO
@@ -122,6 +122,8 @@ Invert Mouse X	Maus-X-Achse invertieren
 Moving the mouse right looks left.	Maus nach rechts lässt dich nach links schauen.
 Invert Mouse Y	Maus-Y-Achse invertieren
 Moving the mouse forward looks down.	Maus nach vorne lässt dich nach unten schauen.
+Auto-Center Camera	Kamera automatisch zentrieren
+Turns the camera back behind you while you move.	Dreht die Kamera wieder hinter dich, während du dich bewegst.
 Button Prompts	Tastensymbole
 The buttons the game shows. Automatic follows what you play with.	Welche Tasten das Spiel anzeigt. Automatisch passt sich deinem Eingabegerät an.
 Keyboard & Mouse	Tastatur & Maus
@@ -302,7 +304,7 @@ Not Now	Jetzt nicht
 Try Again	Noch einmal
 {} can't be used here.	{} kann hier nicht verwendet werden.
 {} is used instead.	Stattdessen wird {} verwendet.
-It stays off for now.	Sie bleibt vorerst aus.
+It stays off for now.	Es bleibt vorerst aus.
 This version of the game is unknown.	Diese Version des Spiels ist unbekannt.
 Some PC settings may not work.	Manche PC-Einstellungen funktionieren vielleicht nicht.
 Start once with default settings?	Einmal mit Standardeinstellungen starten?
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	Das ist {}. Der Port braucht 
 {} is untested but should work.	{} ist nicht getestet, sollte aber funktionieren.
 DLC found. {}	DLC gefunden. {}
 {} is missing.	{} fehlt.
+{} is missing. Unzip the whole download again.	{} fehlt. Entpacke den ganzen Download noch einmal.
 {} is missing. Trophies have no pictures without it.	{} fehlt. Ohne diese Datei haben Trophäen keine Bilder.
 {} is damaged.	{} ist beschädigt.
 {} files are missing.	{} Dateien fehlen.

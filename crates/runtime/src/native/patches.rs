@@ -24,31 +24,41 @@ own! {
 
 /// How far the plants reach, of 1 (`foliage`, `native foliage PERCENT`).
 static REACH: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// How many of the sun's shadow maps the plants are drawn into, the nearest first: two on a PS4 (8 m), three in the Cinematic mode of a PS4 Pro (24 m; the game's own number for each mode,
+/// `r_virtualGeometryNumShadowCascades_BasePS4` and `_Cinematic`, handed on by 0x5bb40). As on a Pro where they reach farther than any preset has them, else as the PS4 has it.
+static MAPS: AtomicU32 = AtomicU32::new(2);
+const NUMBER_OF_MAPS: u64 = 0x49C;
 pub fn set_reach(percent: u32) {
-    REACH.store((percent.clamp(10, 200) as f32 / 100.0).to_bits(), Relaxed);
+    MAPS.store(if percent > sotc_config::settings::FOLIAGE.0[3] { 3 } else { 2 }, Relaxed);
+    // (As many plants as the square of it.)
+    let most = if ROOM.load(Relaxed) > 2 { 400 } else { 200 };
+    REACH.store((percent.clamp(10, most) as f32 / 100.0).to_bits(), Relaxed);
 }
-/// Room for twice as many plants, for all views (98,304 and 147,456 of 80 bytes; the card's programs take the limit from the buffers): `mov ecx` before
-/// the engine makes each (0xd8f40).
+/// How many times the game's own room there is for plants.
+static ROOM: AtomicU32 = AtomicU32::new(2);
+/// Room for more plants, for all views (98,304 and 147,456 of 80 bytes; the card's programs take the limit from the buffers): `mov ecx` before the engine makes each (0xd8f40). Twice, and four
+/// times on cards with more than 9 GB (80 MB in all), where they may reach farther than any preset has them; there the bundles they come in get as much more, whose limit (32,768) the card is told as well (0xda220, 0xddf80).
 pub fn install(p: &mut crate::patch::Patcher) {
-    for (at, own) in [(0xd92b9usize, 0x18000u32), (0xd92e5, 0x18000), (0xd9311, 0x24000)] {
-        let mut code = vec![0xB9u8];
-        code.extend(own.to_le_bytes());
-        if p.image.get(at..at + 5) == Some(&code[..]) {
-            p.image[at + 1..at + 5].copy_from_slice(&(own * 2).to_le_bytes());
-        } else {
-            crate::warn!("native: the plants' room at +{at:#x} is not as expected: it stays");
-        }
+    let card = std::env::var("SOTC_VRAM").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(core().g.caps.video_memory, |m| m << 20);
+    let more = if card > 9 << 30 { 4 } else { 2 };
+    let mov = [0xB9u8].as_slice();
+    let tell = [0xC7u8, 0x85, 0xE0, 0xF8, 0xFF, 0xFF].as_slice();
+    let plants = [(0xd92b9usize, 0x18000u32, mov), (0xd92e5, 0x18000, mov), (0xd9311, 0x24000, mov)];
+    let bundles = [(0xd9261usize, 0x8000u32, mov), (0xd928d, 0x8000, mov), (0xda41a, 0x8000, tell), (0xddfef, 0x8000, tell)];
+    let there = |p: &crate::patch::Patcher, l: &[(usize, u32, &[u8])]| l.iter().all(|(at, own, code)| p.image.get(*at..at + code.len() + 4).is_some_and(|b| b.starts_with(code) && b.ends_with(&own.to_le_bytes())));
+    if !there(p, &plants) || !there(p, &bundles) {
+        crate::warn!("native: the plants' room is not as expected: it stays");
+        ROOM.store(1, Relaxed);
+        return;
+    }
+    ROOM.store(more, Relaxed);
+    for (at, own, code) in plants.iter().chain(bundles.iter().filter(|_| more > 2)) {
+        p.image[at + code.len()..at + code.len() + 4].copy_from_slice(&(own * more).to_le_bytes());
     }
 }
-/// The levels offered. (As many plants as the square of it: the most seen on rides at 1 are 24,000, at 1.7 72,000.)
-pub fn percent(q: sotc_config::settings::Quality) -> u32 {
-    use sotc_config::settings::Quality;
-    match q {
-        Quality::Low => 60,
-        Quality::Ps4 => 100,
-        Quality::High => 130,
-        Quality::Ultra => 170,
-    }
+/// What a setting comes to. (As many plants as the square of it: the most seen on rides at 1 are 24,000, at 1.7 72,000.)
+pub fn percent(r: sotc_config::settings::Reach) -> u32 {
+    r.percent(sotc_config::settings::FOLIAGE)
 }
 /// How much the view magnifies (1 over the tangent of half its angle), as the plants' scene keeps it: which patches are in use, how far each group of
 /// them reaches and where its plants thin out go by it and by nothing else.
@@ -191,6 +201,8 @@ extern "sysv64" fn choose(system: u64, frame: u64) -> u64 {
         // SAFETY: the engine's own object; the first word of its table's context is the hash of the patches it was made for.
         unsafe { wr(rd::<u64>(system + 0x10), 0u32) };
     }
+    // SAFETY: the render settings of the job this function has just been given, which it and the drawing of the shadow maps after it read.
+    unsafe { wr(rd::<u64>(frame + 0x48) + NUMBER_OF_MAPS, MAPS.load(Relaxed)) };
     let r = game(system, frame);
     if !TELL.load(Relaxed) {
         return r;

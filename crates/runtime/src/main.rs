@@ -1490,7 +1490,9 @@ fn main() {
     let runs = paths.logs();
     prune_runs(&runs, paths.logs_kept(), paths.logs_slim_budget());
     // (What prepares keeps one log, apart from the game's, and what only asks whether that was done one beside it.)
-    let run_dir = if cfg.prepare || cfg.looks { paths.preparing() } else { runs.join(utc_stamp()) };
+    // (Two that start in the same second don't write into one folder.)
+    let new = || std::iter::repeat_with(|| runs.join(utc_stamp())).find(|d| !d.exists() || { std::thread::sleep(std::time::Duration::from_millis(150)); false }).unwrap_or_default();
+    let run_dir = if cfg.prepare || cfg.looks { paths.preparing() } else { new() };
     if let Err(e) = std::fs::create_dir_all(&run_dir).and_then(|_| log::init(&run_dir.join(if cfg.looks { "asked.log" } else { "sotc.log" }))) {
         config::user_error(sotc_config::exit::said(exit::FOLDER).unwrap_or_default(), &format!("{}: {e}", run_dir.display()));
         std::process::exit(exit::FOLDER as i32);

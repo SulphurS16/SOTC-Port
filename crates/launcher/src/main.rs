@@ -248,6 +248,7 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
                 // (The game may have changed its settings meanwhile.)
                 Event::Focus(true) => {
                     app.read_again();
+                    app.look_at_program();
                     sys::light_frame(w.raw());
                 }
                 Event::Focus(false) => {

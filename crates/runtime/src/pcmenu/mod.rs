@@ -778,8 +778,8 @@ fn change(m: &Menu, key: &str, setting: &str) {
         "bloom" => vec![format!("r_bloomEnable {}", on as u32)],
         "vignette" => vec![format!("r_vignetteEnable {}", on as u32)],
         // (Both levels' variables: the other as it is.)
-        "detail" => crate::quality::commands(crate::quality::parse(setting), crate::quality::parse(&setting_of(m, "shadows"))),
-        "shadows" => crate::quality::commands(crate::quality::parse(&setting_of(m, "detail")), crate::quality::parse(setting)),
+        "detail" => crate::quality::commands(crate::quality::detail(setting), crate::quality::parse(&setting_of(m, "shadows"))),
+        "shadows" => crate::quality::commands(crate::quality::detail(&setting_of(m, "detail")), crate::quality::parse(setting)),
         _ => Vec::new(),
     };
     for c in con {
@@ -858,8 +858,12 @@ fn live(_: &Menu, id: &str, setting: &str) {
         table::LANGUAGE => crate::regions::live(),
         "field_of_view" => crate::fov::set(setting.parse().unwrap_or(sotc_config::settings::FOV)),
         "camera_distance" => crate::native::camera::set_distance(setting.parse().unwrap_or(100)),
+        "auto_center_camera" => crate::native::camera::set_centers(setting != "off"),
         "hud_size" | "menu_size" | "edge_distance" | "hud_width" | "cutscene_bars" => crate::native::hud::set(id, setting),
-        "foliage" => crate::native::patches::set_reach(crate::native::patches::percent(crate::quality::parse(setting))),
+        "foliage" => {
+            use sotc_config::settings::{FOLIAGE, Quality, Reach};
+            crate::native::patches::set_reach(crate::native::patches::percent(Reach::of(setting, FOLIAGE).unwrap_or(Reach::Step(Quality::Ps4))))
+        }
         "texture_memory" => crate::native::pool::CHOSEN.store(setting.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         "ray_traced_shadows" => crate::native::rays::SHADOWS.store(setting == "on", std::sync::atomic::Ordering::Relaxed),
         "ray_traced_occlusion" => crate::native::rays::OCCLUSION.store(setting == "on", std::sync::atomic::Ordering::Relaxed),

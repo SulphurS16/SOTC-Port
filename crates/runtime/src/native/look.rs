@@ -453,6 +453,12 @@ pub fn control(line: &str) {
         Some("fog") => super::fog::TELL.store(w.next() != Some("0"), Relaxed),
         // water 1|0: the water's height at the camera, frame by frame (`water`).
         Some("water") => super::water::TELL.store(w.next() != Some("0"), Relaxed),
+        // lods 1|0|list|fade 0|1: which level of detail the models are drawn at, when that changes; all of them; the game's own fade from one to the next (`lods`).
+        Some("lods") => match w.next() {
+            Some("list") => super::lods::LIST.store(true, Relaxed),
+            Some("fade") => super::lods::fade(w.next() != Some("0")),
+            n => super::lods::TELL.store(n != Some("0"), Relaxed),
+        },
         // patches 1|0: which patches of grass each frame uses, when that changes (`patches`).
         // foliage PERCENT: how far grass and small plants reach, of the game's own.
         Some("foliage") => super::patches::set_reach(w.next().and_then(|p| p.parse().ok()).unwrap_or(100)),

@@ -61,9 +61,9 @@ How sharp shadows are.	그림자가 얼마나 선명한지 설정합니다.
 Shadow Distance	그림자 거리
 How far away shadows are drawn.	그림자를 표시할 거리를 설정합니다.
 Detail Distance	디테일 거리
-How far away objects keep their detail.	물체의 디테일을 유지할 거리를 설정합니다.
+LOD distance of objects. Higher reduces pop-in but costs FPS.	물체의 LOD 거리입니다. 높일수록 팝인이 줄지만 FPS가 낮아집니다.
 Foliage Distance	초목 거리
-How far away grass and plants are drawn.	풀과 식물이 보이는 거리입니다.
+LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	풀과 식물의 LOD 거리입니다. 높일수록 팝인이 줄지만 FPS가 낮아집니다.
 Ray-Traced Shadows	Ray Tracing 그림자
 More realistic shadows from the sun. Needs a fast graphics card.	햇빛 그림자가 더 사실적으로 보입니다. 고성능 그래픽 카드가 필요합니다.
 Ray-Traced AO	Ray Tracing AO
@@ -122,6 +122,8 @@ Invert Mouse X	마우스 X축 반전
 Moving the mouse right looks left.	마우스를 오른쪽으로 움직이면 왼쪽을 봅니다.
 Invert Mouse Y	마우스 Y축 반전
 Moving the mouse forward looks down.	마우스를 앞으로 움직이면 아래를 봅니다.
+Auto-Center Camera	카메라 자동 중앙 정렬
+Turns the camera back behind you while you move.	이동 중에 카메라를 캐릭터 뒤로 되돌립니다.
 Button Prompts	버튼 아이콘
 The buttons the game shows. Automatic follows what you play with.	게임에 표시할 버튼을 선택합니다. 자동으로 설정하면 사용 중인 입력 장치에 맞춥니다.
 Keyboard & Mouse	키보드와 마우스
@@ -316,6 +318,7 @@ This is {}. The port needs Shadow of the Colossus.	이 게임은 {}입니다. Sh
 {} is untested but should work.	테스트하지 않은 버전({})이지만 작동할 것입니다.
 DLC found. {}	DLC를 찾았습니다. {}
 {} is missing.	{} 파일이 없습니다.
+{} is missing. Unzip the whole download again.	{} 파일이 없습니다. 다운로드한 파일 전체의 압축을 다시 푸십시오.
 {} is missing. Trophies have no pictures without it.	{} 파일이 없습니다. 이대로는 트로피 이미지가 표시되지 않습니다.
 {} is damaged.	{} 파일이 손상되었습니다.
 {} files are missing.	파일 {}개가 없습니다.
@@ -342,13 +345,13 @@ Check Files	파일 검사
 Stop	중지
 Cancel	취소
 Close	닫기
-Checking the game's files, {} %	게임 파일 검사 중 ({}%)
+Checking the game's files, {} %	게임 파일 검사 중 ({} %)
 The game is in the folder of an older version.	게임이 이전 버전의 폴더에 있습니다.
 Move It Here	여기로 이동
 The game can't be moved. {}	게임을 이동할 수 없습니다. {}
 Shaders	Shader
 Not prepared yet, takes a few minutes	준비되지 않음 (몇 분 걸림)
-Preparing shaders, {} %	Shader 준비 중 ({}%)
+Preparing shaders, {} %	Shader 준비 중 ({} %)
 Ready	준비 완료
 Ready, except for some shaders	일부 Shader는 준비할 수 없음
 Prepare Shaders	Shader 준비
@@ -375,7 +378,7 @@ All keys and buttons are back to default.	모든 키와 버튼을 기본값으�
 Download	다운로드
 License	라이선스
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	DLSS를 쓰려면 NVIDIA 파일이 필요합니다. NVIDIA 라이선스에 동의하고 다운로드하시겠습니까?
-Downloading DLSS, {} %	DLSS 다운로드 중 ({}%)
+Downloading DLSS, {} %	DLSS 다운로드 중 ({} %)
 DLSS is ready.	DLSS를 사용할 수 있습니다.
 {} couldn't start. Try it again at the next start?	{} 기능을 시작하지 못했습니다. 다음에 게임을 시작할 때 다시 시도할까요?
 DLSS couldn't start. Choose it again to try it once more.	DLSS를 시작하지 못했습니다. 다시 선택하면 한 번 더 시도합니다.
@@ -389,7 +392,7 @@ The port is removed. Delete the rest by hand. {}	PC 버전을 제거했습니다
 There are no logs yet.	아직 로그가 없습니다.
 The launcher can't open its window. Unzip the whole download again.	런처 창을 열 수 없습니다. 다운로드한 파일 전체의 압축을 다시 푸십시오.
 Version {} is out.	{} 버전이 나왔습니다.
-Downloading version {}, {} %	{} 버전 다운로드 중 ({}%)
+Downloading version {}, {} %	{} 버전 다운로드 중 ({} %)
 Installing...	설치 중...
 Version {} is installed.	{} 버전을 설치했습니다.
 The download stopped. {}	다운로드가 중단되었습니다. {}

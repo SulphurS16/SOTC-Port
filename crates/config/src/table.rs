@@ -70,8 +70,8 @@ pub const DEFS: &[Def] = &[
     row("texture_filtering", "Texture Filtering", "Keeps textures sharp at an angle."),
     row("shadow_maps", "Shadow Quality", "How sharp shadows are."),
     row("shadows", "Shadow Distance", "How far away shadows are drawn."),
-    row("detail", "Detail Distance", "How far away objects keep their detail."),
-    row("foliage", "Foliage Distance", "How far away grass and plants are drawn."),
+    row("detail", "Detail Distance", "LOD distance of objects. Higher reduces pop-in but costs FPS."),
+    row("foliage", "Foliage Distance", "LOD distance of grass and plants. Higher reduces pop-in but costs FPS."),
     switch("ray_traced_shadows", "Ray-Traced Shadows", "More realistic shadows from the sun. Needs a fast graphics card."),
     switch("ray_traced_occlusion", "Ray-Traced AO", "More realistic shading in corners. Needs a fast graphics card."),
     row("field_of_view", "Field of View", "How much you see at once."),
@@ -103,6 +103,7 @@ pub const DEFS: &[Def] = &[
     input(row("mouse_sensitivity_y", "Vertical Sensitivity", "How fast the mouse looks up and down.")),
     input(switch("mouse_invert_x", "Invert Mouse X", "Moving the mouse right looks left.")),
     input(switch("mouse_invert_y", "Invert Mouse Y", "Moving the mouse forward looks down.")),
+    switch("auto_center_camera", "Auto-Center Camera", "Turns the camera back behind you while you move."),
     row("button_prompts", "Button Prompts", "The buttons the game shows. Automatic follows what you play with."),
     input(row("vibration", "Vibration", "How strongly the controller vibrates.")),
     input(row("stick_dead_zone", "Stick Dead Zone", "How far a stick has to move before the game reacts.")),
@@ -131,7 +132,7 @@ pub const PAGES: [Page; 6] = [
     Page { name: "Effects", help: "Sharpening, blur, glow and other effects.", keys: &["sharpening", "motion_blur", "depth_of_field", "bloom", "vignette", "film_grain"] },
     Page { name: "Audio", help: "Volume and speakers.", keys: &["volume", "audio_device", "audio_channels", "mute_unfocused"] },
     Page { name: "Interface", help: "HUD, menus and overlay.", keys: &["hud_size", "hud_width", "edge_distance", "menu_size", "cutscene_bars", "perf_overlay", "intro_logos", "pause_unfocused"] },
-    Page { name: "Controls", help: "Mouse and button prompts.", keys: &["mouse_sensitivity_x", "mouse_sensitivity_y", "mouse_invert_x", "mouse_invert_y", "button_prompts", "vibration", "stick_dead_zone"] },
+    Page { name: "Controls", help: "Mouse and button prompts.", keys: &["mouse_sensitivity_x", "mouse_sensitivity_y", "mouse_invert_x", "mouse_invert_y", "auto_center_camera", "button_prompts", "vibration", "stick_dead_zone"] },
 ];
 /// The page of that name.
 pub fn page(name: &str) -> Option<&'static Page> {
@@ -259,8 +260,8 @@ fn size_name((w, h): (u32, u32)) -> String {
         _ => format!("{w} x {h}"),
     }
 }
-/// What the four steps of these come to, of what the PS4 has (`presets::NAMES`; the runtime's `quality` and `native::patches`).
-const REACHES: [(&str, [u32; 4]); 3] = [("detail", [67, 100, 133, 200]), ("shadows", [60, 100, 160, 240]), ("foliage", [60, 100, 130, 170])];
+/// What the four steps of these come to, of what the PS4 has (`presets::NAMES`; the runtime's `quality` and `native::patches`), and what there is beyond them.
+const REACHES: [(&str, ([u32; 4], &[u32])); 3] = [("detail", crate::settings::DETAIL), ("shadows", ([60, 100, 160, 240], &[])), ("foliage", crate::settings::FOLIAGE)];
 
 /// What a setting can be set to here, and how each value reads; `now`, what it is, among them.
 pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
@@ -310,8 +311,8 @@ pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
         // (The player's own mix is no step to go to: it is named where the settings are one.)
         PRESET => list(&presets::NAMES).into_iter().chain((now == CUSTOM).then(|| s(CUSTOM, "Custom"))).collect(),
         k if REACHES.iter().any(|r| r.0 == k) => {
-            let steps = REACHES.iter().find(|r| r.0 == k).map_or([100; 4], |r| r.1);
-            presets::NAMES.iter().zip(steps).map(|(n, p)| (n.0.to_string(), reads(p))).collect()
+            let (steps, beyond) = REACHES.iter().find(|r| r.0 == k).map_or(([100; 4], &[][..]), |r| r.1);
+            presets::NAMES.iter().zip(steps).map(|(n, p)| (n.0.to_string(), reads(p))).chain(beyond.iter().map(|&p| (p.to_string(), reads(p)))).collect()
         }
         "shadow_maps" => list(&[("1024", "Original (PS4)"), ("2048", "High"), ("4096", "Max")]),
         "texture_filtering" => list(&[("game", "Original (PS4)"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),

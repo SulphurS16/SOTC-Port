@@ -170,6 +170,37 @@ impl Quality {
     }
 }
 
+/// How far models keep their detail and plants grow: one of the presets' four steps, or beyond the last of them, in percent of the game's own (no preset goes there, 2026-12-31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Step(Quality),
+    Beyond(u32),
+}
+
+/// What the four steps of Detail Distance and Foliage Distance come to, in percent of the game's own, and what there is beyond them.
+pub const DETAIL: ([u32; 4], &[u32]) = ([67, 100, 133, 200], &[300, 400, 600, 800]);
+pub const FOLIAGE: ([u32; 4], &[u32]) = ([60, 100, 130, 170], &[230, 300, 400]);
+
+impl Reach {
+    /// By its name in the settings.
+    pub fn of(v: &str, (_, beyond): ([u32; 4], &[u32])) -> Option<Reach> {
+        let v = v.trim_end_matches('%').trim();
+        Quality::ALL.iter().find(|q| q.key() == v).map(|&q| Reach::Step(q)).or_else(|| v.parse().ok().filter(|n| beyond.contains(n)).map(Reach::Beyond))
+    }
+    pub fn key(self) -> String {
+        match self {
+            Reach::Step(q) => q.key().to_string(),
+            Reach::Beyond(n) => n.to_string(),
+        }
+    }
+    pub fn percent(self, (steps, _): ([u32; 4], &[u32])) -> u32 {
+        match self {
+            Reach::Step(q) => steps[Quality::ALL.iter().position(|&x| x == q).unwrap_or(1)],
+            Reach::Beyond(n) => n,
+        }
+    }
+}
+
 /// How wide the HUD spreads on screens wider than 16:9.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudWidth {
@@ -476,6 +507,8 @@ pub struct Settings {
     pub field_of_view: u32,
     /// How far the camera stands off who it follows, percent of the game's (CAMERA_DISTANCE).
     pub camera_distance: u32,
+    /// The camera goes back behind who it follows by itself, as the game has it.
+    pub auto_center_camera: bool,
     /// The HUD's and the menus' size, percent of the game's (UI_SIZE).
     pub hud_size: u32,
     pub menu_size: u32,
@@ -495,7 +528,7 @@ pub struct Settings {
     /// Video memory the game's textures may take, MiB (0: by the card, TEXTURE_MEMORY).
     pub texture_memory: u32,
     /// Level of detail: how far finer models and textures reach.
-    pub detail: Quality,
+    pub detail: Reach,
     /// Sun shadows: how far they reach.
     pub shadows: Quality,
     /// Points a side of each of the sun's shadow maps (SHADOW_MAPS; the game's: 1024). From the next start.
@@ -504,7 +537,7 @@ pub struct Settings {
     pub ray_traced_shadows: bool,
     pub ray_traced_occlusion: bool,
     /// How far grass and small plants grow in view.
-    pub foliage: Quality,
+    pub foliage: Reach,
     /// Hidden trophies' names and details shown before they are unlocked.
     pub hidden_trophies: bool,
     /// The logos at the start skipped (the title's `+skipSplash=1`).
@@ -553,6 +586,7 @@ impl Default for Settings {
             aspect: Aspect::Display,
             field_of_view: FOV,
             camera_distance: 100,
+            auto_center_camera: true,
             hud_size: 100,
             menu_size: 100,
             edge_distance: 0,
@@ -567,12 +601,12 @@ impl Default for Settings {
             upscaling_quality: UpscalingQuality::Quality,
             texture_filtering: 0,
             texture_memory: 0,
-            detail: Quality::Ps4,
+            detail: Reach::Step(Quality::Ps4),
             shadows: Quality::Ps4,
             shadow_maps: 1024,
             ray_traced_shadows: false,
             ray_traced_occlusion: false,
-            foliage: Quality::Ps4,
+            foliage: Reach::Step(Quality::Ps4),
             hidden_trophies: false,
             skip_logos: false,
             save_backups: crate::saves::KEEP,
@@ -643,6 +677,8 @@ aspect_ratio = display
 field_of_view = 68
 # Percent of the game's own, 70 to 200
 camera_distance = 100
+# The camera turns back behind you while you move, on or off
+auto_center_camera = on
 # Percent of the game's own, 50 to 150
 hud_size = 100
 menu_size = 100
@@ -666,15 +702,16 @@ upscaling_quality = quality
 texture_filtering = game
 # auto, or megabytes from 384 to 5120
 texture_memory = auto
-# low, ps4, high or ultra
+# low, ps4, high or ultra, or in percent of the game's own 300, 400, 600 or 800
 detail = ps4
+# low, ps4, high or ultra
 shadows = ps4
 # How sharp the sun's shadows are, 1024, 2048 or 4096
 shadow_maps = 1024
 # Exact shadows of the sun and shading where things meet, by rays, on or off, needs a card with ray tracing
 ray_traced_shadows = off
 ray_traced_occlusion = off
-# low, ps4, high or ultra
+# low, ps4, high or ultra, or in percent of the game's own 230, 300 or 400
 foliage = ps4
 # The names of hidden trophies, hide or show
 hidden_trophies = hide
@@ -911,7 +948,7 @@ impl Settings {
                     Some(&w) => s.hud_width = w,
                     None => errs.push(bad("16:9, 21:9 or full")),
                 },
-                "motion_blur" | "film_grain" | "depth_of_field" | "bloom" | "vignette" | "ray_traced_shadows" | "ray_traced_occlusion" => match lv.as_str() {
+                "motion_blur" | "film_grain" | "depth_of_field" | "bloom" | "vignette" | "ray_traced_shadows" | "ray_traced_occlusion" | "auto_center_camera" => match lv.as_str() {
                     "on" | "off" => {
                         let on = lv == "on";
                         match k.as_str() {
@@ -921,6 +958,7 @@ impl Settings {
                             "vignette" => s.vignette = on,
                             "ray_traced_shadows" => s.ray_traced_shadows = on,
                             "ray_traced_occlusion" => s.ray_traced_occlusion = on,
+                            "auto_center_camera" => s.auto_center_camera = on,
                             _ => s.bloom = on,
                         }
                     }
@@ -958,11 +996,17 @@ impl Settings {
                     Some(n) => s.shadow_maps = n,
                     None => errs.push(bad("1024, 2048 or 4096")),
                 },
-                "detail" | "shadows" | "foliage" => match Quality::ALL.iter().find(|q| q.key() == lv) {
-                    Some(&q) if k == "detail" => s.detail = q,
-                    Some(&q) if k == "foliage" => s.foliage = q,
+                "shadows" => match Quality::ALL.iter().find(|q| q.key() == lv) {
                     Some(&q) => s.shadows = q,
                     None => errs.push(bad("low, ps4, high or ultra")),
+                },
+                "detail" => match Reach::of(&lv, DETAIL) {
+                    Some(r) => s.detail = r,
+                    None => errs.push(bad("low, ps4, high or ultra, or 300, 400, 600 or 800")),
+                },
+                "foliage" => match Reach::of(&lv, FOLIAGE) {
+                    Some(r) => s.foliage = r,
+                    None => errs.push(bad("low, ps4, high or ultra, or 230, 300 or 400")),
                 },
                 "texture_memory" => match lv.as_str() {
                     "auto" | "0" => s.texture_memory = 0,
@@ -1065,14 +1109,15 @@ impl Settings {
         f.set("ray_traced_shadows", on_off(self.ray_traced_shadows));
         f.set("ray_traced_occlusion", on_off(self.ray_traced_occlusion));
         f.set("vignette", on_off(self.vignette));
+        f.set("auto_center_camera", on_off(self.auto_center_camera));
         f.set("upscaling", self.upscaling.key());
         f.set("upscaling_quality", self.upscaling_quality.key());
         f.set("texture_filtering", &if self.texture_filtering == 0 { "game".to_string() } else { format!("{}x", self.texture_filtering) });
         f.set("texture_memory", &if self.texture_memory == 0 { "auto".to_string() } else { self.texture_memory.to_string() });
-        f.set("detail", self.detail.key());
+        f.set("detail", &self.detail.key());
         f.set("shadows", self.shadows.key());
         f.set("shadow_maps", &self.shadow_maps.to_string());
-        f.set("foliage", self.foliage.key());
+        f.set("foliage", &self.foliage.key());
         f.set("hidden_trophies", if self.hidden_trophies { "show" } else { "hide" });
         f.set("intro_logos", if self.skip_logos { "skip" } else { "show" });
         f.set("save_backups", &if self.save_backups == 0 { "none".to_string() } else { self.save_backups.to_string() });
@@ -1236,6 +1281,7 @@ mod tests {
             aspect: Aspect::R21x9,
             field_of_view: 95,
             camera_distance: 130,
+            auto_center_camera: false,
             hud_size: 80,
             menu_size: 110,
             edge_distance: 5,
@@ -1249,12 +1295,12 @@ mod tests {
             perf_overlay: Overlay::Fps,
             in_between_frames: Between::Always(2),
             language: languages::of("ja"),
-            detail: Quality::Ultra,
+            detail: Reach::Beyond(400),
             shadows: Quality::Low,
             shadow_maps: 2048,
             ray_traced_shadows: true,
             ray_traced_occlusion: true,
-            foliage: Quality::High,
+            foliage: Reach::Step(Quality::High),
             texture_memory: 2048,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             hidden_trophies: true,
