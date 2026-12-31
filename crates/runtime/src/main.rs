@@ -1278,6 +1278,20 @@ pub fn shutting_down() -> bool {
     SHUTTING_DOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Something faulted while the program ends (a graphics driver on its way out: Intel's did on a player's PC, 2026-12-30): nobody's crash any more. What is the player's is written first.
+pub fn ends_anyway() -> ! {
+    hle::libs::savedata::wait_writes(Duration::from_secs(3));
+    if let Some(p) = config::try_paths().filter(|_| !native::prepare::ON.load(std::sync::atomic::Ordering::Relaxed)) {
+        let _ = std::fs::remove_file(p.running_marker());
+    }
+    crate::log::try_flush();
+    loop {
+        // SAFETY: this program.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0) };
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 pub fn shutdown(code: i32) -> ! {
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     // (A graphics driver that never comes back from a call doesn't keep the program: `native::still_there`.)

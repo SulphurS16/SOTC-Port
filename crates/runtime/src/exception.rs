@@ -1088,11 +1088,13 @@ pub unsafe extern "system" fn caught(record: *mut windows_sys::Win32::System::Di
     }
 }
 
-/// Tests (`fault library|hook|thread|driver`; the last: `native::DEAF`): a fault in a library of the system's (found by name: what the port links is part of the port), called from a function of the console's system, from one
+/// Tests (`fault library|hook|thread|driver|end`; the last: `native::DEAF`): a fault in a library of the system's (found by name: what the port links is part of the port), called from a function of the console's system, from one
 /// that stands in for the game's own, from a thread of the port's.
 static FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub const FROM_SYSTEM: u8 = 1;
 pub const FROM_HOOK: u8 = 2;
+/// As the program ends.
+pub const FROM_END: u8 = 4;
 pub fn fault(from: &str) -> Result<(), String> {
     match from {
         "library" => FAULT.store(FROM_SYSTEM, Ordering::SeqCst),
@@ -1102,8 +1104,9 @@ pub fn fault(from: &str) -> Result<(), String> {
             fault_if(3)
         })),
         "driver" => crate::native::DEAF.store(true, Ordering::SeqCst),
+        "end" => FAULT.store(FROM_END, Ordering::SeqCst),
         "panic" => drop(std::thread::Builder::new().name("faulting".into()).spawn(|| panic!("a panic, as asked"))),
-        _ => return Err("fault library|hook|thread|driver|panic".into()),
+        _ => return Err("fault library|hook|thread|driver|panic|end".into()),
     }
     Ok(())
 }
@@ -1260,6 +1263,10 @@ unsafe fn report(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         }
         REPORTER.store(me, Ordering::SeqCst);
+        if crate::shutting_down() {
+            crate::log::write(crate::log::Level::Warn, format_args!("a fault while the program ends ({code:#010x} at {}, {}): it ends all the same", module_of(rip), crate::log::thread_name()));
+            crate::ends_anyway();
+        }
         if break_stats_enabled() {
             dump_break_stats();
         }

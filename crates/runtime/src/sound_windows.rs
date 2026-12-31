@@ -110,6 +110,16 @@ pub struct Opened {
     pub device: (usize, u32, u32),
 }
 
+/// As many channels as are heard: those of the device, but no more than there are speakers.
+fn automatic(has: usize, speakers: u32) -> usize {
+    let (back, side) = (speakers & 0x30 != 0, speakers & 0x600 != 0);
+    match has {
+        8.. if speakers == 0 || back && side => 8,
+        6.. if speakers == 0 || back || side => 6,
+        _ => 2,
+    }
+}
+
 /// `SOTC_SOUND_LOSES=<seconds>[,stuck]`, a test: a device that is gone after so long, or (`stuck`) takes nothing any more for five seconds.
 fn loses() -> Option<(Duration, bool)> {
     let v = std::env::var("SOTC_SOUND_LOSES").ok()?;
@@ -160,11 +170,10 @@ unsafe fn run(want: Option<&str>, channels: Option<usize>, rate: u32, mix: Mix, 
         let own = client.GetMixFormat()?;
         let (has, its_rate) = ((*own).nChannels as usize, (*own).nSamplesPerSec);
         CoTaskMemFree(Some(own as *const _));
-        let n = channels.unwrap_or(match has {
-            8.. => 8,
-            6..=7 => 6,
-            _ => 2,
-        });
+        // (The speakers that are there by Windows' own set-up, a bit for each; 0: nobody told it. A screen or a receiver can take eight channels where only two speakers stand, and what comes from the
+        // middle and the sides was never heard there.)
+        let there_are = device.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&PKEY_AudioEndpoint_PhysicalSpeakers)).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(0);
+        let n = channels.unwrap_or_else(|| automatic(has, there_are));
         // Front left and right; with the centre, the deep one and the sides; with the back as well.
         let mask = match n {
             8 => 0x63F,
@@ -250,6 +259,15 @@ unsafe fn run(want: Option<&str>, channels: Option<usize>, rate: u32, mix: Mix, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_more_channels_than_speakers() {
+        // (Nothing known: as many as the device has.)
+        assert_eq!([1, 2, 6, 8].map(|n| automatic(n, 0)), [2, 2, 6, 8]);
+        // All of 7.1; 5.1 with its pair at the sides or at the back; two speakers behind a device that takes eight.
+        assert_eq!([0x63F, 0x60F, 0x3F, 0x3].map(|s| automatic(8, s)), [8, 6, 6, 2]);
+        assert_eq!(automatic(2, 0x63F), 2);
+    }
 
     #[test]
     fn the_device_asked_for_or_the_systems_own() {

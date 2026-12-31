@@ -981,8 +981,8 @@ impl Gpu {
         }
         let mut out = CACHES_MAGIC.to_vec();
         for &c in &self.caches {
-            // SAFETY: the device's own cache.
-            let d = unsafe { self.dev.get_pipeline_cache_data(c) }.unwrap_or_default();
+            // SAFETY: the device's own cache. (Intel's driver faulted here on a player's PC as programs were still being compiled into it, 2026-12-30: then it isn't kept.)
+            let d = crate::guard::call(|| unsafe { self.dev.get_pipeline_cache_data(c) }).and_then(|r| r.ok()).unwrap_or_default();
             out.extend_from_slice(&(d.len() as u64).to_le_bytes());
             out.extend_from_slice(&d);
         }

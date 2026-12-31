@@ -609,8 +609,13 @@ pub fn not_compiling() {
 pub fn stop() {
     watching::finish();
     if let Some(c) = CORE.get() {
-        // (What is still being compiled is no sign of a crash.)
+        // (What is still being compiled is no sign of a crash. It is waited for: a driver whose caches are asked for meanwhile faulted, `cache_data`.)
         c.g.ended();
+        let t = std::time::Instant::now();
+        if !c.programs.end(std::time::Duration::from_secs(3)) {
+            crate::info!("native: something is still being compiled after {} ms: the program ends without it", t.elapsed().as_millis());
+        }
+        crate::exception::fault_if(crate::exception::FROM_END);
         let [found, compiled, us_found, us_compiled] = c.g.pipelines_made();
         crate::info!("native: graphics pipelines and parts made: {found} found in a cache ({} ms), {compiled} compiled ({} ms)", us_found / 1000, us_compiled / 1000);
         if gnm::kinds::on() {

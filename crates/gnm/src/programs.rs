@@ -545,7 +545,9 @@ fn told<T>(what: impl FnOnce() -> String, f: impl FnOnce() -> T) -> T {
     }
     r
 }
-/// Nobody plays (`--prepare`): the helpers may have the whole processor. (Before the first of them starts.)
+/// The program ends (`Programs::end`).
+static ENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Nobody plays (`--prepare`): the helpers may have more of the processor. (Before the first of them starts.)
 pub static NOBODY_PLAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The second time through what play is known to need (`Programs::through`): made from what is kept, and let go.
 static AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -766,9 +768,25 @@ impl Programs {
             .collect()
     }
 
+    /// The program ends: the helpers begin nothing more. Waits until what is being compiled is made, at most so long; false: something still is.
+    pub fn end(&self, most: std::time::Duration) -> bool {
+        ENDS.store(true, Relaxed);
+        let t = std::time::Instant::now();
+        while gpu::guard::ACTIVE.load(Relaxed) > 0 {
+            if t.elapsed() > most {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
+    }
+
     fn helper(&self) {
         let mut raised = false;
         loop {
+            while ENDS.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
             // (At an ordinary priority while something waits for a pipeline: `URGENT`.)
             let urgent = URGENT.load(Relaxed) > 0;
             if urgent != raised {
