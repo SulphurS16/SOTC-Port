@@ -1650,7 +1650,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         exit_block: None,
         exec_written: code.iter().any(may_write_exec),
         wave_sync: false,
-        mem: memory::Memory::default(),
+        mem: memory::Memory::of(program),
         img: images::Images::default(),
         shapes: shapes::Shapes::of(code, plan, variant, Some(spec.stage)),
         moves: None,
@@ -1883,6 +1883,7 @@ fn heat_others() -> bool {
 }
 
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+    tr.mem.pc = ins.pc;
     for (i, &(pc, reg)) in tr.variant.probes.iter().enumerate() {
         if pc == ins.pc {
             memory::probe(tr, i as u32, reg)?;

@@ -220,15 +220,15 @@ impl Gpu {
         }
     }
 
-    /// Addresses with nothing behind them, which programs may read (zeros) and write (lost) without harm. None: the device
-    /// can't promise that.
+    /// Addresses with nothing behind them, which programs may read (zeros) and write without harm. None: the device can't promise that.
     pub fn nothing(&'static self, size: u64) -> Option<Buffer> {
         if !self.sparse {
             return None;
         }
-        let info = self.buffer_info().size(size).usage(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let info = self.buffer_info().size(size).usage(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER).flags(self.empty_parts());
         // SAFETY: plain object creation; the device reads memory that isn't there as zeros (checked when it was opened).
         let raw = unsafe { self.dev.create_buffer(&info, None) }.ok()?;
+        self.zeros_behind(raw);
         Some(self.made(raw, Memory::NONE, size, "nothing"))
     }
 

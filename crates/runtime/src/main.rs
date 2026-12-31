@@ -17,6 +17,8 @@ mod achievements;
 mod quality;
 mod ask;
 mod audio;
+#[cfg(windows)]
+mod sound_windows;
 mod config;
 mod controllers;
 mod cores;
@@ -1144,6 +1146,8 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
 
 /// The graphics card stopped working for the game (`Gpu::when_lost`): the player is told, and the program ends. (Nothing that waits for the card goes on.)
 pub fn card_lost() {
+    // (Before anything else: what is being compiled right now had no part in it, and would be left out for good after a second time. 0.1.0 did that to players with an RX 9070.)
+    native::not_compiling();
     window::restore_display();
     config::user_error(sotc_config::exit::said(exit::CARD_LOST).unwrap_or_default(), "");
     fatal_exit(exit::CARD_LOST, "the graphics card stopped working for the game");

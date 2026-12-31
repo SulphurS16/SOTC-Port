@@ -1,12 +1,14 @@
 //! Host audio output for the title's AudioOut ports.
 //!
 //! Each port queues its blocks as 7.1 frames (FL FR FC LFE BL BR SL SR, port
-//! volume applied); the sound device's callback (SDL's, on every system) mixes
-//! the ports into the device's layout: 7.1, 5.1 or stereo, 48 kHz float. An
-//! output call blocks while its port has `CAP` frames queued, so the title's
-//! mixer is paced by the audio device, as it is by the hardware. (The way to
-//! the device: from another port, its `audio.rs`, 5995939; the
-//! fades, the limiter and the levels are this port's.)
+//! volume applied); whoever feeds the sound device (`sound_windows`, SDL on
+//! other systems) mixes the ports into the device's layout: 7.1, 5.1 or
+//! stereo, 48 kHz float. An output call blocks while its port has `CAP` frames
+//! queued, so the title's mixer is paced by the audio device, as it is by the
+//! hardware, but never for longer than `PATIENCE`: a device that takes nothing
+//! any more doesn't stop the game. (The way to the device: from the owner's
+//! another port, its `audio.rs`, 5995939, since 2026-12-31 on Windows from
+//! Another port's; the fades, the limiter and the levels are this port's.)
 //!
 //! Settings, at once: `audio_device` (the system's own choice, followed when
 //! it changes, or a device by name), `audio_channels`, `volume` (0-100: gain
@@ -15,7 +17,7 @@
 //!
 //! Without a device (none present, or SOTC_AUDIO=0) the caller paces output in
 //! real time and the audio is discarded; the device's thread looks again every
-//! two seconds. SOTC_AUDIO=silent: everything as usual, but what reaches the
+//! two seconds. SOTC_SOUND=sdl: SDL's way on Windows too. SOTC_AUDIO=silent: everything as usual, but what reaches the
 //! device is silence (test runs on a PC somebody uses).
 //! SOTC_AUDIO_DUMP=<dir>: each port's stream is also written in stereo to
 //! `<dir>/port<N>.f32` (interleaved little-endian float32, 48 kHz).
@@ -33,8 +35,10 @@ pub const RATE: u32 = 48000;
 const QUEUED: usize = 960;
 const MOST_QUEUED: usize = 2048;
 static CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(QUEUED);
-/// Samples the device takes at a time: 10 ms.
+/// Samples the device takes at a time: 10 ms (SDL's way).
 const TOGETHER: u32 = 480;
+/// How long an output call waits for the device to take something.
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct Port {
     /// Frames in 7.1; its own sound has more than two channels.
@@ -55,6 +59,8 @@ struct Mixer {
     ports: Vec<Option<Port>>,
     /// The device thread is playing.
     playing: bool,
+    /// The device takes nothing any more: the clock goes on instead, until it asks again.
+    stalled: bool,
     started: bool,
     /// The volume as it is heard, on its way to what it is set to.
     gain: f32,
@@ -66,7 +72,7 @@ struct Mixer {
     level_frames: u64,
 }
 
-static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, started: false, gain: 0.0, limit_env: 0.0, levels: [0.0; 8], level_frames: 0 });
+static MIXER: Mutex<Mixer> = Mutex::new(Mixer { ports: Vec::new(), playing: false, stalled: false, started: false, gain: 0.0, limit_env: 0.0, levels: [0.0; 8], level_frames: 0 });
 /// What the PC menu set, over settings.txt's: the device (None: settings.txt's),
 /// the channels, the volume; and counts the changes.
 static LIVE: Mutex<(Option<String>, Option<AudioChannels>)> = Mutex::new((None, None));
@@ -124,7 +130,7 @@ pub fn open_port(idx: usize) {
     m.ports[idx] = Some(Port { fifo: VecDeque::new(), wide: false, started: false, dry: false, volume: [1.0; 8], dump, dump_left: usize::MAX });
     if !m.started && enabled() {
         m.started = true;
-        std::thread::Builder::new().name("audio-out".into()).spawn(device_thread).ok();
+        std::thread::Builder::new().name("sound".into()).spawn(keep_playing).ok();
     }
 }
 
@@ -233,10 +239,11 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
             }
         }
     }
-    if !m.playing {
+    if !m.playing || m.stalled {
         return false;
     }
     // Paced by the device: wait while this port has enough queued.
+    let since = std::time::Instant::now();
     loop {
         let queued = match m.ports.get(idx) {
             Some(Some(p)) => p.fifo.len(),
@@ -245,7 +252,12 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
         if queued < CAP.load(Relaxed) || !m.playing {
             break;
         }
-        CV.wait_for(&mut m, std::time::Duration::from_millis(100));
+        if since.elapsed() >= PATIENCE {
+            crate::warn!("audio: the device takes nothing any more: the game goes on without sound until it does");
+            m.stalled = true;
+            return false;
+        }
+        CV.wait_for(&mut m, std::time::Duration::from_millis(50));
     }
     if let Some(Some(p)) = m.ports.get_mut(idx) {
         p.fifo.extend(block);
@@ -257,6 +269,9 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
 fn mix(out: &mut [f32], ch: usize) {
     out.fill(0.0);
     let mut m = MIXER.lock();
+    if std::mem::replace(&mut m.stalled, false) {
+        crate::info!("audio: the device takes sound again");
+    }
     let mut short = 0usize;
     for p in m.ports.iter_mut().flatten() {
         let want = out.len() / ch;
@@ -374,83 +389,177 @@ fn silent() -> bool {
     *ON.get_or_init(|| std::env::var("SOTC_AUDIO").is_ok_and(|v| v == "silent"))
 }
 
-/// Looks after the device: opens it, again when the settings ask for another
-/// one or it is gone, and until one works.
-fn device_thread() {
-    crate::log::set_thread_name("audio-out");
+/// Whose turn it is to play: a thread that isn't any more ends without touching anything (`keep_playing`).
+static TURN: AtomicU32 = AtomicU32::new(0);
+/// When the thread that plays began to let its device go; None: it plays, or looks for one.
+static LEAVING: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Sees to it that there is a thread that plays. One that doesn't come back from letting a device go (a driver that hangs) is left alone after a while, and another one takes over.
+fn keep_playing() {
+    crate::log::set_thread_name("sound");
     crate::cores::away();
-    let mut failures = 0u32;
     loop {
-        let r = play();
-        MIXER.lock().playing = false;
-        CV.notify_all();
-        match r {
-            Ok(()) => failures = 0,
-            Err(e) => {
-                if failures == 0 {
-                    crate::warn!("audio: host output unavailable or lost ({e}); audio is paced in real time without sound until a device works");
-                }
-                failures += 1;
-                std::thread::sleep(std::time::Duration::from_secs(2));
+        let turn = TURN.fetch_add(1, Relaxed) + 1;
+        *LEAVING.lock() = None;
+        let Ok(t) = std::thread::Builder::new().name("audio-out".into()).spawn(move || device_thread(turn)) else {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        };
+        while !t.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if LEAVING.lock().is_some_and(|t| t.elapsed().as_secs() >= 5) {
+                crate::warn!("audio: a device isn't let go: another thread plays from now on");
+                break;
             }
         }
     }
 }
 
+/// From now on nobody waits for the device: before it is let go, which can take long where it is gone already.
+fn leaves(turn: u32) {
+    if TURN.load(Relaxed) == turn {
+        MIXER.lock().playing = false;
+        CV.notify_all();
+        *LEAVING.lock() = Some(std::time::Instant::now());
+    }
+}
+
+/// Looks after the device: opens it, again when the settings ask for another
+/// one or it is gone, and until one works.
+fn device_thread(turn: u32) {
+    crate::log::set_thread_name("audio-out");
+    crate::cores::away();
+    let mut failures = 0u32;
+    while TURN.load(Relaxed) == turn {
+        let begun = std::time::Instant::now();
+        let r = play(turn);
+        if TURN.load(Relaxed) != turn {
+            return;
+        }
+        leaves(turn);
+        *LEAVING.lock() = None;
+        match r {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                // (One that played and is gone: at once on what is there now.)
+                if begun.elapsed().as_secs() >= 5 {
+                    failures = 0;
+                }
+                if failures == 0 {
+                    crate::warn!("audio: host output unavailable or lost ({e}); audio is paced in real time without sound until a device works");
+                }
+                failures += 1;
+                std::thread::sleep(std::time::Duration::from_millis(if failures == 1 { 300 } else { 2000 }));
+            }
+        }
+    }
+}
+
+/// Windows' own way is taken (`sound_windows`), not SDL's.
+#[cfg(windows)]
+fn direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_SOUND").map_or(true, |v| v != "sdl"))
+}
+
 /// Names of the devices that can play (for the PC menu's choice).
 pub fn device_names() -> Vec<String> {
+    #[cfg(windows)]
+    if direct() {
+        return crate::sound_windows::look().map(|t| t.all.into_iter().map(|d| d.0).collect()).unwrap_or_default();
+    }
     crate::sdl().map(|s| s.sound_devices().into_iter().map(|d| d.name).collect()).unwrap_or_default()
 }
 
-/// Plays on the wanted device until another one is wanted, or the devices
-/// change (Ok), or it fails (Err).
-fn play() -> Result<(), String> {
-    let sdl = crate::sdl()?;
-    let changes = CHANGES.load(Relaxed);
-    let (name, channels) = wanted();
-    let devices = sdl.sound_devices();
+/// Which devices there are, once a run.
+fn listed(names: &mut dyn Iterator<Item = String>) {
     static LISTED: AtomicBool = AtomicBool::new(false);
     if !LISTED.swap(true, Relaxed) {
-        crate::info!("audio: devices {}", devices.iter().map(|d| format!("'{}'", d.name)).collect::<Vec<_>>().join(", "));
+        crate::info!("audio: devices {}", names.map(|d| format!("'{d}'")).collect::<Vec<_>>().join(", "));
     }
+}
+
+/// It plays: what, for the log, and the game's sound goes there from now on.
+fn plays(name: &str, channels: usize, asked: AudioChannels, device: (usize, u32, u32)) {
+    crate::info!(
+        "audio: '{name}', {} (the device has {} channels; audio_channels {}), {} Hz, {} samples at a time{}",
+        match channels {
+            8 => "7.1",
+            6 => "5.1",
+            _ => "stereo",
+        },
+        device.0,
+        asked.key(),
+        device.1,
+        device.2,
+        if silent() { "; silent" } else { "" }
+    );
+    let mut m = MIXER.lock();
+    (m.playing, m.stalled) = (true, false);
+    drop(m);
+    CV.notify_all();
+}
+
+/// Plays on the wanted device until another one is wanted, or the one to play
+/// on is another one now (Ok), or it fails (Err).
+fn play(turn: u32) -> Result<(), String> {
+    let changes = CHANGES.load(Relaxed);
+    let (name, channels) = wanted();
     let want = name.to_ascii_lowercase();
     let own = want.is_empty() || want == "auto";
-    let chosen = devices.iter().find(|d| d.name.to_ascii_lowercase() == want).or_else(|| devices.iter().find(|d| d.name.to_ascii_lowercase().contains(&want))).filter(|_| !own);
-    if chosen.is_none() && !own {
-        crate::warn!("audio: device '{name}' not found; the system's own choice until it is there");
-    }
+    let missing = || crate::warn!("audio: device '{name}' not found; the system's own choice until it is there");
     let n = match channels {
         AudioChannels::Auto => None,
         AudioChannels::Stereo => Some(2),
         AudioChannels::Six => Some(6),
         AudioChannels::Surround => Some(8),
     };
-    let out = sdl.play(chosen.map(|d| d.id), n, RATE, TOGETHER, Box::new(mix))?;
-    crate::info!(
-        "audio: '{}', {} (the device has {} channels; audio_channels {}), {} Hz, {} samples at a time{}",
-        out.name,
-        match out.channels {
-            8 => "7.1",
-            6 => "5.1",
-            _ => "stereo",
-        },
-        out.device.0,
-        channels.key(),
-        out.device.1,
-        out.device.2,
-        if silent() { "; silent" } else { "" }
-    );
-    MIXER.lock().playing = true;
-    CV.notify_all();
+    #[cfg(windows)]
+    if direct() {
+        listed(&mut crate::sound_windows::look().unwrap_or_default().all.into_iter().map(|d| d.0));
+        let mut opened = |o: &crate::sound_windows::Opened| {
+            if !o.asked {
+                missing();
+            }
+            plays(&o.name, o.channels, channels, o.device);
+        };
+        let mut other = || {
+            if TURN.load(Relaxed) != turn {
+                return true;
+            }
+            let other = CHANGES.load(Relaxed) != changes;
+            if other {
+                crate::info!("audio: other settings, opening the device again");
+            }
+            other
+        };
+        return crate::sound_windows::play((!own).then_some(name.as_str()), n, RATE, &mut mix, &mut opened, &mut other, &mut || leaves(turn));
+    }
+    let sdl = crate::sdl()?;
+    let devices = sdl.sound_devices();
+    listed(&mut devices.iter().map(|d| d.name.clone()));
+    let find = |l: &[sdl::sound::Device]| l.iter().find(|d| d.name.to_ascii_lowercase() == want).or_else(|| l.iter().find(|d| d.name.to_ascii_lowercase().contains(&want))).filter(|_| !own).cloned();
+    let chosen = find(&devices);
+    if chosen.is_none() && !own {
+        missing();
+    }
+    let out = sdl.play(chosen.as_ref().map(|d| d.id), n, RATE, TOGETHER, Box::new(mix))?;
+    plays(&out.name, out.channels, channels, out.device);
+    let mut elsewhere = 0;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        if CHANGES.load(Relaxed) != changes {
+        let other = CHANGES.load(Relaxed) != changes;
+        if other {
             crate::info!("audio: other settings, opening the device again");
-            return Ok(());
         }
-        // (The system's own choice is followed by SDL; a device that was picked and is gone, or back again, is ours to see.)
-        if !own && sdl.sound_devices() != devices {
-            crate::info!("audio: the devices changed, opening again");
+        // (The system's own choice is followed by SDL; a device that was picked and is gone, or back again, is ours to see. Others may come and go. Seen for a second, so that one that flickers
+        // settles first.)
+        elsewhere = if !own && find(&sdl.sound_devices()) != chosen { elsewhere + 1 } else { 0 };
+        if elsewhere >= 5 {
+            crate::info!("audio: the device to play on is another one now");
+        }
+        if other || elsewhere >= 5 || TURN.load(Relaxed) != turn {
+            leaves(turn);
             return Ok(());
         }
     }

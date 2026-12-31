@@ -15,7 +15,7 @@ use super::formats::{ANY_FORMAT, MOST_FORMATS};
 use super::{HashMap, R, T, e, ok, sources};
 use crate::program::Stage;
 use crate::{GLOBALS_BINDING, GLOBALS_ROWS, ROW_ZEROS, WINDOWS};
-use gcn::analysis::{Prov, ResKind};
+use gcn::analysis::{Plan, Prov, Ptr, ResKind};
 use gcn::{Enc, Inst};
 use rspirv::dr::{Instruction, Operand};
 use rspirv::spirv::{self, BuiltIn, Decoration, GlslStd450Op as GLOp, MemoryAccess, StorageClass, Word};
@@ -38,18 +38,27 @@ pub struct Memory {
     decode_fixed: Option<Word>,
     /// Writes one: (address, four register values, how many the instruction has, the V#'s last word).
     store: Option<Word>,
-    /// The program's own bytes (code and constants), where it reads them by address.
-    image: Option<Word>,
+    /// The program's own bytes from its first table on, where it reads them by address: the constant, which word of them it begins with, how many.
+    image: Option<(Word, u32, u32)>,
     /// Block-local: addresses already turned into the card's, V#s already taken apart.
     block: Option<usize>,
     addresses: HashMap<(Word, Word), Word>,
     /// Of addresses of the card: the row of their window, which says where what it shows ends.
     rows: HashMap<Word, Word>,
     sharps: HashMap<[Word; 4], Sharp>,
+    /// The program's name and the instruction under way, for `nulls`.
+    pub name: u64,
+    pub pc: u32,
     /// The program stores to memory.
     pub writes: bool,
     /// The descriptions whose formats are constants of the pipeline's making (`formats`): where each one's last word comes from, and its constant.
     pub formats: Vec<(Prov, Word)>,
+}
+
+impl Memory {
+    pub fn of(p: &crate::Program) -> Memory {
+        Memory { name: if nulls() { crate::program::hash(&p.code) } else { 0 }, ..Default::default() }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -177,11 +186,56 @@ fn sync(tr: &mut T) {
     }
 }
 
+/// A test (`SOTC_NULLS=1`): programs write down in the probes' buffer who follows an address of a window without memory (that is where the first one leads, which never has any): the program, the
+/// instruction, the address (`gnm::watch::nulls`). Never with kept translations (`SOTC_KEEP_TRANSLATIONS=0`, `GPU_COLD=1`): nothing there says that they are others.
+fn nulls() -> bool {
+    static WITH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WITH.get_or_init(|| std::env::var("SOTC_NULLS").is_ok_and(|v| v == "1"))
+}
+fn astray(tr: &mut T, lo: Word, hi: Word) -> R<()> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let (m, zero) = (tr.u(WINDOWS - 1), tr.u(0));
+    let n = e(tr.b.bitwise_and(u, None, hi, m))?;
+    let (its, empty) = (global_at(tr, n)?, global_at(tr, zero)?);
+    let (its, empty) = (row64(tr, its)?, row64(tr, empty)?);
+    let none = e(tr.b.i_equal(bt, None, its, empty))?;
+    let act = tr.active()?;
+    let act = e(tr.b.logical_and(bt, None, act, none))?;
+    let (name, pc) = (tr.mem.name, tr.mem.pc);
+    // (A row for each instruction: the program, the instruction, the address's upper half, the lowest and highest lower ones, how often.)
+    let slot = ((name ^ (pc as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0x100_0000_01B3) >> 40) as u32 % 2047;
+    super::lanes::guarded(tr, act, &mut |tr| {
+        let row = global(tr, crate::ROW_IMAGES)?;
+        let v = e(tr.b.vector_shuffle(tr.t.v2u, None, row, row, [2, 3]))?;
+        let list = e(tr.b.bitcast(tr.t.u64, None, v))?;
+        let by = k64(tr, slot as u64 * 32);
+        let at = e(tr.b.i_add(tr.t.u64, None, list, by))?;
+        for (j, v) in [tr.u((name >> 32) as u32), tr.u(pc), hi].into_iter().enumerate() {
+            let p = word_ptr(tr, at, j as u32)?;
+            store(tr, p, v)?;
+        }
+        let (s, z, one, all) = (tr.u(spirv::Scope::Device as u32), tr.u(0), tr.u(1), tr.u(u32::MAX));
+        // (The lowest one upside down: the buffer begins as zeros.)
+        let down = e(tr.b.i_sub(u, None, all, lo))?;
+        for (j, v) in [(3, down), (4, lo)] {
+            let p = word_ptr(tr, at, j)?;
+            e(tr.b.atomic_u_max(u, None, p, s, z, v))?;
+        }
+        let p = word_ptr(tr, at, 5)?;
+        e(tr.b.atomic_i_add(u, None, p, s, z, one))?;
+        Ok(())
+    })
+}
+
 /// The card's address of the game's address (hi, lo).
 fn address(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     sync(tr);
     if let Some(&a) = tr.mem.addresses.get(&(lo, hi)) {
         return Ok(a);
+    }
+    if nulls() {
+        astray(tr, lo, hi)?;
+        sync(tr);
     }
     let m = tr.u(WINDOWS - 1);
     let w = e(tr.b.bitwise_and(tr.t.u32, None, hi, m))?;
@@ -437,12 +491,25 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
         }
         return Ok(());
     }
-    if let Some(at) = own_constants(tr, ins) {
-        let k = ins.smrd_const_offset().ok_or_else(|| format!("{:#x}: the program's own constants read at a computed place", ins.pc))?;
+    if let Some([at, w1, w2, _]) = own_constants(tr.plan, ins) {
+        let (u, bt) = (tr.t.u32, tr.t.bool_);
+        let bytes = tr.u(w2.saturating_mul((w1 >> 16 & 0x3FFF).max(1)));
+        let o = match ins.smrd_const_offset() {
+            Some(b) => tr.u(b),
+            None => tr.sreg(ins.smrd_offset())?,
+        };
+        let mut v = Vec::new();
         for j in 0..n {
-            let i = tr.u((at + k) / 4 + j);
-            let v = own_word(tr, i)?;
-            tr.set_sreg(d + j, v)?;
+            let (kj, k, two, z) = (tr.u(j * 4), tr.u(at + j * 4), tr.u(2), tr.u(0));
+            let within = e(tr.b.i_add(u, None, o, kj))?;
+            let inside = e(tr.b.u_less_than(bt, None, within, bytes))?;
+            let i = e(tr.b.i_add(u, None, o, k))?;
+            let i = e(tr.b.shift_right_logical(u, None, i, two))?;
+            let x = own_word(tr, i)?;
+            v.push(e(tr.b.select(u, None, inside, x, z))?);
+        }
+        for (j, x) in v.into_iter().enumerate() {
+            tr.set_sreg(d + j as u32, x)?;
         }
         return Ok(());
     }
@@ -534,23 +601,34 @@ fn extent(tr: &mut T, s: &Sharp) -> R<Word> {
     e(tr.b.select(u, None, fits, lo, all))
 }
 
-/// The place in the program's own bytes an instruction's V# names, where it was made from the program counter.
-fn own_constants(tr: &T, ins: &Inst) -> Option<u32> {
-    let &(r, _) = tr.plan.inst_res.get(&ins.pc)?;
-    let res = tr.plan.resources.get(r).filter(|r| r.kind == ResKind::Buffer)?;
-    let word = |k: usize| match res.dwords.get(k)? {
+/// What a word of a V# is where the program makes it out of its own address and plain numbers. (The analysis keeps such an address as a pointer with what is added to it. Until 2026-12-31 only plain
+/// numbers were taken here, and all 120 tables of the 102 programs that have one were read as zeros: the sun's shadows went from one distance to the next in a line instead of over 1, 2, 4 and 8 m.)
+fn own_number(p: &Prov) -> Option<u32> {
+    match p {
         Prov::Const(c) => Some(*c),
+        Prov::PtrLo(Ptr::Abs(a), by) => Some(a.wrapping_add(*by as u64) as u32),
+        Prov::PtrHi(Ptr::Abs(a), by) => Some((a.wrapping_add(*by as u64) >> 32) as u32),
+        Prov::Op(o, ab) => Some(o.apply(own_number(&ab.0)?, own_number(&ab.1)?)),
         _ => None,
-    };
-    let at = word(0)? as u64 | ((word(1)? & 0xFFFF) as u64) << 32;
-    (CODE_BASE..CODE_BASE + (1 << 24)).contains(&at).then(|| (at - CODE_BASE) as u32)
+    }
+}
+
+/// Of an instruction whose V# the program made from the program counter: the place in the program's own bytes it names, and its other three words.
+fn own_constants(plan: &Plan, ins: &Inst) -> Option<[u32; 4]> {
+    let &(r, _) = plan.inst_res.get(&ins.pc)?;
+    let res = plan.resources.get(r).filter(|r| r.kind == ResKind::Buffer)?;
+    let word = |k: usize| own_number(res.dwords.get(k)?);
+    let w1 = word(1)?;
+    let at = word(0)? as u64 | ((w1 & 0xFFFF) as u64) << 32;
+    (CODE_BASE..CODE_BASE + (1 << 24)).contains(&at).then_some([(at - CODE_BASE) as u32, w1, word(2)?, word(3)?])
 }
 
 /// A word of the program's own bytes.
 fn own_word(tr: &mut T, i: Word) -> R<Word> {
-    let var = tr.mem.image.ok_or("the program reads its own bytes, but they weren't set up")?;
+    let (var, first, n) = tr.mem.image.ok_or("the program reads its own bytes, but they weren't set up")?;
     let u = tr.t.u32;
-    let last = tr.u(tr.program.image.len() as u32 - 1);
+    let (first, last) = (tr.u(first), tr.u(n - 1));
+    let i = e(tr.b.i_sub(u, None, i, first))?;
     let i = tr.glsl2(u, GLOp::UMin, i, last)?;
     let pt = tr.b.type_pointer(None, StorageClass::Private, u);
     let p = e(tr.b.access_chain(pt, None, var, [i]))?;
@@ -590,8 +668,8 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     if let Some(m) = moved {
         off = e(tr.b.i_add(u, None, off, m))?;
     }
-    if let Some(at) = own_constants(tr, ins) {
-        return own_buffer(tr, ins, at, index, off, vd, typed);
+    if let Some(own) = own_constants(tr.plan, ins) {
+        return own_buffer(tr, ins, own, index, off, vd, typed);
     }
     let sh = sharp(tr, ins.mem_srsrc() as u32)?;
     let mut at = off;
@@ -727,24 +805,23 @@ fn byte_shift(tr: &mut T, low: Word, at: Word) -> R<Word> {
 }
 
 /// A load from the program's own constants.
-fn own_buffer(tr: &mut T, ins: &Inst, at: u32, index: Option<Word>, off: Word, vd: u32, typed: bool) -> R<()> {
+fn own_buffer(tr: &mut T, ins: &Inst, [at, w1, w2, w3]: [u32; 4], index: Option<Word>, off: Word, vd: u32, typed: bool) -> R<()> {
     let u = tr.t.u32;
-    let (r, _) = tr.plan.inst_res[&ins.pc];
-    let word = |k: usize| match &tr.plan.resources[r].dwords[k] {
-        Prov::Const(c) => Ok(*c),
-        _ => Err(format!("{:#x}: a V# of the program's own constants with a computed word", ins.pc)),
-    };
-    let (w1, w2, w3) = (word(1)?, word(2)?, word(3)?);
     let k = tr.u(at);
     let mut a = e(tr.b.i_add(u, None, off, k))?;
-    let mut inside = None;
-    if let Some(i) = index {
-        let s = tr.u((w1 >> 16) & 0x3FFF);
-        let m = e(tr.b.i_mul(u, None, i, s))?;
-        a = e(tr.b.i_add(u, None, a, m))?;
-        let n = tr.u(w2);
-        inside = Some(e(tr.b.u_less_than(tr.t.bool_, None, i, n))?);
-    }
+    let stride = (w1 >> 16) & 0x3FFF;
+    // (An index counts elements, without one the count is of bytes: as in `buffer`.)
+    let (which, n) = match index {
+        Some(i) if stride != 0 => {
+            let s = tr.u(stride);
+            let m = e(tr.b.i_mul(u, None, i, s))?;
+            a = e(tr.b.i_add(u, None, a, m))?;
+            (i, w2)
+        }
+        _ => (off, w2.saturating_mul(stride.max(1))),
+    };
+    let n = tr.u(n);
+    let inside = Some(e(tr.b.u_less_than(tr.t.bool_, None, which, n))?);
     let two = tr.u(2);
     let first = e(tr.b.shift_right_logical(u, None, a, two))?;
     let (dfmt, nfmt, sel) = if typed { (ins.mtbuf_dfmt(), ins.mtbuf_nfmt(), 0xFAC) } else { ((w3 >> 15) & 15, (w3 >> 12) & 7, w3 & 0xFFF) };
@@ -812,9 +889,11 @@ fn table(tr: &mut T, element: Word, rows: Vec<Word>) -> Word {
 
 /// What the program needs beside its entry point: the reader of formatted elements, its own bytes.
 pub fn functions(tr: &mut T, code: &[Inst]) -> R<()> {
-    if code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Smrd | Enc::Mtbuf) && own_constants(tr, i).is_some()) {
-        let words: Vec<Word> = tr.program.image.iter().map(|&w| tr.u(w)).collect();
-        tr.mem.image = Some(table(tr, tr.t.u32, words));
+    // (Of its own bytes: from its first table on.)
+    if let Some(first) = code.iter().filter(|i| matches!(i.enc, Enc::Mubuf | Enc::Smrd | Enc::Mtbuf)).filter_map(|i| own_constants(tr.plan, i)).map(|own| own[0] / 4).min() {
+        let words: Vec<Word> = tr.program.image.get(first as usize..).filter(|w| !w.is_empty()).ok_or("a table beyond the program's own bytes")?.iter().map(|&w| tr.u(w)).collect();
+        let n = words.len() as u32;
+        tr.mem.image = Some((table(tr, tr.t.u32, words), first, n));
     }
     // (Formatted loads: see `fetch`. Called only in compute programs with `Options::formats_called_from` such loads or more: there
     // the driver made each copy of the decoding (the fur's placement: 34 to 40 loads, 0.8 to 1.4 s to make a pipeline instead of 0.27

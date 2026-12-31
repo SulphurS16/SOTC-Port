@@ -633,7 +633,8 @@ fn scalar_touched(ins: &Inst) -> u128 {
             }
         }
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 => {
-            for i in 0..if ins.enc == Enc::Vop3 { 3 } else { 1 } {
+            // (The short form's second source is a vector register, but for the lane of v_readlane and v_writelane.)
+            for i in 0..if ins.enc == Enc::Vop3 { 3 } else if ins.enc == Enc::Vop2 { 2 } else { 1 } {
                 add(ins.src(i), 2);
             }
             add(VCC, 2);

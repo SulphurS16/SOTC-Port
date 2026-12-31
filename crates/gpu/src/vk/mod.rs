@@ -92,6 +92,9 @@ pub struct Gpu {
     pub(crate) fault: fault::Fault,
     /// Buffers may have nothing behind them, and reads there give zeros.
     pub(crate) sparse: bool,
+    /// Memory full of zeros stands there all the same (`spread`), which the device can show in several places.
+    pub(crate) aliased: bool,
+    pub(crate) zeros: std::sync::OnceLock<Option<spread::Zeros>>,
     /// Puts memory behind them, beside all other work; None: the first queue does.
     pub(crate) binder: Option<Mutex<vk::Queue>>,
     pub(crate) spreads: Mutex<Vec<std::sync::Arc<Parts>>>,
@@ -516,6 +519,8 @@ impl Gpu {
             // (Which driver and card what is compiled belongs to: `binary`.)
             let identity = [&vendor.to_le_bytes()[..], &p2.properties.device_id.to_le_bytes(), &p2.properties.driver_version.to_le_bytes(), &p2.properties.pipeline_cache_uuid].concat();
             let sparse = f.sparse_binding != 0 && f.sparse_residency_buffer != 0 && p2.properties.sparse_properties.residency_non_resident_strict != 0 && !without("sparse");
+            // (`GPU_ZEROS=1` or `0`: with them or without, to try it.)
+            let aliased = sparse && f.sparse_residency_aliased != 0 && std::env::var("GPU_ZEROS").map_or(vendor != 0x10DE, |v| v == "1");
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let mem_props = instance.get_physical_device_memory_properties(pdev);
             let direct = mem_props.memory_types_as_slice().iter().filter(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)).map(|t| mem_props.memory_heaps[t.heap_index as usize].size).max().unwrap_or(0);
@@ -573,12 +578,15 @@ impl Gpu {
                 clocks: clock_name.is_some(),
                 generated: generating && f_gen.generated != 0 && f_m5.on != 0 && p_gen.enough(),
                 stores: f.vertex_pipeline_stores_and_atomics != 0 && f.fragment_stores_and_atomics != 0,
+                // (Intel's: `swapchain`.)
+                window_by_card: vendor == 0x8086,
                 rays: rays && f_trees.acceleration_structure != 0 && f_rays.ray_query != 0,
                 scratch_align: (p_trees.min_acceleration_structure_scratch_offset_alignment as u64).max(16),
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 sparse_binding: sparse as u32,
                 sparse_residency_buffer: sparse as u32,
+                sparse_residency_aliased: aliased as u32,
                 draw_indirect_first_instance: f.draw_indirect_first_instance,
                 robust_buffer_access: f.robust_buffer_access,
                 image_cube_array: f.image_cube_array,
@@ -891,6 +899,8 @@ impl Gpu {
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
                 sparse,
+                aliased: aliased && !offline,
+                zeros: std::sync::OnceLock::new(),
                 binder: binder.filter(|_| !offline).map(|f| Mutex::new(dev_queue(f))),
                 spreads: Mutex::default(),
                 binaries,

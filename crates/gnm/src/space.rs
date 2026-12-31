@@ -49,8 +49,12 @@ impl Space {
         let nothing = g.nothing((4 << 30) + (64 << 20));
         let probes = g.readback_buffer(64 << 10)?;
         let s = Space { globals, probes, windows: [const { AtomicPtr::new(std::ptr::null_mut()) }; shaders::WINDOWS as usize], kept, mirror: Default::default(), _nothing: nothing };
+        // (`GNM_NULL=<address>`, hexadecimal, a test: windows without memory lead there, each 64 GiB further on, where the card finds nothing: the first program that reads from one loses the card, and
+        // the driver says where.)
+        let nowhere = std::env::var("GNM_NULL").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
         for w in 0..shaders::WINDOWS {
             match &s._nothing {
+                _ if nowhere.is_some() => s.row(w, nowhere.unwrap_or(0) + ((w as u64) << 36), nowhere.unwrap_or(0) + ((w as u64) << 36) + (4 << 30)),
                 Some(b) => s.row(w, b.address, b.address + b.size),
                 None => s.row(w, zeros.address, zeros.address + 256),
             }
@@ -120,6 +124,11 @@ impl Space {
             self.row((w as u32) % shaders::WINDOWS, start, r.buffer.address + r.buffer.size);
             self.windows[w as usize % shaders::WINDOWS as usize].store(r, Release);
         }
+    }
+
+    /// The windows that have memory, a bit for each.
+    pub fn there(&self) -> u64 {
+        self.windows.iter().enumerate().filter(|(_, w)| !w.load(Acquire).is_null()).fold(0, |a, (i, _)| a | 1 << i)
     }
 
     /// The game keeps what stands from `card` on (in its card's kind of memory, filled by a program of the card's) at `own` as well:

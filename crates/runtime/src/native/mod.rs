@@ -598,6 +598,13 @@ pub fn last() {
     }
 }
 
+/// Should the program end now, no pipeline is at fault.
+pub fn not_compiling() {
+    if let Some(c) = CORE.get() {
+        c.g.ended();
+    }
+}
+
 /// Keeps the card's pipelines for the next start.
 pub fn stop() {
     watching::finish();

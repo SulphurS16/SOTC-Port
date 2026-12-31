@@ -29,6 +29,7 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std",
 miniz_oxide = "0.8"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Audio",
     "Win32_System_Com",
@@ -36,6 +37,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt", "code_asm"] }
 windows-sys = { version = "0.61", features = [

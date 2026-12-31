@@ -251,6 +251,11 @@ impl Allocator {
         l.into_iter().map(|x| x.1).collect()
     }
 
+    /// The kind of memory among `bits` that suits best.
+    pub fn first_type(&self, kind: Kind, bits: u32) -> Option<u32> {
+        self.types(kind, bits).first().copied()
+    }
+
     /// The kind of memory among `bits` that both sides see at once, cached by the processor if there is a choice.
     pub fn shared_type(&self, bits: u32) -> Option<u32> {
         use vk::MemoryPropertyFlags as F;

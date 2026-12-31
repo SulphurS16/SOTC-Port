@@ -84,6 +84,8 @@ pub struct Caps {
     pub generated: bool,
     /// Programs of vertices and pixels may write into buffers.
     pub stores: bool,
+    /// The card waits for the window's images, not the processor (`vk::swapchain`).
+    pub window_by_card: bool,
     /// Programs can ask what a ray meets (`Gpu::tree`); what the address of a build's memory to work in must be a multiple of.
     pub rays: bool,
     pub scratch_align: u64,

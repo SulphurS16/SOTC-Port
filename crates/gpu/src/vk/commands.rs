@@ -575,6 +575,12 @@ impl Commands {
         );
     }
 
+    /// An image of a window's, taken for what is copied into it: whatever was on it before doesn't matter, but the card may wait for it (`Presented::wait`), so it changes behind that.
+    pub fn taken(&mut self, i: &Image) {
+        self.image(i, Access::Nothing, Access::CopyTo);
+        self.images.last_mut().unwrap().src_stage_mask = vk::PipelineStageFlags2::ALL_COMMANDS;
+    }
+
     /// The same for one mip level of an image.
     pub fn image_mip(&mut self, i: &Image, mip: u32, from: Access, to: Access) {
         if self.images.iter().any(|b| b.image == i.raw && b.subresource_range.base_mip_level == mip) {

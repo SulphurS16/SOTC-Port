@@ -83,6 +83,18 @@ pub fn probes(core: &Core) -> Vec<String> {
         .collect()
 }
 
+/// Who followed addresses of windows without memory (`SOTC_NULLS`): the upper half of the program's name, the instruction, the address's upper half and the lowest and highest of the lower ones, how often.
+pub fn nulls(core: &Core) -> Vec<String> {
+    // SAFETY: the probes' buffer, mapped; the card writes whole words.
+    let w = |i: usize| unsafe { (core.space.probes.ptr() as *const u32).add(i).read_volatile() };
+    let mut out: Vec<String> = (0..2047).map(|i| i * 8).filter(|i| w(i + 5) != 0).map(|i| format!("{:08x} at {:#06x}: {:#x}:{:08x} to {:08x}, {} times", w(i), w(i + 1), w(i + 2), !w(i + 3), w(i + 4), w(i + 5))).collect();
+    out.sort();
+    out.insert(0, format!("the windows with memory: {:x}", core.space.there()));
+    // SAFETY: as above.
+    unsafe { std::ptr::write_bytes(core.space.probes.ptr(), 0, core.space.probes.size as usize) };
+    out
+}
+
 #[inline]
 pub fn on() -> bool {
     LEFT.load(Relaxed) > 0

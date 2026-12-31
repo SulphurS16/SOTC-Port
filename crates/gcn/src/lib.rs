@@ -122,9 +122,13 @@ impl Inst {
         }
     }
     /// 9-bit source operand `i` (VOP1/VOP2/VOPC/VOP3).
+    /// Source `i` by its number: a scalar register or constant, from `OP_VGPR0` on a vector register.
     pub fn src(&self, i: usize) -> u16 {
         match self.enc {
             Enc::Vop3 => bits(self.w1, 9 * i as u32, 9) as u16,
+            // (v_readlane_b32 and v_writelane_b32: the lane is a scalar register or a constant, in the field that names a vector register everywhere else. Taken for one until 2026-12-31, lanes 0 and 32
+            // were what registers 128 and 160 held, which nobody had written: NVIDIA's driver made lane 0 of most of them, AMD's rubbish, and the RX 9070 was lost with the first reflections.)
+            Enc::Vop2 if i == 1 && matches!(self.op, 1 | 2) => bits(self.w0, 9, 8) as u16,
             _ => {
                 if i == 0 {
                     bits(self.w0, 0, 9) as u16
@@ -266,11 +270,10 @@ impl Inst {
     }
 
     /// v_readlane_b32 / v_writelane_b32 (VOP2 or VOP3 form) with a constant
-    /// lane select: (is_write, vgpr, lane). The VOP2 form encodes the lane as a
-    /// scalar operand in the VSRC1 field.
+    /// lane select: (is_write, vgpr, lane).
     pub fn const_lane_op(&self) -> Option<(bool, u16, u32)> {
         let (write, lane_op) = match (self.enc, self.op) {
-            (Enc::Vop2, 1) | (Enc::Vop2, 2) => (self.op == 2, self.src(1) - OP_VGPR0),
+            (Enc::Vop2, 1) | (Enc::Vop2, 2) => (self.op == 2, self.src(1)),
             (Enc::Vop3, 0x101) | (Enc::Vop3, 0x102) => (self.op == 0x102, self.src(1)),
             _ => return None,
         };
@@ -469,10 +472,8 @@ pub fn disasm(ins: &Inst) -> String {
         }
         Enc::Vop2 => match ins.op {
             32 => write!(s, "{}, {}, {}, {}", v(ins.vdst()), o(ins.src(0)), o(OP_LITERAL), o(ins.src(1))),
-            // v_readlane_b32 sdst, vsrc, lane / v_writelane_b32 vdst, ssrc,
-            // lane: the VSRC1 field holds the lane select, an SGPR or constant
-            1 => write!(s, "{}, {}, {}", o(ins.vdst()), o(ins.src(0)), o(ins.src(1) - OP_VGPR0)),
-            2 => write!(s, "{}, {}, {}", v(ins.vdst()), o(ins.src(0)), o(ins.src(1) - OP_VGPR0)),
+            // v_readlane_b32 sdst, vsrc, lane
+            1 => write!(s, "{}, {}, {}", o(ins.vdst()), o(ins.src(0)), o(ins.src(1))),
             _ => write!(s, "{}, {}, {}", v(ins.vdst()), o(ins.src(0)), o(ins.src(1))),
         },
         // (v_readfirstlane_b32 writes an SGPR)
@@ -612,6 +613,7 @@ mod tests {
         let i = decode(&[0x0209_011D], 0).unwrap();
         assert_eq!(i.name(), "v_readlane_b32");
         assert!(disasm(&i).ends_with("s4, v29, 0"), "{}", disasm(&i));
+        assert_eq!((i.src(0), i.src(1)), (256 + 29, 128));
         // v_add_f32 v0, v1, v2 (VOP2 op 3): 0x06000501
         let i = decode(&[0x0600_0501], 0).unwrap();
         assert_eq!(i.name(), "v_add_f32");

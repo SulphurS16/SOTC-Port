@@ -51,6 +51,12 @@ pub fn control(line: &str) {
             let n = |w: Option<&str>, d| w.and_then(|v| v.parse().ok()).unwrap_or(d);
             gnm::watch::ask(name, n(w.next(), 1), n(w.next(), 256));
         }
+        // nulls : who followed addresses of windows without memory since it was asked last (`SOTC_NULLS`).
+        Some("nulls") => {
+            for l in gnm::watch::nulls(core()) {
+                crate::info!("native: nulls: {l}");
+            }
+        }
         // probe HASH PLACE[:REGISTER]... : lanes that get to each place (hex bytes) of a compute program, and a register there;
         // `probe` alone: what they counted, and off again.
         Some("probe") => match w.next() {

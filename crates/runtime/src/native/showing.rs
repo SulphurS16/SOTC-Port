@@ -217,6 +217,9 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
             Ok(Next::NoneFree) if loads => break None,
             Ok(Next::NoneFree) if waits => MutexGuard::unlocked(&mut g, || std::thread::sleep(Duration::from_micros(200))),
             Ok(Next::NoneFree) => {
+                if w.chain.another_way() {
+                    crate::warn!("native: the window never gave an image: from now on the card waits for them");
+                }
                 crate::window::resized("none became free");
                 break None;
             }
@@ -259,7 +262,8 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
         }
         Err(e) => crate::error!("native: {e}"),
     }
-    let n = core().submit(l, &[], Some(f.next.signal));
+    let n = core().submit(l, f.next.wait.as_slice(), Some(f.next.signal));
+    f.next.wait.into_iter().for_each(|s| w.chain.waits(s, n));
     super::latency::handed(number, timed, false);
     super::latency::handed(number, window, false);
     f.next.id = super::latency::presenting(number, n);
@@ -282,8 +286,8 @@ pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, tim
 /// A picture a part `part` of the way from the engine's last frame to its next one: its work, its picture for that moment. Returns the
 /// submission's number.
 pub fn more(mut f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission>, part: f32, moment: Option<Instant>) -> Result<u64, String> {
-    let g = WINDOW.lock();
-    let Some(w) = g.as_ref().filter(|w| w.made == f.made) else { return core().g.submit(l, &[], None) };
+    let mut g = WINDOW.lock();
+    let Some(w) = g.as_mut().filter(|w| w.made == f.made) else { return core().g.submit(l, &[], None) };
     let mut shot = None;
     let s = into(&w.chain, f.next.index, picture, entry, true, &mut shot)?;
     f.number = super::watching::newest_number();
@@ -293,7 +297,8 @@ pub fn more(mut f: Free, picture: &Arc<Image>, entry: u32, mut l: Vec<Submission
         l.push(t.after);
         t.questions
     });
-    let n = core().g.submit_pieces(vec![(main, l, None), (main, vec![s], None)], &[], Some(f.next.signal));
+    let n = core().g.submit_pieces(vec![(main, l, None), (main, vec![s], None)], f.next.wait.as_slice(), Some(f.next.signal));
+    f.next.wait.into_iter().for_each(|s| w.chain.waits(s, *n.as_ref().unwrap_or(&0)));
     super::latency::handed(0, timed, true);
     super::watching::handed(*n.as_ref().unwrap_or(&0));
     let n = n?;
@@ -397,7 +402,7 @@ fn into(chain: &Swapchain, index: usize, picture: &Arc<Image>, entry: u32, betwe
     let r = crate::picture::place(pw, ph, chain.width, chain.height);
     let (x, y, dw, dh) = (r.0 as u32, r.1 as u32, (r.2 - r.0).max(1) as u32, (r.3 - r.1).max(1) as u32);
     c.buffers(Access::All, Access::CopyFrom);
-    c.image(to, Access::Nothing, Access::CopyTo);
+    c.taken(to);
     c.barriers();
     if (dw, dh) != (chain.width, chain.height) {
         c.clear_color(to, 0, 1, [0.0, 0.0, 0.0, 1.0]);

@@ -277,12 +277,13 @@ impl Guard {
         let now = beside.as_ref().map(|p| p.with_extension("now"));
         let read = |p: &Option<PathBuf>| p.as_ref().and_then(|p| crate::read_there(p).ok().flatten()).unwrap_or_default();
         let text = String::from_utf8_lossy(&read(&list)).into_owned();
+        // ("x": left out by 0.1.0, which took a card lost while something was being compiled for a crash of the compiler: only suspected, as "?". "X": since then.)
         for l in text.lines() {
             let mut w = l.split(' ');
             match (w.next(), w.next(), w.next().and_then(|x| u64::from_str_radix(x, 16).ok())) {
-                (Some("x"), Some(d), Some(key)) if d == driver => drop(k.out.insert(key)),
-                (Some("?"), Some(d), Some(key)) if d == driver => drop(k.maybe.insert(key)),
-                (Some("x" | "?"), Some(_), Some(_)) => k.others.push(l.to_string()),
+                (Some("X"), Some(d), Some(key)) if d == driver => drop(k.out.insert(key)),
+                (Some("x" | "?"), Some(d), Some(key)) if d == driver => drop(k.maybe.insert(key)),
+                (Some("X" | "x" | "?"), Some(_), Some(_)) => k.others.push(l.to_string()),
                 _ => {}
             }
         }
@@ -316,7 +317,7 @@ impl Guard {
         let Some(p) = &self.list else { return };
         let k = self.known.lock();
         let line = |c: &str, key: &u64| format!("{c} {} {key:016x}\n", self.driver);
-        let t: String = k.others.iter().map(|l| format!("{l}\n")).chain(k.out.iter().map(|x| line("x", x))).chain(k.maybe.iter().map(|x| line("?", x))).collect();
+        let t: String = k.others.iter().map(|l| format!("{l}\n")).chain(k.out.iter().map(|x| line("X", x))).chain(k.maybe.iter().map(|x| line("?", x))).collect();
         // (Whole or not at all.)
         let new = p.with_extension("crashed.new");
         if let Err(e) = std::fs::write(&new, t.as_bytes()).and_then(|()| std::fs::rename(&new, p)) {
@@ -410,6 +411,14 @@ mod tests {
         dies(&p, &[9]);
         let g = Guard::new(Some(p.clone()), "a");
         assert!(!ok(&g, 9) && ok(&g, 7) && ok(&g, 8));
+        drop(g);
+        // (What 0.1.0 left out is tried by itself again.)
+        std::fs::write(p.with_extension("crashed"), "x a 000000000000000b\nX a 0000000000000009\n").unwrap();
+        let g = Guard::new(Some(p.clone()), "a");
+        assert_eq!(g.known.lock().maybe, HashSet::from([11]));
+        assert_eq!(g.known.lock().out, HashSet::from([9]));
+        assert!(ok(&g, 11) && !ok(&g, 9));
+        assert!(g.known.lock().maybe.is_empty());
         drop(g);
         // (Another driver is asked again, and what the first one crashed on stays known.)
         let g = Guard::new(Some(p.clone()), "b");
