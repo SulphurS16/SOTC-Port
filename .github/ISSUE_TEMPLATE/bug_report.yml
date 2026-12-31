@@ -19,7 +19,7 @@ body:
     attributes:
       label: Version of the port
       description: It is in the launcher's title bar.
-      placeholder: "0.1.0"
+      placeholder: "0.1.3"
     validations:
       required: true
   - type: input
@@ -38,8 +38,10 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs
-      description: In the launcher, click Open Logs, zip the newest folder and drag the zip here.
+      label: The file sotc.log
+      description: Right after it happened, click Open Logs in the launcher. Drag the file sotc.log from the folder that opens into this field, and crash.txt too if it lies beside it. Without sotc.log most faults can't be found. If there is none, say why.
+    validations:
+      required: true
   - type: markdown
     attributes:
       value: Please don't share game files, keys, decrypted files or download links.

@@ -3,11 +3,12 @@
 [Back to the main page](../README.md)
 
 - Nobody has played the port from start to finish. All sixteen fights, all cutscenes and the whole land were reached by shortcuts and looked at for some minutes.
-- AMD and Intel graphics cards, Intel processors and cards with little memory have not been tested with this version.
-- RX 9070 and RX 9070 XT cards stopped at every start in 0.1.0 (issues #5 and #6), and the screen stayed black on Intel Arc graphics (issue #3). Both should be fixed since 0.1.1. No player has confirmed it yet.
+- AMD and Intel graphics cards, Intel processors and cards with little memory have not been tested with this version. Two players run the port on an RX 9070 and an RX 9070 XT (issue #5).
+- The screen stayed black on Intel Arc graphics in 0.1.0 (issue #3). That should be fixed since 0.1.1, but no player has confirmed it yet.
+- On a ROG Ally the game starts since 0.1.1, but it freezes, stutters and has low FPS (issue #9). The cause isn't known yet.
 - DLSS on RTX 50 cards has not been tested.
 - Intel's built-in graphics from before Arc, such as Iris Xe and UHD 770, can't run the port yet. A newer driver doesn't help.
-- Music was missing at times (issue #8). A cause was found and fixed in 0.1.2, but no player has confirmed it yet. The first colossus is silent until he has seen Wander, as on the PS4.
+- Music, voices and other sounds were missing, muffled or very quiet before 0.1.3 (issues #8 and #10). The causes are fixed, but no player has confirmed it yet. The first colossus is silent until he has seen Wander, as on the PS4.
 - HDR screens, G-SYNC, FreeSync and exclusive fullscreen have not been tested on a real screen.
 - Real controllers have not been tested.
 - Only the European release of the game was tested. A player runs the American one. The Japanese, Asian and Chinese ones should work.

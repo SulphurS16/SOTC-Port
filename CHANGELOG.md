@@ -2,6 +2,16 @@
 
 Newest first.
 
+## 0.1.3
+
+- Sounds, voices and music no longer come out muffled, very quiet or not at all (issues #8 and #10). Many sounds were played with the tone settings of an earlier one, and it got worse the longer the game ran. Dormin's voice, the falling colossus and the menus had this too.
+- Echo and reverb can be heard. Until now the port left them out everywhere.
+- Sounds fade in and out as on the PS4. Before, they kept one volume and were cut off when the game ended them.
+- The deep bass in fights is as strong as on the PS4. Before, it was much too strong.
+- For all this the sound was compared with recordings of the game on a PS4, from Dormin's words, the falling first colossus, a fight, steps in the Shrine and the menus. How loud they are and which side they come from now agrees. No player has confirmed it yet.
+- Open Logs opens the folder with the file sotc.log selected, the one a report needs. The folder game-logs, which many sent instead, is gone (issues #6 and #10).
+- Shaders prepared for 0.1.1 and 0.1.2 stay good.
+
 ## 0.1.2
 
 - Detail Distance goes up to 800 % and Foliage Distance up to 400 %, against the pop-in that is left on the Max preset (issue #1). The presets stay as they are.
