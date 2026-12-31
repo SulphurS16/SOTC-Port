@@ -8,14 +8,17 @@
 //! along their patches with port volumes and port matrices into submixers and the
 //! mastering voice, which writes the render buffers.
 //!
-//! Sampler envelopes (with release on STOP), sampler and submixer filters
+//! Sampler envelopes (points with the console's curves, a release on STOP), sampler and submixer filters
 //! (equalizer bands: types 1, 2, 6, 7, 8 as low-pass, high-pass, low shelf,
 //! high shelf, peaking), submixer compressors, reverb racks (I3DL2, wet only: effect
-//! returns), the multi-tap delay module of custom racks (the taps only) and
+//! returns), the multi-tap delay module of custom racks (with the sound itself beside its echoes) and
 //! the mastering gains and limiter are applied (`ngs2_fx`). Not implemented
 //! yet (logged once each, audio passes through unchanged): other filter
 //! types, submixer envelopes and distortion, other custom rack modules, port
 //! delays, peak meters. Unknown parameter ids are logged with their payload.
+//!
+//! How it sounds was held against recordings of the game on a PS4 on 2026-12-31 (`docs/native/ENGINE.md`, "The sound engine"). What had been wrong until then, each heard by players: a voice kept the filters of the sound it
+//! had played before (`Voice::fresh`), the delays gave out their echoes alone, envelopes were dropped (their points lie in the sound thread's own memory, not in the game's), and filters went lower than the console's.
 
 use super::{atrac9, hevag};
 use super::ngs2_fx::{lane_mask, Biquad, Compressor, Envelope, FilterKind, I3dl2, Limiter, Reverb, Taps};
@@ -365,6 +368,23 @@ impl Voice {
     }
 }
 
+impl Voice {
+    /// What a kill leaves of a sampler voice: nothing that was ever set. (Until 2026-12-31 only the patches went. A filter once set on a voice stayed for every sound it played from then on, unless that one
+    /// had a filter of its own in the same slot: in the first fight 31 of 100 sounds began with filters of others, one in twenty could no longer be heard, and it grew with every minute of play. Found by
+    /// players as sounds, voices and music that were muffled, very quiet or gone, now and then.)
+    fn fresh(&mut self) {
+        let old = std::mem::replace(self, Voice::new(self.rack, self.kind, self.index));
+        (self.flags, self.reported, self.peak_win, self.rate) = (old.flags, old.reported, old.peak_win, old.rate);
+        // (The levels' count goes on, so that nothing takes the old ones for current.)
+        self.levels_gen = old.levels_gen + 1;
+        self.sampler.decoded_samples = old.sampler.decoded_samples;
+        self.sampler.decoded_bytes = old.sampler.decoded_bytes;
+        self.sampler.user_data = old.sampler.user_data;
+        self.sampler.data = old.sampler.data;
+        self.out = old.out;
+    }
+}
+
 /// The last frames of a sampler voice stopped or killed while playing,
 /// faded out, with the routing it had then (destination, its channels, the
 /// effective levels, input bus): mixed into the next grain. (The voice
@@ -410,6 +430,12 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 fn trace_voices() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SOTC_NGS2_TRACE").is_some())
+}
+
+/// SOTC_NGS2_TRACE=all: every parameter of every sampler voice as well, a line each.
+fn trace_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOTC_NGS2_TRACE").is_ok_and(|v| v == "all"))
 }
 
 /// Logs a not-implemented behaviour once.
@@ -497,6 +523,10 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
         let u64_at = |off: usize| unsafe { *(p.add(off) as *const u64) };
         let f32_at = |off: usize| f32::from_bits(u32_at(off));
         let mut unimpl: Option<&'static str> = None;
+        if trace_all() && s.voices.get(&vh).is_some_and(|v| v.kind == Kind::Sampler) {
+            let words: Vec<String> = (0..((size as usize).saturating_sub(8) / 4).min(16)).map(|i| format!("{:x}", u32_at(8 + i * 4))).collect();
+            crate::info!("V {vh:x} {id:x} {}", words.join(" "));
+        }
         // A sampler voice stopped or killed while playing ends with a faded
         // tail (`Tail`) along the routing it has now (`tune ngs2_fades` bit 0).
         let fades = crate::tune::get(crate::tune::NGS2_FADES);
@@ -529,8 +559,9 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                         v.flags = (v.flags | STATE_IN_USE | STATE_PLAYING) & !(STATE_STOPPED | STATE_PAUSED | STATE_EMPTY);
                     }
                     // STOP on a playing sampler with release points plays on
-                    // through them (the voice ends with the envelope).
-                    EVENT_STOP if v.kind == Kind::Sampler && v.flags & STATE_PLAYING != 0 && v.env.release() => {}
+                    // through them (the voice ends with the envelope; told
+                    // again meanwhile, it goes on as it is).
+                    EVENT_STOP if v.kind == Kind::Sampler && v.flags & STATE_PLAYING != 0 && (v.env.releasing() || v.env.release()) => {}
                     e @ (EVENT_STOP | EVENT_STOP_IMMEDIATELY | EVENT_KILL) => {
                         // Its next frames, faded out: the stop's tail. (Read
                         // before the stop drops the voice's data; through the
@@ -557,17 +588,12 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                             sm.started_block = false;
                             sm.copy = Vec::new();
                         }
-                        // A killed sampler voice keeps no patches: another port kills
-                        // each voice before reusing it and patches only the
-                        // ports the next sound uses (port 0 for a cutscene
-                        // stream, 0-3 for most effects). Kept patches sent
-                        // the narration and the boy's voice, at full level,
-                        // into the previous sound's reverb and delay sends,
-                        // which the PS4 recording does not have.
+                        // A killed sampler voice is as good as new: the
+                        // game kills each voice before it takes it for
+                        // another sound and then sends only what that sound
+                        // has, its filters and patches (0x94b2c0).
                         if e == EVENT_KILL && v.kind == Kind::Sampler && crate::tune::get(crate::tune::NGS2_COMPAT) & 1 == 0 {
-                            v.patches.clear();
-                            v.port_last.clear();
-                            v.port_last_gen = u64::MAX;
+                            v.fresh();
                         }
                     }
                     EVENT_PAUSE => v.flags |= STATE_PAUSED,
@@ -746,16 +772,25 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                     // with points {u32 curve, duration (samples); float height}.
                     let (fwd, rel, pts) = (u32_at(8), u32_at(12), u64_at(16));
                     let n = (fwd as u64 + rel as u64).min(32);
-                    if n > 0 && pts != 0 && crate::mem::is_guest(pts, n * 12) {
+                    // (The game makes them on the sound thread's stack: memory of the host's, not of the game's. Asked for the game's alone until 2026-12-31, every one was dropped without a word: no sound
+                    // faded in or out, none kept to its own loudness, and what the game stopped was cut off.)
+                    let there = n == 0 || pts != 0 && (crate::mem::is_guest(pts, n * 12) || crate::mem::readable(pts, n * 12));
+                    if !there {
+                        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                            crate::warn!("NGS2: an envelope's {n} points at {pts:#x} are not readable: the sound plays without one");
+                        }
+                    }
+                    if n > 0 && there {
                         let l: Vec<(u32, u32, f32)> = (0..n).map(|i| unsafe {
                             let q = (pts + i * 12) as *const u32;
                             (*q, *q.add(1), f32::from_bits(*q.add(2)))
                         }).collect();
                         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-                            crate::info!("NGS2 envelope: {fwd} forward + {rel} release points {l:?}");
+                        if trace_voices() || LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                            crate::info!("NGS2 envelope of {vh:#x} (flags {:#x}): {fwd} forward + {rel} release points {l:?}", v.flags);
                         }
-                        v.env = Envelope::new(l, (fwd as usize).min(n as usize));
+                        v.env.set(l, (fwd as usize).min(n as usize), v.flags & STATE_PLAYING != 0);
                     } else {
                         v.env = Envelope::default();
                     }
@@ -810,6 +845,7 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                     note_mastering("limiter", vh, u32_at(8) as f32, f32_at(12));
                 }
                 REVERB_I3DL2 if v.kind == Kind::Reverb => {
+                    trace_payload(vh, id, size, p);
                     let i = |off: usize| u32_at(off) as i32;
                     v.i3dl2 = I3dl2 {
                         wet: f32_at(8),
@@ -829,6 +865,7 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                     }
                 }
                 CUSTOM_DELAY if v.kind == Kind::Custom => {
+                    trace_payload(vh, id, size, p);
                     let words: Vec<u32> = (0..((size as usize).saturating_sub(8) / 4).min(40)).map(|k| u32_at(8 + k * 4)).collect();
                     // (A delay line only for a new delay: updates keep theirs.)
                     let parsed = if v.taps.is_some() { Taps::params_from_words(&words, 48000) } else { Taps::from_words(&words, 48000) };
@@ -837,7 +874,7 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                         (Some(t), None) => {
                             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                             if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                                crate::info!("NGS2 custom rack {vh:#x}: multi-tap delay level {:.3} feedback {:.3} cutoff {:.0} Hz, taps {:?}", t.level, t.feedback, t.cutoff, t.taps);
+                                crate::info!("NGS2 custom rack {vh:#x}: multi-tap delay dry {:.3} wet {:.3} input {:.3} feedback {:.3} cutoff {:.0} Hz, taps {:?}", t.dry, t.wet, t.input, t.feedback, t.cutoff, t.taps);
                             }
                             v.taps = Some(t);
                         }
@@ -2291,6 +2328,45 @@ mod tests {
         }
         route(&mut s, sam, &[[1.0; MAX_CH]; 4], 1);
         assert!(s.voices[&send].input.iter().chain(&s.voices[&dry].input).all(|f| f[0] == 0.0));
+    }
+
+    /// The game kills a voice before it takes it for another sound, and tells the new one only what it has itself.
+    #[test]
+    fn a_killed_voice_keeps_nothing_of_its_last_sound() {
+        let mut s = State::default();
+        let (sam, bus) = (0x1_0000u64, 0x2_0000u64);
+        s.voices.insert(sam, Voice::new(0x100, Kind::Sampler, 0));
+        s.voices.insert(bus, Voice::new(0x200, Kind::Submixer, 0));
+        let tell = |s: &mut State, b: Vec<u64>| assert_eq!(unsafe { control(s, sam, b.as_ptr() as *const u8) }, 0);
+        let sound: Vec<i16> = (0..24000).map(|i| if i / 24 % 2 == 0 { 8000 } else { -8000 }).collect();
+        let block: Vec<u32> = vec![0, 48000, 0, 0, 24000, 0, 0, 0];
+        let levels = [1f32, 0.0];
+        let begin = |s: &mut State, filter: bool| {
+            tell(s, param(SAMPLER_SETUP, &[WF_PCM_I16L, 1, 48000, 0, 0, 0, 0, 0]));
+            let (d, b) = (sound.as_ptr() as u64, block.as_ptr() as u64);
+            tell(s, param(SAMPLER_ADD_BLOCKS, &[d as u32, (d >> 32) as u32, 0, 1, b as u32, (b >> 32) as u32]));
+            let l = levels.as_ptr() as u64;
+            tell(s, param(PARAM_MATRIX_LEVELS, &[0, 2, l as u32, (l >> 32) as u32]));
+            tell(s, param(PARAM_PORT_MATRIX, &[0, 0]));
+            tell(s, param(PARAM_PATCH, &[0, 0, bus as u32, (bus >> 32) as u32]));
+            if filter {
+                // (A low-pass at 200 Hz in slot 3, as the traced fight has it.)
+                tell(s, param(SAMPLER_FILTER, &[3, 0, 1, 0, 200f32.to_bits(), 0.5f32.to_bits(), 1f32.to_bits(), 0, 0, 0]));
+                tell(s, param(PARAM_PORT_VOLUME, &[2, 0.3f32.to_bits()]));
+            }
+            tell(s, param(PARAM_EVENT, &[EVENT_PLAY]));
+            let v = s.voices.get_mut(&sam).unwrap();
+            (0..8).map(|_| { sampler_grain(v, 256, 48000, true); v.peak }).fold(0f32, f32::max)
+        };
+        let clear = begin(&mut s, false);
+        tell(&mut s, param(PARAM_EVENT, &[EVENT_KILL]));
+        let dull = begin(&mut s, true);
+        assert!(clear > 0.2 && dull < clear * 0.4, "{clear} {dull}");
+        tell(&mut s, param(PARAM_EVENT, &[EVENT_KILL]));
+        let v = &s.voices[&sam];
+        assert!(v.patches.is_empty() && v.matrices.is_empty() && v.eq_params.iter().all(Option::is_none) && v.port_volume == [1.0; MAX_PORTS]);
+        assert_eq!(v.flags & (STATE_IN_USE | STATE_PLAYING), 0);
+        assert_eq!(begin(&mut s, false).to_bits(), clear.to_bits(), "as clear as the first");
     }
 
     /// As the game does it: every block with the mark that more will come, and after the last one a list of none without it. (Until 2026-12-31 a stream whose next block came late was over.)

@@ -406,7 +406,7 @@ fn prune_runs(runs: &Path, keep: usize, slim_budget: u64) {
     }
 }
 
-/// Leaves a run its logs and reports: top-level text, the title's logs.
+/// Leaves a run its logs and reports.
 fn slim_run(run: &Path) {
     let marker = run.join("SLIM");
     if marker.exists() {
@@ -416,9 +416,7 @@ fn slim_run(run: &Path) {
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
-            if e.file_name() != "game-logs" {
-                let _ = std::fs::remove_dir_all(&p);
-            }
+            let _ = std::fs::remove_dir_all(&p);
         } else if !matches!(p.extension().and_then(|x| x.to_str()), Some("log" | "txt" | "json" | "csv")) {
             let _ = std::fs::remove_file(&p);
         }
@@ -426,7 +424,7 @@ fn slim_run(run: &Path) {
     let _ = std::fs::write(marker, b"");
 }
 
-/// The bytes of a slimmed run: its files and `game-logs`.
+/// The bytes of a slimmed run.
 fn dir_bytes(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     rd.flatten().map(|e| match e.metadata() {
@@ -1698,10 +1696,11 @@ fn main() {
     hle::kernel::fs::mount("/temp", vec![rt.join("temp0")], true);
     hle::kernel::fs::mount("/download0", vec![rt.join("download0")], true);
     hle::kernel::fs::mount("/data", vec![rt.join("data")], true);
-    // The title opens its own log under /app0/logs (refused on the read-only
-    // package): kept in the run directory.
-    if let Some(d) = crate::run_dir() {
-        let logs = d.join("game-logs");
+    // The game opens its own log under /app0/logs (refused on the read-only package). All it writes there stands in ours too ("[the game]"), so only the last start's is kept, out of the
+    // run's folder: there it was the one folder to be seen, and players sent it in place of `sotc.log`.
+    {
+        let logs = rt.join("game-logs");
+        let _ = std::fs::remove_dir_all(&logs);
         hle::kernel::fs::ensure_dir(&logs);
         hle::kernel::fs::mount("/app0/logs", vec![logs], true);
     }
@@ -1764,15 +1763,15 @@ fn main() {
     let unresolved = hle::UNRESOLVED.read().len();
     info!("load+link+patch took {:.1} ms; {} distinct unresolved function imports", t0.elapsed().as_secs_f64() * 1000.0, unresolved);
     {
-        // The full list (library, name or NID, importer) for triage: unresolved.txt.
+        // The full list (library, name or NID, importer), for triage. (In the log: a player's folder holds nothing but that.)
         let mut lines: Vec<String> = hle::UNRESOLVED
             .read()
             .iter()
-            .map(|u| format!("{:<28} {:<48} {}{}", u.lib, hle::describe_nid(&u.nid), u.importer, if u.is_data { " (data)" } else { "" }))
+            .map(|u| format!("{} {} {}{}", u.lib, hle::describe_nid(&u.nid), u.importer, if u.is_data { " (data)" } else { "" }))
             .collect();
         lines.sort();
         lines.dedup();
-        let _ = std::fs::write(run_dir.join("unresolved.txt"), lines.join("\n") + "\n");
+        info!("unresolved: {}", lines.join(", "));
     }
 
     // Guest main thread.
@@ -1883,16 +1882,14 @@ fn main() {
 mod prune_tests {
     use super::*;
 
-    /// A run with a log, a shot, a shader dump and the title's log.
+    /// A run with a log, a shot and a shader dump.
     fn make_run(runs: &Path, name: &str, log_bytes: usize) -> PathBuf {
         let d = runs.join(name);
         std::fs::create_dir_all(d.join("shaders")).unwrap();
-        std::fs::create_dir_all(d.join("game-logs")).unwrap();
         std::fs::write(d.join("sotc.log"), vec![b'x'; log_bytes]).unwrap();
         std::fs::write(d.join("shot_a.png"), b"png").unwrap();
         std::fs::write(d.join("timeline-1.json"), b"{}").unwrap();
         std::fs::write(d.join("shaders").join("cs_1.bin"), b"code").unwrap();
-        std::fs::write(d.join("game-logs").join("t.log"), b"title").unwrap();
         d
     }
 
@@ -1910,7 +1907,7 @@ mod prune_tests {
         // (One whole, room for one slimmed run: the older of the two goes.)
         prune_runs(&runs, 1, 150);
         assert!(new.join("shot_a.png").exists() && new.join("shaders").exists(), "the newest stays whole");
-        assert!(mid.join("sotc.log").exists() && mid.join("timeline-1.json").exists() && mid.join("game-logs").join("t.log").exists());
+        assert!(mid.join("sotc.log").exists() && mid.join("timeline-1.json").exists());
         assert!(!mid.join("shaders").exists() && !mid.join("shot_a.png").exists() && mid.join("SLIM").exists());
         assert!(!old.exists(), "past the budget it goes");
         let _ = std::fs::remove_dir_all(&runs);

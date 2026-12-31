@@ -61,6 +61,8 @@ pub enum Act {
     Hide,
     Show,
     Open(String),
+    /// Its folder, with the file marked in it.
+    File(PathBuf),
     Pick(For, Option<PathBuf>),
 }
 
@@ -934,12 +936,12 @@ impl App {
             }
         }
     }
-    /// The newest run's folder; or that of all of them, where the list of what is wrong with the game's files lies.
+    /// The newest run's `sotc.log`, marked in its folder, for it is what a report needs; or the list of what is wrong with the game's files.
     fn logs(&mut self) {
         let all = self.paths.logs();
-        let newest = || std::fs::read_dir(&all).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("sotc.log").is_file()).max();
-        match if all.join(FILES_LIST).is_file() { Some(all.clone()) } else { newest() } {
-            Some(p) => self.acts.push(Act::Open(p.to_string_lossy().into_owned())),
+        let newest = || std::fs::read_dir(&all).into_iter().flatten().flatten().map(|e| e.path().join("sotc.log")).filter(|p| p.is_file()).max();
+        match Some(all.join(FILES_LIST)).filter(|p| p.is_file()).or_else(newest) {
+            Some(p) => self.acts.push(Act::File(p)),
             None => self.say("There are no logs yet."),
         }
     }

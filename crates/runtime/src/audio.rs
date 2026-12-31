@@ -51,6 +51,7 @@ struct Port {
     /// Per-channel gain (sceAudioOutSetVolume, 32768 = 0 dB).
     volume: [f32; 8],
     dump: Option<std::fs::File>,
+    wide_dump: Option<std::fs::File>,
     /// Frames still to dump (`start_dump`); unlimited for SOTC_AUDIO_DUMP.
     dump_left: usize,
 }
@@ -107,6 +108,13 @@ static CV: Condvar = Condvar::new();
 /// events in the dump).
 static DUMPED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// The channels the player hears: 2, 6 or 8.
+static HEARD: AtomicU32 = AtomicU32::new(2);
+/// What the console says of its speakers (`sceAudioOutGetPortState`): the game mixes for as many as there are, where its own effects ask.
+pub fn heard() -> u8 {
+    HEARD.load(Relaxed) as u8
+}
+
 /// Frames written so far to port `idx`'s dump file.
 pub fn dumped_frames(idx: usize) -> u64 {
     DUMPED.get(idx).map_or(0, |d| d.load(Relaxed))
@@ -123,11 +131,13 @@ pub fn open_port(idx: usize) {
         let _ = std::fs::create_dir_all(&dir);
         std::fs::File::create(dir.join(format!("port{}.f32", idx + 1))).ok()
     });
+    // (SOTC_AUDIO_DUMP_WIDE=1: every channel as well, `port<N>_8.f32`, in Windows' order.)
+    let wide_dump = std::env::var_os("SOTC_AUDIO_DUMP").filter(|_| std::env::var_os("SOTC_AUDIO_DUMP_WIDE").is_some()).and_then(|d| std::fs::File::create(std::path::PathBuf::from(d).join(format!("port{}_8.f32", idx + 1))).ok());
     let mut m = MIXER.lock();
     if m.ports.len() <= idx {
         m.ports.resize_with(idx + 1, || None);
     }
-    m.ports[idx] = Some(Port { fifo: VecDeque::new(), wide: false, started: false, dry: false, volume: [1.0; 8], dump, dump_left: usize::MAX });
+    m.ports[idx] = Some(Port { fifo: VecDeque::new(), wide: false, started: false, dry: false, volume: [1.0; 8], dump, wide_dump, dump_left: usize::MAX });
     if !m.started && enabled() {
         m.started = true;
         std::thread::Builder::new().name("sound".into()).spawn(keep_playing).ok();
@@ -224,6 +234,10 @@ pub unsafe fn output(idx: usize, data: *const u8, frames: usize, channels: usize
         }
     }
     if let Some(Some(port)) = m.ports.get_mut(idx) {
+        if let Some(f) = &mut port.wide_dump {
+            let bytes: Vec<u8> = block.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = f.write_all(&bytes);
+        }
         if let Some(f) = &mut port.dump {
             // (Dumps stay stereo: `audiodump` and its tools.)
             let n = block.len().min(port.dump_left);
@@ -481,6 +495,7 @@ fn listed(names: &mut dyn Iterator<Item = String>) {
 
 /// It plays: what, for the log, and the game's sound goes there from now on.
 fn plays(name: &str, channels: usize, asked: AudioChannels, device: (usize, u32, u32)) {
+    HEARD.store(channels as u32, Relaxed);
     crate::info!(
         "audio: '{name}', {} (the device has {} channels; audio_channels {}), {} Hz, {} samples at a time{}",
         match channels {

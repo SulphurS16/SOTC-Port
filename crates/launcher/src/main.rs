@@ -379,6 +379,11 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
                 Act::Open(to) => {
                     s.open(&to);
                 }
+                Act::File(f) => {
+                    if !sys::show(&f) {
+                        s.open(&f.parent().unwrap_or(&f).to_string_lossy());
+                    }
+                }
                 Act::Pick(what, from) => {
                     let tell = app.work.tell.clone();
                     w.pick_folder(from.as_deref(), move |p| tell.tell(Told::Picked(what, p)));

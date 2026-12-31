@@ -15,13 +15,46 @@
 //!   Reverb (millibels) and wet; early reflections as one tap at
 //!   ReflectionsDelay scaled by Room x Reflections.
 //! - Custom racks (0x4002) whose module 0x1d is set are a multi-tap delay
-//!   (early reflections / echoes): eight (gain, milliseconds) taps per
-//!   channel, a level, a feedback amount and a low-pass cutoff. Also effect
-//!   returns: the taps only, no dry signal (every sampler voice has its dry
-//!   path into a submixer on port 0).
+//!   (early reflections, echoes): how much of the input itself comes out, how
+//!   much of the echoes, what goes in, what comes back, a low-pass, and up to
+//!   eight (level, milliseconds) taps.
+
+/// How far a point's curve has come (0 to 1) at `t` (0 to 1) of its time. The game's sound engine fades by the same kinds itself, out of tables (0x95bb00, 257 values each from 0x12b6b80 on), and these are what the
+/// tables hold: 0 straight, 1 slow first ((10^t - 1) / 9), 2 quick first (log10(1 + 9 t)), 3 slow at both ends (half a cosine), 4 its reverse, 5 a quarter of a sine, the other way round when it falls.
+fn shape(kind: u32, t: f32, falls: bool) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    match kind {
+        1 => (10f32.powf(t) - 1.0) / 9.0,
+        2 => (1.0 + 9.0 * t).log10(),
+        3 => (1.0 - (PI * t).cos()) / 2.0,
+        4 => (1.0 - 2.0 * t).clamp(-1.0, 1.0).acos() / PI,
+        5 if falls => 1.0 - (FRAC_PI_2 * t).cos(),
+        5 => (FRAC_PI_2 * t).sin(),
+        _ => t,
+    }
+}
+
+/// `shape` out of tables: an envelope asks for every sample.
+fn curve(kind: u32, t: f32, falls: bool) -> f32 {
+    const N: usize = 512;
+    static TABLES: std::sync::OnceLock<Vec<[f32; N + 2]>> = std::sync::OnceLock::new();
+    let i = match kind {
+        1..=4 => kind as usize - 1,
+        5 => 4 + falls as usize,
+        _ => return t,
+    };
+    let all = TABLES.get_or_init(|| (0..6).map(|i| std::array::from_fn(|k| shape((i as u32 + 1).min(5), (k as f32 / N as f32).min(1.0), i == 5))).collect());
+    let x = t.clamp(0.0, 1.0) * N as f32;
+    let k = x as usize;
+    let (a, b) = (all[i][k], all[i][k + 1]);
+    a + (b - a) * (x - k as f32)
+}
+
+/// Samples a release takes at least.
+const SHORTEST_RELEASE: u32 = 64;
 
 /// A voice envelope: forward points, then release points
-/// from STOP on. Every curve type is linear here.
+/// from STOP on.
 #[derive(Default, Clone, Debug)]
 pub struct Envelope {
     pub points: Vec<(u32, u32, f32)>,
@@ -41,6 +74,25 @@ impl Envelope {
         e
     }
 
+    /// Other points: from their start, or, for a voice that plays (`playing`), from where it is.
+    pub fn set(&mut self, points: Vec<(u32, u32, f32)>, fwd: usize, playing: bool) {
+        if playing && !self.points.is_empty() && self.points.len() == points.len() && self.fwd == fwd {
+            self.points = points;
+            return;
+        }
+        let (at, had) = (self.height, !self.points.is_empty());
+        *self = Envelope::new(points, fwd);
+        if playing {
+            // (No envelope so far: at full height. It goes on from there.)
+            self.from = if had { at } else { 1.0 };
+            self.height = self.from;
+        }
+    }
+
+    pub fn releasing(&self) -> bool {
+        self.releasing
+    }
+
     pub fn restart(&mut self) {
         self.idx = 0;
         self.t = 0;
@@ -54,6 +106,11 @@ impl Envelope {
     pub fn release(&mut self) -> bool {
         if self.points.len() <= self.fwd || self.releasing {
             return false;
+        }
+        // (Many sounds have a release of no length. They end over a millisecond, for a wave cut in the middle clicks.)
+        if self.points[self.fwd..].iter().map(|p| p.1 as u64).sum::<u64>() < SHORTEST_RELEASE as u64 {
+            self.points.truncate(self.fwd);
+            self.points.push((0, SHORTEST_RELEASE, 0.0));
         }
         self.releasing = true;
         self.idx = self.fwd;
@@ -73,9 +130,12 @@ impl Envelope {
         }
         let end = if self.releasing { self.points.len() } else { self.fwd.min(self.points.len()) };
         while self.idx < end {
-            let (_curve, dur, target) = self.points[self.idx];
+            let (kind, dur, target) = self.points[self.idx];
             if self.t < dur {
-                self.height = self.from + (target - self.from) * (self.t as f32 / dur as f32);
+                // (Most points only hold what is there.)
+                if target != self.from {
+                    self.height = self.from + (target - self.from) * curve(kind, self.t as f32 / dur as f32, target < self.from);
+                }
                 self.t += 1;
                 return self.height;
             }
@@ -490,11 +550,13 @@ impl Limiter {
     }
 }
 
-/// The multi-tap delay of a custom rack (module 0x1d): per channel, the
-/// taps' sum of delayed input (no dry signal), fed back by `feedback`, low-
-/// passed at `cutoff`, scaled by `level`.
+/// The multi-tap delay of a custom rack (module 0x1d): per channel, the input itself times `dry`, and the taps' sum of the delayed input, low-passed at `cutoff`, times `wet`; into the line goes the input times
+/// `input` and that sum times `feedback`. (Until 2026-12-31 the first two words were taken for unknown and only the taps came out. This game chains such racks and puts one before each reverb, most of
+/// them all dry with nothing in their taps: whatever went through one was gone, and with it every reverb and the far part of every sound.)
 pub struct Taps {
-    pub level: f32,
+    pub dry: f32,
+    pub wet: f32,
+    pub input: f32,
     pub feedback: f32,
     pub cutoff: f32,
     /// (gain, delay in samples).
@@ -513,9 +575,8 @@ pub struct Taps {
 const MAX_DELAY_S: f32 = 1.5;
 
 impl Taps {
-    /// From module 0x1d's words after the header: [1] -, [2] level,
-    /// [3] feedback, [4] low-pass cutoff (Hz), [5] number of taps, then
-    /// (gain, milliseconds) pairs.
+    /// From module 0x1d's words after the header, as the game's own table of a delay's settings names them (0x2dcf350, sent by 0x951df0): dry, wet, input level, feedback, low-pass (Hz), number of taps, then
+    /// eight pairs of level and milliseconds.
     pub fn from_words(w: &[u32], rate: u32) -> Option<Taps> {
         let mut t = Taps::params_from_words(w, rate)?;
         t.buf = vec![[0.0; 8]; t.need];
@@ -536,13 +597,13 @@ impl Taps {
                 taps.push((g.clamp(-2.0, 2.0), ((ms / 1000.0).min(MAX_DELAY_S) * rate) as usize));
             }
         }
-        let level = if f(2).is_finite() { f(2).clamp(0.0, 4.0) } else { 0.0 };
+        let level = |i: usize| if f(i).is_finite() { f(i).clamp(0.0, 4.0) } else { 0.0 };
         let feedback = if f(3).is_finite() { f(3).clamp(0.0, 0.9) } else { 0.0 };
         let cutoff = if f(4).is_finite() && f(4) > 0.0 { f(4) } else { rate / 2.0 };
         let len = taps.iter().map(|t| t.1).max().unwrap_or(0) + 2;
         let coef = if cutoff >= rate / 2.0 { 0.0 } else { (-2.0 * std::f32::consts::PI * cutoff / rate).exp() };
         let fb = loop_feedback(&taps, feedback);
-        Some(Taps { level, feedback, cutoff, taps, buf: Vec::new(), need: len, pos: 0, lp: [0.0; 8], coef, fb })
+        Some(Taps { dry: level(0), wet: level(1), input: level(2), feedback, cutoff, taps, buf: Vec::new(), need: len, pos: 0, lp: [0.0; 8], coef, fb })
     }
 
     /// New parameters (`params_from_words`), keeping the delay line (the
@@ -558,7 +619,7 @@ impl Taps {
             self.buf = b;
             self.pos = n % self.buf.len();
         }
-        self.level = new.level;
+        (self.dry, self.wet, self.input) = (new.dry, new.wet, new.input);
         self.feedback = new.feedback;
         self.cutoff = new.cutoff;
         self.taps = new.taps;
@@ -593,8 +654,8 @@ impl Taps {
         let mut w = [0f32; 8];
         for c in 0..ch {
             self.lp[c] = out[c] * (1.0 - self.coef) + self.lp[c] * self.coef;
-            out[c] = self.lp[c] * self.level;
-            w[c] = x[c] + self.lp[c] * fb;
+            out[c] = x[c] * self.dry + self.lp[c] * self.wet;
+            w[c] = x[c] * self.input + self.lp[c] * fb;
         }
         self.buf[self.pos] = w;
         self.pos = wrap_inc(self.pos, n);
@@ -602,11 +663,10 @@ impl Taps {
     }
 }
 
-/// The feedback of a multi-tap delay: loop gain kept below 0.7 (the taps'
-/// sum times the feedback).
+/// The feedback of a multi-tap delay: the loop's gain (the taps' sum times the feedback) kept below 0.95, so that nothing can grow.
 fn loop_feedback(taps: &[(f32, usize)], feedback: f32) -> f32 {
     let sum: f32 = taps.iter().map(|t| t.0.abs()).sum();
-    if sum > 0.0 { feedback.min(0.7 / sum) } else { 0.0 }
+    if sum > 0.0 { feedback.min(0.95 / sum) } else { 0.0 }
 }
 
 /// Filter shapes of the sampler and submixer filter parameters (their type
@@ -636,6 +696,11 @@ impl FilterKind {
         }
     }
 }
+
+/// The lowest corner a filter goes down to, in parts of the rate: 48 Hz. The game asks for a high-pass at 1 Hz on the bus nearly everything goes through and for one at 0 on most of its sounds, and on a PS4 both cut at 48 Hz:
+/// two recordings of the opening, by two people, lie 3 dB under the sounds as they are in the files at 44 Hz, 8 at 29 and 13 at 21, which is that high-pass with that Q at 48 Hz to 0.3 dB; another game recorded the same way has
+/// its full bass down to 12 Hz, so it isn't the console's output; and a colossus's steps lack twice as much (2026-12-31).
+const LOWEST_FC: f32 = 0.001;
 
 /// One equalizer band: a biquad (RBJ cookbook) with its state per channel.
 /// `level` is a linear gain (the shelf's or peak's gain, the pass-band gain
@@ -676,7 +741,7 @@ impl Biquad {
 
     fn design(&mut self, rate: u32) {
         let fs = rate.max(1) as f32;
-        let fc = self.fc.clamp(10.0, fs * 0.49);
+        let fc = self.fc.clamp(fs * LOWEST_FC, fs * 0.49);
         let q = self.q.clamp(0.1, 20.0);
         let w0 = std::f32::consts::TAU * fc / fs;
         let (sn, cs) = w0.sin_cos();
@@ -1065,17 +1130,58 @@ mod tests {
 
     #[test]
     fn envelope_attack_hold_release() {
-        // Up to 1.0 over 4 samples, hold; release to 0 over 2.
-        let mut e = Envelope::new(vec![(0, 4, 1.0), (0, 2, 0.0)], 1);
+        // Up to 1.0 over 4 samples, hold; release to 0 over 100.
+        let mut e = Envelope::new(vec![(0, 4, 1.0), (0, 100, 0.0)], 1);
         let a: Vec<f32> = (0..6).map(|_| e.step()).collect();
         assert_eq!(a, vec![0.0, 0.25, 0.5, 0.75, 1.0, 1.0]);
         assert!(e.release());
-        let r: Vec<f32> = (0..3).map(|_| e.step()).collect();
-        assert_eq!(r, vec![1.0, 0.5, 0.0]);
+        let r: Vec<f32> = (0..101).map(|_| e.step()).collect();
+        assert!(r[0] == 1.0 && (r[50] - 0.5).abs() < 1e-6 && r[100] == 0.0);
         assert!(e.done());
         let mut none = Envelope::new(Vec::new(), 0);
         assert_eq!(none.step(), 1.0);
         assert!(!none.release());
+    }
+
+    /// The game's own tables, a value every sixteenth (0x12b6fa0, 0x12b71b0, 0x12b6d90, 0x12b73c0, 0x12b6b80).
+    #[test]
+    fn envelope_curves_are_the_games() {
+        for (kind, want) in [
+            (0, [0.25, 0.5, 0.75]),
+            (1, [0.086, 0.240, 0.514]),
+            (2, [0.512, 0.740, 0.889]),
+            (3, [0.146, 0.500, 0.854]),
+            (4, [0.333, 0.500, 0.667]),
+            (5, [0.383, 0.707, 0.924]),
+        ] {
+            for (k, w) in want.into_iter().enumerate() {
+                let t = (k + 1) as f32 / 4.0;
+                assert!((shape(kind, t, false) - w).abs() < 0.001 && (curve(kind, t, false) - w).abs() < 0.001, "{kind} at {t}");
+            }
+            assert!(curve(kind, 0.0, false).abs() < 1e-6 && (curve(kind, 1.0, false) - 1.0).abs() < 1e-6);
+        }
+        // A fade out by the sine kind is the fade in backwards.
+        assert!((curve(5, 0.25, true) - (1.0 - curve(5, 0.75, false))).abs() < 1e-4);
+        // The menus' click: in over 40 ms, slow first, at its full height from then on.
+        let mut e = Envelope::new(vec![(1, 1920, 1.0), (0, 480000, 1.0), (0, 480000, 1.0), (0, 0, 0.0)], 3);
+        let h: Vec<f32> = (0..4000).map(|_| e.step()).collect();
+        assert!((h[960] - 0.240).abs() < 0.002 && h[1920] == 1.0 && h[3999] == 1.0, "{} {}", h[960], h[1920]);
+        // Its release has no length: out over a millisecond, without a click.
+        assert!(e.release() && e.releasing());
+        let h: Vec<f32> = (0..65).map(|_| e.step()).collect();
+        assert!(h.windows(2).all(|w| (w[0] - w[1]).abs() < 0.02) && h[64] == 0.0 && e.done());
+    }
+
+    /// What a PS4 shows of the high-pass "at 1 Hz" with a Q of 0.769 on the way out: 3 dB at 44 Hz, 6 at 35, 8.5 at 29.
+    #[test]
+    fn filters_go_no_lower_than_48_hz() {
+        for asked in [0.0, 1.0, 48.0] {
+            let mut f = Biquad::new(FilterKind::HighPass, asked, 0.769, 1.0, 48000);
+            for (hz, want) in [(44.0, -3.1), (35.0, -6.0), (29.0, -8.8), (56.0, -1.2), (100.0, 0.0)] {
+                let db = 20.0 * gain_at(&mut f, hz).log10();
+                assert!((db - want).abs() < 0.3, "{asked} Hz asked, {hz}: {db}");
+            }
+        }
     }
 
     #[test]
@@ -1232,9 +1338,8 @@ mod tests {
     }
 
     #[test]
-    fn taps_delay_without_dry() {
-        // Words: [0] -, [1] -, [2] level 1.0, [3] feedback 0, [4] cutoff 24 kHz,
-        // [5] 2 taps, (0.5 @ 1 ms), (0.25 @ 2 ms).
+    fn taps_delay_dry_and_wet() {
+        // Dry 0, wet 1, input 1, feedback 0, low-pass 24 kHz, 2 taps: (0.5 @ 1 ms), (0.25 @ 2 ms).
         let w = [0, 1.0f32.to_bits(), 1.0f32.to_bits(), 0, 24000.0f32.to_bits(), 2, 0.5f32.to_bits(), 1.0f32.to_bits(), 0.25f32.to_bits(), 2.0f32.to_bits()];
         let mut t = Taps::from_words(&w, 48000).unwrap();
         assert_eq!(t.taps, vec![(0.5, 48), (0.25, 96)]);
@@ -1247,15 +1352,35 @@ mod tests {
         assert!((ys[47] - 0.5).abs() < 1e-6, "{}", ys[47]);
         assert!((ys[95] - 0.25).abs() < 1e-6, "{}", ys[95]);
         assert!(ys.iter().enumerate().all(|(i, &v)| i == 47 || i == 95 || v == 0.0));
+        // As the game sets those before its reverbs: all dry, one tap without a level: what goes in comes out, at once and unchanged.
+        let w = [1.0f32.to_bits(), 0, 1.0f32.to_bits(), 0.067f32.to_bits(), 24000.0f32.to_bits(), 1, 0, 1000.0f32.to_bits()];
+        let mut t = Taps::from_words(&w, 48000).unwrap();
+        for k in 0..300 {
+            let mut x = [0f32; 8];
+            for (c, v) in x.iter_mut().enumerate() {
+                *v = (k * (c + 1)) as f32 * 0.001;
+            }
+            assert_eq!(t.process(&x, 8), x);
+        }
+        // Dry and wet together, half of the input into the line, the echo coming back.
+        let w = [0.5f32.to_bits(), 0.8f32.to_bits(), 0.5f32.to_bits(), 0.25f32.to_bits(), 24000.0f32.to_bits(), 1, 1.0f32.to_bits(), 1.0f32.to_bits()];
+        let mut t = Taps::from_words(&w, 48000).unwrap();
+        let mut x = [0f32; 8];
+        x[1] = 1.0;
+        let mut ys = vec![t.process(&x, 2)[1]];
+        ys.extend((1..150).map(|_| t.process(&[0.0; 8], 2)[1]));
+        for (i, want) in [(0, 0.5), (48, 0.4), (96, 0.1), (144, 0.025)] {
+            assert!((ys[i] - want).abs() < 1e-6, "{i}: {}", ys[i]);
+        }
     }
 
     #[test]
     fn taps_match_the_modulo_form() {
         // Feedback, a low-pass and three taps (one at the longest delay):
         // bit for bit what the per-frame modulo and feedback sum gave.
-        let w = [0, 0, 0.8f32.to_bits(), 0.6f32.to_bits(), 3000.0f32.to_bits(), 3, 0.5f32.to_bits(), 1.0f32.to_bits(), (-0.3f32).to_bits(), 2.5f32.to_bits(), 0.25f32.to_bits(), 4.0f32.to_bits()];
+        let w = [0.4f32.to_bits(), 0.8f32.to_bits(), 0.9f32.to_bits(), 0.6f32.to_bits(), 3000.0f32.to_bits(), 3, 0.5f32.to_bits(), 1.0f32.to_bits(), (-0.3f32).to_bits(), 2.5f32.to_bits(), 0.25f32.to_bits(), 4.0f32.to_bits()];
         let mut t = Taps::from_words(&w, 48000).unwrap();
-        let (n, coef, level) = (t.buf.len(), t.coef, t.level);
+        let (n, coef) = (t.buf.len(), t.coef);
         let (mut buf, mut pos, mut lp) = (vec![[0f32; 8]; n], 0usize, [0f32; 8]);
         let mut x = 0x2545_f491u32;
         for _ in 0..2000 {
@@ -1271,12 +1396,12 @@ mod tests {
                 }
             }
             let sum: f32 = t.taps.iter().map(|t| t.0.abs()).sum();
-            let fb = if sum > 0.0 { t.feedback.min(0.7 / sum) } else { 0.0 };
+            let fb = if sum > 0.0 { t.feedback.min(0.95 / sum) } else { 0.0 };
             let mut wr = [0f32; 8];
             for c in 0..3 {
                 lp[c] = want[c] * (1.0 - coef) + lp[c] * coef;
-                want[c] = lp[c] * level;
-                wr[c] = fr[c] + lp[c] * fb;
+                want[c] = fr[c] * t.dry + lp[c] * t.wet;
+                wr[c] = fr[c] * t.input + lp[c] * fb;
             }
             buf[pos] = wr;
             pos = (pos + 1) % n;
@@ -1307,7 +1432,7 @@ mod tests {
         for _ in 0..48000 {
             assert_eq!(r.process(0.0), [0.0; 8]);
         }
-        let words = [0, 0, 0.5f32.to_bits(), 0.3f32.to_bits(), 8000f32.to_bits(), 2, 0.6f32.to_bits(), 120f32.to_bits(), 0.4f32.to_bits(), 250f32.to_bits()];
+        let words = [0, 0.5f32.to_bits(), 1.0f32.to_bits(), 0.3f32.to_bits(), 8000f32.to_bits(), 2, 0.6f32.to_bits(), 120f32.to_bits(), 0.4f32.to_bits(), 250f32.to_bits()];
         let mut t = Taps::from_words(&words, 48000).unwrap();
         t.process(&[1.0; 8], 2);
         for _ in 0..4800 {

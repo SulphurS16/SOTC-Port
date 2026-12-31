@@ -162,7 +162,8 @@ sysv! {
         let Some(Some(p)) = ports.get((h - 1) as usize) else { return 0x8026_0004u32 as i32 };
         std::ptr::write_bytes(st, 0, 32);
         *(st as *mut u16) = 1; // connected primary
-        *st.add(2) = port_channels(p.format).min(8) as u8;
+        // (As many as are heard, not as many as the port takes: a PS4 on two speakers says two. Until 2026-12-31 always eight.)
+        *st.add(2) = (port_channels(p.format) as u8).min(crate::audio::heard());
         *(st.add(4) as *mut i16) = 127;
         0
     }

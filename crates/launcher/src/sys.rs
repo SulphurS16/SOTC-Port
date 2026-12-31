@@ -162,6 +162,25 @@ pub fn let_in_front(_process: u32) {
     }
 }
 
+/// The file's folder in the system's own window for files, with the file marked. False: this system has no way for it, or it failed.
+pub fn show(_file: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut arg = std::ffi::OsString::from("/select,\"");
+        arg.push(_file);
+        arg.push("\"");
+        // (Written out whole: Explorer reads its arguments its own way.)
+        std::process::Command::new("explorer.exe").raw_arg(arg).spawn().is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg("-R").arg(_file).spawn().is_ok()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    false
+}
+
 /// Whether a process still runs, and what it gave back if it doesn't and that is known.
 #[cfg(windows)]
 fn state(pid: u32) -> Result<(), Option<u32>> {
