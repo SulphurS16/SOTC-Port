@@ -64,6 +64,28 @@ pub fn look() -> windows::core::Result<There> {
     Ok(t)
 }
 
+/// The device that plays: Windows' word for it, whether it is the one that was asked for, or the system's own choice.
+#[derive(Clone)]
+struct Plays {
+    id: String,
+    asked: bool,
+    own: bool,
+}
+static PLAYS: Mutex<Option<Plays>> = Mutex::new(None);
+impl Plays {
+    /// Whether it still is the one to play on. (One that only stands in for another never is.)
+    fn still(&self, e: &IMMDeviceEnumerator) -> bool {
+        // SAFETY: plain questions.
+        unsafe {
+            if self.own {
+                return e.GetDefaultAudioEndpoint(eRender, eConsole).is_ok_and(|d| id_of(&d) == self.id);
+            }
+            let wide: Vec<u16> = self.id.encode_utf16().chain([0]).collect();
+            self.asked && e.GetDevice(PCWSTR(wide.as_ptr())).and_then(|d| d.GetState()).is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+        }
+    }
+}
+
 impl There {
     /// The device to play on: the one of that name (or with it in its name), else the system's choice; and whether it is the one that was asked for.
     pub fn choose(&self, want: Option<&str>) -> (String, bool) {
@@ -88,8 +110,16 @@ fn watch() {
     }
     let looks = || {
         crate::cores::away();
+        let e = enumerator().ok();
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            // (All of them are looked at only when what plays isn't it any more: that takes 5 ms with ten devices.)
+            let plays = PLAYS.lock().clone();
+            if plays.zip(e.as_ref()).is_some_and(|(p, e)| p.still(e)) {
+                // (What was seen while it flickered no longer counts.)
+                *SEEN.lock() = None;
+                continue;
+            }
             if let Ok(t) = look() {
                 *SEEN.lock() = Some(Arc::new(t));
             }
@@ -155,6 +185,7 @@ unsafe fn run(want: Option<&str>, channels: Option<usize>, rate: u32, mix: Mix, 
     let there = look()?;
     let (id, asked) = there.choose(want);
     *SEEN.lock() = None;
+    *PLAYS.lock() = Some(Plays { id: id.clone(), asked, own: want.is_none() });
     watch();
     // SAFETY: as COM has it: pointers to what lives here, objects that count themselves.
     unsafe {
@@ -259,6 +290,26 @@ unsafe fn run(want: Option<&str>, channels: Option<usize>, rate: u32, mix: Mix, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a look takes (`cargo test -p sotc -- --ignored --nocapture a_look`).
+    #[test]
+    #[ignore]
+    fn a_look_at_the_devices() {
+        let n = look().unwrap().all.len();
+        let t = Instant::now();
+        for _ in 0..50 {
+            look().unwrap();
+        }
+        println!("{n} devices, {:.2} ms a look", t.elapsed().as_secs_f64() * 1e3 / 50.0);
+        let (e, l) = (enumerator().unwrap(), look().unwrap());
+        for own in [true, false] {
+            let (p, t) = (Plays { id: l.standard.clone(), asked: true, own }, Instant::now());
+            for _ in 0..50 {
+                assert!(p.still(&e));
+            }
+            println!("{:.2} ms whether it is still that one", t.elapsed().as_secs_f64() * 1e3 / 50.0);
+        }
+    }
 
     #[test]
     fn no_more_channels_than_speakers() {
