@@ -45,9 +45,9 @@ Press **Prepare Shaders** in the launcher before you play. It makes the game's s
 ## Known issues
 
 - Nobody has played the port from start to finish yet. It was tested by scripts on one PC.
-- AMD and Intel graphics cards, Intel processors, HDR screens and real controllers have not been tested.
+- AMD and Intel graphics cards, Intel processors, HDR screens and real controllers have not been tested here.
 - Intel's built-in graphics from before Arc can't run the port yet.
-- Only the European release of the game was tested. The American, Japanese, Asian and Chinese ones should work.
+- Only the European release of the game was tested here. The American one runs for a player, and the Japanese, Asian and Chinese ones should work.
 
 See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report it](docs/report-a-bug.md).
 
