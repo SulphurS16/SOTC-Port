@@ -8,7 +8,7 @@
 
 use super::patch::{own, rd, wr};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// The players' choices: percent of the game's size; percent of the picture's width and height kept free at each edge; the HUD's shape on wider screens (`WIDE`).
 pub static HUD: AtomicU32 = AtomicU32::new(100);
@@ -24,6 +24,7 @@ own! {
     clear(also): 0x23ab10, fn(u64), clear;
     over(also): 0x23b270, fn(u64), over;
     draw(also): 0x23b870, fn(u64, u64, u64), draw;
+    mark(also): 0x1649d0, fn(u64, u64, u64, u64, u64, u64, u64, u64, u64), mark;
 }
 
 /// The record's place in the UI manager and its size.
@@ -175,6 +176,20 @@ extern "sysv64" fn updates(manager: u64, entry: u64) {
     }
 }
 
+/// How far what is being drawn is moved in the picture, in points (two numbers' bits; `draw`).
+static MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// A mark at a point of the world, the bow's: from one corner to the other, in points. The engine projects the point and counts its place over the whole picture, while all that is drawn here lies by the
+/// canvas and is moved there. So much is taken off again. (Until 2026-12-31 the bow's mark stood as far beside the arrow's way on wider screens as the canvas begins: 320 points at 2560 x 1080.)
+extern "sysv64" fn mark(ui: u64, from: u64, to: u64, a: u64, b: u64, colour: u64, picture: u64, z: u64, r: u64) {
+    let Some(f) = own::mark() else { return };
+    let m = MOVED.load(Relaxed);
+    let (dx, dy) = (f32::from_bits(m as u32), f32::from_bits((m >> 32) as u32));
+    // SAFETY: the engine's two corners.
+    let [from, to] = [from, to].map(|p| unsafe { rd::<[f32; 2]>(p) }).map(|[x, y]| [x - dx, y - dy]);
+    f(ui, from.as_ptr() as u64, to.as_ptr() as u64, a, b, colour, picture, z, r)
+}
+
 /// The lists are begun anew: the layout of the frame's scenes comes next.
 extern "sysv64" fn clear(r: u64) {
     // SAFETY: as `updates`; the menus' numbers, whatever scene was brought up to date last.
@@ -301,6 +316,8 @@ extern "sysv64" fn draw(record: u64, list: u64, r: u64) {
                     c.carried = false;
                 }
                 c.moved = shift(&n, if is_hud { at.unwrap_or(canvas) } else { canvas });
+                let [x, y] = c.moved.unwrap_or_default();
+                MOVED.store(x.to_bits() as u64 | (y.to_bits() as u64) << 32, Relaxed);
             }
             f(own, list, r);
             for d in DRAWS {
