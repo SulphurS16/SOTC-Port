@@ -169,13 +169,26 @@ pub struct I3dl2 {
     pub reflections_delay: f32,
     pub reverb: i32,
     pub reverb_delay: f32,
+    /// The pitch `room_hf` and `decay_hf` are meant at (Hz).
+    pub hf_reference: f32,
 }
 
 impl Default for I3dl2 {
     fn default() -> Self {
         // (Until the title sets it: wet only, a medium room.)
-        I3dl2 { wet: 1.0, dry: 0.0, room: -1000, room_hf: -100, decay: 1.5, decay_hf: 0.8, reflections: -2600, reflections_delay: 0.007, reverb: 200, reverb_delay: 0.011 }
+        I3dl2 { wet: 1.0, dry: 0.0, room: -1000, room_hf: -100, decay: 1.5, decay_hf: 0.8, reflections: -2600, reflections_delay: 0.007, reverb: 200, reverb_delay: 0.011, hf_reference: 5000.0 }
     }
+}
+
+/// The feedback of a one-pole low-pass (1 at the bottom) that lets `gain` (an amplitude) through at `hz`.
+fn one_pole_at(gain: f32, hz: f32, rate: u32) -> f32 {
+    let g = (gain as f64 * gain as f64).clamp(1e-6, 1.0);
+    if g > 0.9999 {
+        return 0.0;
+    }
+    let c = (std::f64::consts::TAU * hz.clamp(20.0, rate as f32 * 0.45) as f64 / rate as f64).cos();
+    let (h, r) = (1.0 - g * c, 1.0 - g);
+    (((h - (h * h - r * r).max(0.0).sqrt()) / r).clamp(0.0, 0.995)) as f32
 }
 
 /// Millibels to an amplitude factor.
@@ -187,6 +200,8 @@ struct Comb {
     buf: Vec<f32>,
     pos: usize,
     fb: f32,
+    /// The low-pass in its loop (high tones die away faster) and its state.
+    damp: f32,
     lp: f32,
 }
 
@@ -294,8 +309,10 @@ pub struct Reverb {
     pre_pos: usize,
     refl_delay: usize,
     late_delay: usize,
-    /// Comb damping (feedback low-pass) and the input's RoomHF low-pass.
-    damp: f32,
+    /// Where they were at the last block: a new delay is faded over to within one.
+    was_refl: usize,
+    was_late: usize,
+    /// The input's RoomHF low-pass.
     in_coef: f32,
     in_lp: f32,
     /// The input's DC-blocking high-pass (`REVERB_HP_HZ`): previous input
@@ -306,6 +323,9 @@ pub struct Reverb {
     /// Output scale: energy normalization x Room x Reverb x wet.
     late_gain: f32,
     refl_gain: f32,
+    /// The same at the last block's end.
+    was_late_gain: f32,
+    was_refl_gain: f32,
     /// Scratch of `process_block`: per frame the combs' mix (the plain sum,
     /// or the Hadamard rows) and the reflections; one slot's samples.
     mix: Vec<[f32; 8]>,
@@ -321,60 +341,78 @@ impl Reverb {
     pub fn new(p: I3dl2, rate: u32, multi: bool) -> Reverb {
         let rate = rate.max(8000);
         let scale = rate as f32 / 48000.0;
-        let decay = p.decay.clamp(0.1, 20.0);
         // (Freeverb's comb lengths; the two-channel form keeps its six.)
         let lens: &[usize] = if multi { &[1557, 1617, 1491, 1422, 1277, 1356, 1188, 1116] } else { &[1557, 1617, 1491, 1422, 1277, 1356] };
         let combs: Vec<Comb> = lens
             .iter()
             .map(|&d| {
-                let len = ((d as f32 * scale) as usize).max(1);
-                let t = len as f32 / rate as f32;
-                Comb { buf: vec![0.0; len], pos: 0, fb: 10f32.powf(-3.0 * t / decay), lp: 0.0 }
+                Comb { buf: vec![0.0; ((d as f32 * scale) as usize).max(1)], pos: 0, fb: 0.0, damp: 0.0, lp: 0.0 }
             })
             .collect();
         let ap = |d: usize| Allpass { buf: vec![0.0; ((d as f32 * scale) as usize).max(1)], pos: 0 };
         let slots = if multi { REVERB_SLOTS.len() } else { 2 };
         let aps = (0..slots).map(|k| [ap(556 + 23 * k), ap(441 + 23 * k)]).collect();
-        // Energy of the summed combs' impulse responses (unit input):
-        // sum over combs of 1 / (1 - fb^2); normalized to 1 (signs in the
-        // sums change nothing: the combs' outputs are uncorrelated).
-        let energy: f32 = combs.iter().map(|c| 1.0 / (1.0 - c.fb * c.fb).max(1e-4)).sum();
-        let norm = 1.0 / energy.sqrt();
-        // High frequencies decay faster by DecayHFRatio (1 = as fast as lows).
-        let damp = (1.0 - p.decay_hf.clamp(0.1, 2.0)).clamp(0.0, 0.85) * 0.7;
-        // RoomHF: a gentle input low-pass (a 5 kHz reference).
-        let hf = mb(p.room_hf.min(0));
-        let in_coef = (1.0 - hf).clamp(0.0, 0.9);
-        let refl_delay = ((p.reflections_delay.clamp(0.0, 0.3)) * rate as f32) as usize;
-        let late_delay = (((p.reflections_delay + p.reverb_delay).clamp(0.0, 0.4)) * rate as f32) as usize;
-        let room = mb(p.room.min(0));
-        Reverb {
+        let mut r = Reverb {
             p,
             rate,
             multi,
             combs,
             ap: aps,
-            pre: vec![0.0; late_delay.max(refl_delay) + 2],
+            pre: vec![0.0; (LONGEST_PRE_DELAY * rate as f32) as usize + 2],
             pre_pos: 0,
-            refl_delay,
-            late_delay,
-            damp,
-            in_coef,
+            refl_delay: 0,
+            late_delay: 0,
+            was_refl: 0,
+            was_late: 0,
+            in_coef: 0.0,
             in_lp: 0.0,
             hp_x: 0.0,
             hp_y: 0.0,
             hp_r: one_pole_r(REVERB_HP_HZ, rate),
-            late_gain: norm * room * mb(p.reverb) * p.wet,
-            refl_gain: room * mb(p.reflections) * p.wet,
+            late_gain: 0.0,
+            refl_gain: 0.0,
+            was_late_gain: 0.0,
+            was_refl_gain: 0.0,
             mix: Vec::new(),
             refl: Vec::new(),
             slot: Vec::new(),
-        }
+        };
+        r.set(p);
+        (r.was_refl, r.was_late, r.was_late_gain, r.was_refl_gain) = (r.refl_delay, r.late_delay, r.late_gain, r.refl_gain);
+        r
     }
 
-    /// Whether the parameters, rate or form changed enough to rebuild.
-    pub fn matches(&self, p: &I3dl2, rate: u32, multi: bool) -> bool {
-        self.p == *p && self.rate == rate.max(8000) && self.multi == multi
+    /// Other parameters, with all that rings in it kept: the game lets them glide from one place's to the next's, a step every few milliseconds. (Until 2026-12-31 each step made a new one, and the tail was cut off.)
+    pub fn set(&mut self, p: I3dl2) {
+        self.p = p;
+        let decay = p.decay.clamp(0.1, 20.0);
+        // High tones die away faster by DecayHFRatio (at 1 as fast as the low ones): at HFReference a loop loses what makes its decay that much shorter.
+        let high = decay * p.decay_hf.clamp(0.1, 1.0);
+        for c in &mut self.combs {
+            let t = c.buf.len() as f32 / self.rate as f32;
+            c.fb = 10f32.powf(-3.0 * t / decay);
+            c.damp = one_pole_at(10f32.powf(-3.0 * t / high) / c.fb, p.hf_reference, self.rate);
+        }
+        // Energy of the summed combs' impulse responses (unit input):
+        // sum over combs of 1 / (1 - fb^2); normalized to 1 (signs in the
+        // sums change nothing: the combs' outputs are uncorrelated).
+        let energy: f32 = self.combs.iter().map(|c| 1.0 / (1.0 - c.fb * c.fb).max(1e-4)).sum();
+        let norm = 1.0 / energy.sqrt();
+        // RoomHF: what goes in, so much weaker at HFReference.
+        self.in_coef = one_pole_at(mb(p.room_hf.min(0)), p.hf_reference, self.rate);
+        self.refl_delay = ((p.reflections_delay.clamp(0.0, 0.3)) * self.rate as f32) as usize;
+        self.late_delay = (((p.reflections_delay + p.reverb_delay).clamp(0.0, LONGEST_PRE_DELAY)) * self.rate as f32) as usize;
+        let room = mb(p.room.min(0));
+        self.late_gain = norm * room * mb(p.reverb) * p.wet;
+        self.refl_gain = room * mb(p.reflections) * p.wet;
+    }
+
+    /// Whether it is one for this rate and form; other parameters come by `set`.
+    pub fn fits(&self, rate: u32, multi: bool) -> bool {
+        self.rate == rate.max(8000) && self.multi == multi
+    }
+    pub fn parameters(&self) -> &I3dl2 {
+        &self.p
     }
 
     /// Whether the reverb has died away: every value of its state under
@@ -421,6 +459,7 @@ impl Reverb {
         let run = self.ap.iter().flatten().map(|a| a.buf.len()).min().unwrap_or(1).max(1);
         for xs in x.chunks(run) {
             self.run(xs, out);
+            (self.was_refl, self.was_late, self.was_late_gain, self.was_refl_gain) = (self.refl_delay, self.late_delay, self.late_gain, self.refl_gain);
         }
     }
 
@@ -428,7 +467,10 @@ impl Reverb {
         let (mut mix, mut refl, mut slot) = (std::mem::take(&mut self.mix), std::mem::take(&mut self.refl), std::mem::take(&mut self.slot));
         mix.clear();
         refl.clear();
-        for &x in xs {
+        let step = 1.0 / xs.len().max(1) as f32;
+        let glides = self.was_refl != self.refl_delay || self.was_late != self.late_delay;
+        for (i, &x) in xs.iter().enumerate() {
+            let along = (i + 1) as f32 * step;
             // (DC and the lowest rumble kept out: at DC every comb's gain is
             // 1 / (1 - fb), ~13 times the reverb's broadband level for a 3 s
             // decay, so a low thump came back as a DC swell of the decay's
@@ -443,13 +485,17 @@ impl Reverb {
                 let d = d.min(n - 1);
                 if self.pre_pos >= d { self.pre_pos - d } else { self.pre_pos + n - d }
             };
-            let late_in = self.pre[at(self.late_delay)];
-            refl.push(self.pre[at(self.refl_delay)] * self.refl_gain);
+            let (mut late_in, mut early) = (self.pre[at(self.late_delay)], self.pre[at(self.refl_delay)]);
+            if glides {
+                late_in = late_in * along + self.pre[at(self.was_late)] * (1.0 - along);
+                early = early * along + self.pre[at(self.was_refl)] * (1.0 - along);
+            }
+            refl.push(early * (self.was_refl_gain + (self.refl_gain - self.was_refl_gain) * along));
             self.pre_pos = wrap_inc(self.pre_pos, n);
             let mut y = [0f32; 8];
             for (c, yo) in self.combs.iter_mut().zip(y.iter_mut()) {
                 let v = c.buf[c.pos];
-                c.lp = v * (1.0 - self.damp) + c.lp * self.damp;
+                c.lp = v * (1.0 - c.damp) + c.lp * c.damp;
                 c.buf[c.pos] = late_in + c.lp * c.fb;
                 c.pos = wrap_inc(c.pos, c.buf.len());
                 *yo = v;
@@ -475,14 +521,17 @@ impl Reverb {
             for a in aps.iter_mut() {
                 a.process_block(&mut slot);
             }
-            for ((o, &s), &r) in out[base..].iter_mut().zip(&slot).zip(&refl) {
-                o[ch] = s * self.late_gain + if ch < 2 { r } else { 0.0 };
+            let (g0, g1) = (self.was_late_gain, (self.late_gain - self.was_late_gain) * step);
+            for (i, ((o, &s), &r)) in out[base..].iter_mut().zip(&slot).zip(&refl).enumerate() {
+                o[ch] = s * (g0 + g1 * (i + 1) as f32) + if ch < 2 { r } else { 0.0 };
             }
         }
         (self.mix, self.refl, self.slot) = (mix, refl, slot);
     }
 }
 
+/// The longest way before a reverb's tail begins (s).
+const LONGEST_PRE_DELAY: f32 = 0.4;
 /// Corner of the reverb input's DC-blocking high-pass (Hz).
 const REVERB_HP_HZ: f32 = 40.0;
 /// Corner of the mastering output's DC blocker (Hz): below hearing.
@@ -1184,9 +1233,74 @@ mod tests {
         }
     }
 
+    /// The first ear of an impulse through the Shrine's reverb, `glide` telling the parameters before each block of 256.
+    fn ring(blocks: usize, glide: impl Fn(usize, &mut Reverb)) -> Vec<f32> {
+        let p = I3dl2 { wet: 1.0, dry: 0.0, room: -674, room_hf: -57, decay: 1.16, decay_hf: 0.69, reflections: -1151, reflections_delay: 0.065, reverb: -183, reverb_delay: 0.0295, hf_reference: 1374.6 };
+        let mut r = Reverb::new(p, 48000, true);
+        let (mut all, mut out) = (Vec::new(), Vec::new());
+        for k in 0..blocks {
+            glide(k, &mut r);
+            let mut x = [0f32; 256];
+            if k == 0 {
+                x[0] = 1.0;
+            }
+            r.process_block(&x, &mut out);
+            all.extend(out.iter().map(|o| o[0]));
+        }
+        all
+    }
+
+    /// The game lets a reverb's parameters glide as Wander goes from one place to the next, a step nearly every block: what rings goes on, without a jump.
+    #[test]
+    fn a_reverb_rings_on_while_its_parameters_glide() {
+        let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        let still = ring(200, |_, _| {});
+        let glides = ring(200, |k, r| {
+            let mut p = *r.parameters();
+            (p.room, p.reflections_delay, p.decay) = (-674 + (k % 3) as i32, 0.065 + 0.0001 * (k % 4) as f32, 1.16 + 0.001 * (k % 5) as f32);
+            r.set(p);
+        });
+        let (a, b) = (energy(&still[12000..]), energy(&glides[12000..]));
+        assert!(a > 1e-4 && (a / b - 1.0).abs() < 0.25, "{a} {b}");
+        // (Another room altogether: what rings changes over a block and not from one sample to the next.)
+        let other = ring(200, |k, r| if k == 60 { r.set(I3dl2 { room: -4000, ..*r.parameters() }) });
+        assert_eq!(other[..60 * 256], still[..60 * 256]);
+        assert!(other[60 * 256..60 * 256 + 8].iter().zip(&still[60 * 256..]).all(|(a, b)| (a - b).abs() <= b.abs() * 0.05 + 1e-6));
+    }
+
+    /// DecayHFRatio and RoomHF hold at HFReference: there the Shrine's reverb dies in 0.8 s and not in 1.16, higher up faster still.
+    #[test]
+    fn high_tones_die_as_fast_as_asked() {
+        let x = ring(260, |_, _| {});
+        // How long a tone's range takes to lose 60 dB: its level 0.25 s and 0.65 s in, over a fifth of a second each.
+        let dies = |lo: f32, hi: f32| {
+            let at = |t: f32| {
+                let s = &x[(t * 48000.0) as usize..][..9600];
+                let (mut e, mut hz) = (0f64, lo);
+                while hz < hi {
+                    let (mut c, mut d) = (0f64, 0f64);
+                    for (i, v) in s.iter().enumerate() {
+                        let w = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / s.len() as f64).cos();
+                        let (sn, cs) = (std::f64::consts::TAU * hz as f64 * i as f64 / 48000.0).sin_cos();
+                        c += *v as f64 * w * cs;
+                        d += *v as f64 * w * sn;
+                    }
+                    e += c * c + d * d;
+                    hz += 10.0;
+                }
+                10.0 * e.log10()
+            };
+            60.0 * 0.4 / (at(0.25) - at(0.65))
+        };
+        let (low, there, high) = (dies(150.0, 350.0), dies(1250.0, 1500.0), dies(4000.0, 4300.0));
+        assert!((low - 1.14).abs() < 0.2, "{low}");
+        assert!((there - 0.8).abs() < 0.15, "{there}");
+        assert!(high < 0.45, "{high}");
+    }
+
     #[test]
     fn reverb_is_wet_only_and_decays() {
-        let p = I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 1.0, decay_hf: 1.0, reflections: -10000, reflections_delay: 0.01, reverb: 0, reverb_delay: 0.0 };
+        let p = I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 1.0, decay_hf: 1.0, reflections: -10000, reflections_delay: 0.01, reverb: 0, reverb_delay: 0.0, hf_reference: 5000.0 };
         let mut r = Reverb::new(p, 48000, false);
         // An impulse: no output at once (wet only), energy near 1, and the
         // last 0.5 s far below the first.
@@ -1214,7 +1328,7 @@ mod tests {
     fn reverb_blocks_match_frame_by_frame() {
         // Grains (and odd lengths, longer than an allpass) give the frame-by-
         // frame results bit for bit, in both forms.
-        let p = I3dl2 { wet: 1.0, dry: 0.0, room: -200, room_hf: -300, decay: 2.7, decay_hf: 0.7, reflections: -1200, reflections_delay: 0.02, reverb: 500, reverb_delay: 0.03 };
+        let p = I3dl2 { wet: 1.0, dry: 0.0, room: -200, room_hf: -300, decay: 2.7, decay_hf: 0.7, reflections: -1200, reflections_delay: 0.02, reverb: 500, reverb_delay: 0.03, hf_reference: 5000.0 };
         let mut x = 0x1357_2468u32;
         let input: Vec<f32> = (0..6000)
             .map(|i| {
@@ -1244,7 +1358,7 @@ mod tests {
         // Noise in: each output channel but the LFE carries the late reverb
         // at about the two-channel form's energy, the channels mutually
         // uncorrelated (|r| < 0.1), the LFE silent.
-        let p = I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 2.0, decay_hf: 0.8, reflections: -10000, reflections_delay: 0.01, reverb: 0, reverb_delay: 0.02 };
+        let p = I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 2.0, decay_hf: 0.8, reflections: -10000, reflections_delay: 0.01, reverb: 0, reverb_delay: 0.02, hf_reference: 5000.0 };
         let (mut multi, mut two) = (Reverb::new(p, 48000, true), Reverb::new(p, 48000, false));
         let mut x = 0x2468_ace1u32;
         let (mut e, mut e2, mut cross) = ([0f64; 8], 0f64, [[0f64; 8]; 8]);
@@ -1278,7 +1392,7 @@ mod tests {
     fn reverb_passes_no_dc() {
         // A constant input (DC) leaves no lasting output: the combs used to
         // hold ~13 times the broadband gain at DC.
-        let mut r = Reverb::new(I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 3.0, decay_hf: 0.8, reflections: 0, reflections_delay: 0.02, reverb: 0, reverb_delay: 0.04 }, 48000, false);
+        let mut r = Reverb::new(I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 3.0, decay_hf: 0.8, reflections: 0, reflections_delay: 0.02, reverb: 0, reverb_delay: 0.04, hf_reference: 5000.0 }, 48000, false);
         let mut last = 0f32;
         for i in 0..48000 * 3 {
             let l = r.process(1.0)[0];
@@ -1288,7 +1402,7 @@ mod tests {
         }
         assert!(last < 0.01, "lasting output {last}");
         // (Speech-band content still reverberates.)
-        let mut r = Reverb::new(I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 3.0, decay_hf: 0.8, reflections: 0, reflections_delay: 0.02, reverb: 0, reverb_delay: 0.04 }, 48000, false);
+        let mut r = Reverb::new(I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 3.0, decay_hf: 0.8, reflections: 0, reflections_delay: 0.02, reverb: 0, reverb_delay: 0.04, hf_reference: 5000.0 }, 48000, false);
         let mut e = 0f32;
         for i in 0..48000 {
             let x = if i < 4800 { (i as f32 * std::f32::consts::TAU * 440.0 / 48000.0).sin() } else { 0.0 };

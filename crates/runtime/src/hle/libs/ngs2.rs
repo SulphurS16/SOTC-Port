@@ -858,6 +858,8 @@ unsafe fn control(s: &mut State, vh: u64, mut p: *const u8) -> i32 {
                         reflections_delay: f32_at(40),
                         reverb: i(44),
                         reverb_delay: f32_at(48),
+                        // (Then diffusion and density, which the game leaves at 100.)
+                        hf_reference: if size as usize >= 64 && f32_at(60) >= 20.0 { f32_at(60) } else { I3dl2::default().hf_reference },
                     };
                     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -2007,10 +2009,13 @@ fn reverb_grain(v: &mut Voice, input: &[[f32; MAX_CH]], ich: usize, och: usize, 
     let mode = crate::tune::get(crate::tune::NGS2_REV8);
     // (Every channel its own late reverb with four or more outputs.)
     let multi = mode & 1 != 0 && och >= 4;
-    if !v.reverb.as_ref().is_some_and(|r| r.matches(&p, rate, multi)) {
+    if !v.reverb.as_ref().is_some_and(|r| r.fits(rate, multi)) {
         v.reverb = Some(Reverb::new(p, rate, multi));
     }
     let r = v.reverb.as_mut().unwrap();
+    if *r.parameters() != p {
+        r.set(p);
+    }
     let dry = p.dry;
     // The input: the mean of the channels, or the non-LFE channels' sum /
     // sqrt(2 x their number) (`tune ngs2_rev8` bit 1).
