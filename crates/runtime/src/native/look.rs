@@ -458,6 +458,8 @@ pub fn control(line: &str) {
         Some("fog") => super::fog::TELL.store(w.next() != Some("0"), Relaxed),
         // water 1|0: the water's height at the camera, frame by frame (`water`).
         Some("shared") => super::shared::say(),
+        // sounds N: the next N sounds the game begins, by name, and from where.
+        Some("sounds") => super::sounds::TELL.store(w.next().and_then(|n| n.parse().ok()).unwrap_or(500), Relaxed),
         Some("tendrils") => match w.next() {
             Some("apart") => super::tendrils::MENDED.store(false, Relaxed),
             Some("mended") => super::tendrils::MENDED.store(true, Relaxed),
