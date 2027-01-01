@@ -32,6 +32,8 @@
 //! the horse does says it. The camera asks once a frame, after the player's own turning and the seconds it waits for more of it (`shadow_CameraAutoRotDelayTime`), and before that for the
 //! button that turns it back. Off, the answer is no, and nothing drags the view after him either: it moves along with him as the player left it. The button, a colossus looked at, aiming and the game's own shots
 //! have ways of their own.
+//! While it follows (mode 1) there is another that doesn't ask: two pulls (0x7a8e80) that bring the view back to where the way it follows in wants it, one across and one up and down. The second is always on, also while he stands: a view
+//! turned down by 20 degrees was level again after three seconds (issue 11, until 2027-01-01 with the setting off, too). Off, their ramps go down instead of up. Two more keep the camera out of the ground and out of walls: they stay.
 
 use super::patch::{own, rd, redirect, wr};
 use super::view::Rows;
@@ -48,6 +50,7 @@ own! {
     blur_too(also): 0xb50c0, fn(u64, u64, u64), blur_too;
     distance: 0x7c24a0, fn(u64) -> f32, distance;
     turns(also): 0x7a95c0, fn(u64) -> u32, turns;
+    eases(also): 0x7a8e80, fn(f32, f32, f32, f32, f32, f32, f32, f32, f32, u64, u32, u64) -> f32, eases;
 }
 
 // --- Whether it goes back behind who it follows --------------------------------------------------------------------------------------
@@ -59,6 +62,27 @@ pub fn set_centers(on: bool) {
 }
 extern "sysv64" fn turns(follows: u64) -> u32 {
     if CENTERS.load(Relaxed) { own::turns().map_or(0, |f| f(follows)) } else { 0 }
+}
+
+/// `native camera pulls`: what moves the view by itself, and by how much, goes into the log for so many calls.
+pub static PULLS: AtomicU32 = AtomicU32::new(0);
+
+/// The two that bring it back behind who it follows, across and up and down, in the camera (which lies at +0x16B0 of the whole).
+const CENTERING: [u64; 2] = [0x31D8 - 0x16B0, 0x3210 - 0x16B0];
+
+/// One of the camera's pulls on an angle: from where it is towards where it wants it, within so much either way, as fast as its ramp has come (`on`: the ramp goes up, else down again).
+#[allow(clippy::too_many_arguments)]
+extern "sysv64" fn eases(is: f32, wants: f32, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, step: f32, pull: u64, on: u32, camera: u64) -> f32 {
+    let centers = CENTERS.load(Relaxed) || !CENTERING.contains(&pull.wrapping_sub(camera));
+    let on = if centers { on } else { on & !0xFF };
+    let r = own::eases().map_or(is, |g| g(is, wants, a, b, c, d, e, f, step, pull, on, camera));
+    // (Nor does it run out: the view stays as it was left from the moment it is switched off.)
+    let r = if centers { r } else { is };
+    if PULLS.load(Relaxed) > 0 && ((r - is).abs() > 1e-6 || on & 0xFF != 0) {
+        PULLS.fetch_sub(1, Relaxed);
+        crate::info!("camera: pull {:#x} (camera+{:#x}) on {} is {:.3} wants {:.3} now {:.3}", pull, pull.wrapping_sub(camera), on & 0xFF, is.to_degrees(), wants.to_degrees(), r.to_degrees());
+    }
+    r
 }
 
 // --- How far it stands off ---------------------------------------------------------------------------------------------------------
