@@ -21,6 +21,8 @@ own! {
     cull_all(also): 0xc5200, fn(u64), cull_all;
     cull(also): 0x19c7e0, fn(f32, u64, u64, u64, u64), cull;
     draw: 0x1a8a40, fn(u64, u64, u32, u64), draw;
+    on_water(also): 0x1818e0, fn(u64, u64, u64), on_water;
+    constants(also): 0x18b240, fn(f32, u64, u64), constants;
 }
 
 /// What the engine's list of a section's decals holds: how many, each one's material and tables (0x10 bytes), their bounds (0x50
@@ -58,6 +60,80 @@ struct View {
     strength: Vec<(u64, f32)>,
 }
 static VIEW: Mutex<View> = Mutex::new(View { planes: Vec::new(), eye: [0.0; 3], scale: 1.0, size: None, strength: Vec::new() });
+
+/// The constants of a decal that isn't part of the static world: where it lies, as its programs want it, and a table that leads to them, in memory of this frame. The engine puts the new memory's address into an object all its
+/// jobs share, works the numbers out, and reads the address there again. But two jobs lay such decals at the same time, the one before the lights and the one after the water, and on a PC they meet: now and then, for a single frame,
+/// weed from the twelfth colossus's platform lay where a decal of the lake's bottom belongs, as a dark disc on the water (issue 14, 2027-01-01). Here every decal keeps its addresses to itself.
+extern "sysv64" fn constants(strength: f32, decal: u64, params: u64) {
+    if !OWN.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(f) = own::constants() {
+            f(strength, decal, params);
+        }
+        return;
+    }
+    /// The engine's memory (bytes, heap, alignment, tag), and what works a decal's other numbers out.
+    type Take = extern "sysv64" fn(u64, u32, u64, u64) -> u64;
+    type Numbers = extern "sysv64" fn(f32, u64, u64);
+    // SAFETY: what the engine's own function does (0x18b240), with the same functions, but for where the addresses wait.
+    unsafe {
+        let take: Take = std::mem::transmute(base() + 0x12820);
+        let numbers: Numbers = std::mem::transmute(base() + 0x18ac10);
+        let (objects, heap): (u64, u32) = (rd(base() + 0x2ee3ce0), rd(base() + 0x2ed1f54));
+        // (A buffer's description: its address in the first word and twelve bits of the second; the object keeps its size behind it.)
+        let of = |object: u64| {
+            let at = take(rd::<u32>(object + 0x20) as u64, heap, 0x10, 0);
+            let w: [u32; 4] = rd(object);
+            (at, [at as u32, w[1] & 0xFFFF_F000 | (at >> 32) as u32 & 0xFFF, w[2], w[3]])
+        };
+        let (at, words) = of(objects + 0x4F8);
+        numbers(strength, at, decal);
+        // (Three rows out of columns.)
+        let m: [f32; 12] = rd(decal + 0x5C);
+        wr(at, std::array::from_fn::<f32, 12, _>(|i| m[i / 4 + i % 4 * 3]));
+        let (table, _) = of(objects + 0x458);
+        wr(table, words);
+        wr(params + 0xA8, table & 0xFFF_FFFF_FFFF);
+    }
+}
+/// `native decals own 0`: as the console does it, for comparing.
+pub static OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The decals laid onto what is drawn after the solid world, water above all (`RenderForwardProjectedDecals`): four layers' lists of {decal, strength} the view's culling has made.
+const ON_WATER: [u64; 4] = [0x748, 0x768, 0x788, 0x7A8];
+/// `native decals water` writes them down whenever they change, into `on_water.txt` of the run's folder: the scene's time, then each one's address, strength, whether it is held back, where it lies and its half size.
+pub static WATER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WATER_OUT: Mutex<(Option<std::io::BufWriter<std::fs::File>>, String)> = Mutex::new((None, String::new()));
+extern "sysv64" fn on_water(system: u64, seen: u64, params: u64) {
+    if WATER.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::io::Write;
+        // SAFETY: the engine's own lists, as its function reads them next.
+        let (time, l) = unsafe {
+            let mut l = String::new();
+            for (k, at) in ON_WATER.into_iter().enumerate() {
+                let (a, b): (u64, u64) = (rd(seen + at), rd(seen + at + 8));
+                for e in (a..b).step_by(0x10) {
+                    let (d, strength): (u64, f32) = (rd(e), rd(e + 8));
+                    let (p, half): ([f32; 3], f32) = (rd(d + 0x50), rd(d + 0x4C));
+                    l += &format!(" {k}:{d:x}:{strength:.3}:{}:{:.1},{:.1},{:.1}:{half:.1}", rd::<u32>(d + 0x28), p[0], p[1], p[2]);
+                }
+            }
+            (rd::<f64>(rd::<u64>(params + 0x10) + 0xD68), l)
+        };
+        let mut o = WATER_OUT.lock();
+        if o.0.is_none() {
+            o.0 = crate::run_dir().and_then(|d| std::fs::File::create(d.join("on_water.txt")).ok()).map(std::io::BufWriter::new);
+        }
+        if o.1 != l {
+            if let Some(f) = o.0.as_mut() {
+                let _ = writeln!(f, "{time:.4}{l}").and_then(|_| f.flush());
+            }
+            o.1 = l;
+        }
+    }
+    if let Some(f) = own::on_water() {
+        f(system, seen, params);
+    }
+}
 
 /// Culls one section's decals on the card.
 extern "sysv64" fn cull(quality: f32, section: u64, params: u64, view: u64, planes: u64) {

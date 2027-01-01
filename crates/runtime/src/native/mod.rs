@@ -37,6 +37,7 @@ pub mod prepare;
 pub mod targets;
 mod textures;
 pub mod camera;
+mod shared;
 mod showing;
 mod moments;
 mod timeline;
@@ -455,6 +456,9 @@ pub fn install(p: &mut crate::patch::Patcher) {
     let mut l = vec![calls::table(), textures::table(), targets::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table(), strands::table(), hung::table(), lods::table()];
     if far::wanted() {
         l.push(far::table());
+    }
+    if std::env::var("SOTC_SHARED").is_ok_and(|v| v.trim() == "1") {
+        l.push(shared::table());
     }
     water::TELL.store(std::env::var("SOTC_WATER").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);
     fog::TELL.store(std::env::var("SOTC_FOG").is_ok_and(|v| v.trim() == "1"), std::sync::atomic::Ordering::Relaxed);

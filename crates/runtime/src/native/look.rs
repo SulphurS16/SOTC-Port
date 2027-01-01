@@ -245,6 +245,9 @@ pub fn control(line: &str) {
         // (`decals seen`: how many of the next frame's decals the card draws.)
         Some("decals") => match w.next() {
             Some("seen") => super::decals::SEEN.store(true, Relaxed),
+            Some("water") => super::decals::WATER.store(w.next() != Some("0"), Relaxed),
+            // decals own 0|1: each decal's addresses kept to itself, or in the engine's shared object as on the console (`decals::constants`).
+            Some("own") => super::decals::OWN.store(w.next() != Some("0"), Relaxed),
             Some(w @ ("together" | "each")) => super::decals::TOGETHER.store(w == "together", Relaxed),
             Some(w @ ("nowhere" | "somewhere")) => super::decals::NOWHERE.store(w == "nowhere", Relaxed),
             what => {
@@ -452,6 +455,7 @@ pub fn control(line: &str) {
         // fog 1|0: what the fog goes by, frame by frame (`fog`).
         Some("fog") => super::fog::TELL.store(w.next() != Some("0"), Relaxed),
         // water 1|0: the water's height at the camera, frame by frame (`water`).
+        Some("shared") => super::shared::say(),
         Some("water") => super::water::TELL.store(w.next() != Some("0"), Relaxed),
         // lods 1|0|list|fade 0|1: which level of detail the models are drawn at, when that changes; all of them; the game's own fade from one to the next (`lods`).
         Some("lods") => match w.next() {
