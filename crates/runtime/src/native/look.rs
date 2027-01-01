@@ -422,9 +422,10 @@ pub fn control(line: &str) {
             }
         }
         // camera 0|1: its shakes, its dragging and its limits as the game has them, or by time (`camera`).
-        // camera 0|1|distance PERCENT
+        // camera 0|1|distance PERCENT|pulls N (what moves the view by itself, N lines of it)
         Some("camera") => match w.next() {
             Some("distance") => super::camera::set_distance(w.next().and_then(|p| p.parse().ok()).unwrap_or(100)),
+            Some("pulls") => super::camera::PULLS.store(w.next().and_then(|n| n.parse().ok()).unwrap_or(400), std::sync::atomic::Ordering::Relaxed),
             o => super::camera::MENDED.store(o != Some("0"), std::sync::atomic::Ordering::Relaxed),
         },
         // astray: which steps of the card write into memory whose copy is made anew from the processor's (`gnm::watch::astray`).
@@ -457,6 +458,11 @@ pub fn control(line: &str) {
         Some("fog") => super::fog::TELL.store(w.next() != Some("0"), Relaxed),
         // water 1|0: the water's height at the camera, frame by frame (`water`).
         Some("shared") => super::shared::say(),
+        Some("tendrils") => match w.next() {
+            Some("apart") => super::tendrils::MENDED.store(false, Relaxed),
+            Some("mended") => super::tendrils::MENDED.store(true, Relaxed),
+            n => super::tendrils::TELL.store(n != Some("0"), Relaxed),
+        },
         Some("water") => super::water::TELL.store(w.next() != Some("0"), Relaxed),
         // lods 1|0|list|fade 0|1: which level of detail the models are drawn at, when that changes; all of them; the game's own fade from one to the next (`lods`).
         Some("lods") => match w.next() {

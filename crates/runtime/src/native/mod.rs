@@ -40,6 +40,7 @@ pub mod camera;
 mod shared;
 mod showing;
 mod moments;
+mod tendrils;
 mod timeline;
 mod watching;
 mod water;
@@ -453,7 +454,7 @@ fn sizes_told() {
 /// Puts our functions in place of the game's, as its code is loaded.
 pub fn install(p: &mut crate::patch::Patcher) {
     targets::install(p);
-    let mut l = vec![calls::table(), textures::table(), targets::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table(), strands::table(), hung::table(), lods::table()];
+    let mut l = vec![calls::table(), textures::table(), targets::table(), waits::table(), memory::table(), buffers::table(), statics::table(), decals::table(), timeline::table(), hold::table(), between::table(), camera::table(), angles::table(), patches::table(), water::table(), fog::table(), loading::table(), wishes::table(), strands::table(), hung::table(), lods::table(), tendrils::table()];
     if far::wanted() {
         l.push(far::table());
     }
