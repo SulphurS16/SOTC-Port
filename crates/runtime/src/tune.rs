@@ -84,10 +84,8 @@ pub const NGS2_THREADS: usize = 13;
 /// with its next 64 samples faded out; bit 1, changes of a port's levels
 /// (volume x matrix) ramp across the next grain.
 pub const NGS2_FADES: usize = 14;
-/// NGS2 reverb racks (`SOTC_NGS2_REV8`, 3): bit 0, a late reverb of its own
-/// in every output channel but the LFE (else FL and FR only); bit 1, the
-/// input as the non-LFE channels' sum / sqrt(2 x their number) (else the
-/// mean of all channels).
+/// NGS2 reverb racks (`SOTC_NGS2_REV8`, 1): bit 0, a late reverb of its own
+/// in every output channel but the LFE (else FL and FR only).
 pub const NGS2_REV8: usize = 15;
 /// Raw mouse motion goes into the game camera's pending turn as it arrives
 /// (`SOTC_MOUSE_DIRECT`, 1; 0: at the game's pad reads, one a frame, as
@@ -203,8 +201,10 @@ pub const FREE_HZ: usize = 39;
 pub const HOLD_LOADING: usize = 40;
 /// A loading screen held so is let go when nothing more was made for so many seconds (`SOTC_HOLD_CAP`, 120).
 pub const HOLD_CAP: usize = 41;
+/// Measurement only: the NGS2 bus of this number goes nowhere (`SOTC_BUS_MUTE`, 0: none), to hear which way a sound takes (the numbers after `#` in `SOTC_NGS2_TRACE=1`'s list).
+pub const BUS_MUTE: usize = 42;
 
-const TABLE: [(&str, &str, i64); 42] = [
+const TABLE: [(&str, &str, i64); 43] = [
     ("sema_wake", "SOTC_SEMA_WAKE", 1),
     ("mutex_spins", "SOTC_MUTEX_SPINS", 4000),
     ("spin_pauses", "SOTC_SPIN_PAUSES", 1),
@@ -220,7 +220,7 @@ const TABLE: [(&str, &str, i64); 42] = [
     ("ngs2_vec", "SOTC_NGS2_VEC", 1),
     ("ngs2_threads", "SOTC_NGS2_THREADS", 1),
     ("ngs2_fades", "SOTC_NGS2_FADES", 3),
-    ("ngs2_rev8", "SOTC_NGS2_REV8", 3),
+    ("ngs2_rev8", "SOTC_NGS2_REV8", 1),
     ("mouse_direct", "SOTC_MOUSE_DIRECT", 1),
     ("mutex_yields", "SOTC_MUTEX_YIELDS", 0),
     ("fiber_stacks", "SOTC_FIBER_STACKS", 1),
@@ -247,6 +247,7 @@ const TABLE: [(&str, &str, i64); 42] = [
     ("free_hz", "SOTC_FREE_HZ", 30),
     ("hold_loading", "SOTC_HOLD_LOADING", 1),
     ("hold_cap", "SOTC_HOLD_CAP", 120),
+    ("bus_mute", "SOTC_BUS_MUTE", 0),
 ];
 const UNSET: i64 = i64::MIN;
 static VALUES: [AtomicI64; TABLE.len()] = [const { AtomicI64::new(UNSET) }; TABLE.len()];

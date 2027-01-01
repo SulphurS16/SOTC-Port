@@ -224,6 +224,8 @@ struct Voice {
     rack: u64,
     kind: Kind,
     index: u32,
+    /// Its rack is the so-manieth made: the game makes its desk in one order, so a bus keeps its number from run to run, where its handle does not (`bus_dump`).
+    made: u32,
     flags: u32,
     /// Bus channels (submixer/mastering setup), sampler: its waveform's.
     channels: u32,
@@ -322,6 +324,7 @@ impl Voice {
             rack,
             kind,
             index,
+            made: 0,
             flags: 0,
             channels: if kind == Kind::Sampler { 1 } else { 2 },
             port_volume: [1.0; MAX_PORTS],
@@ -374,7 +377,7 @@ impl Voice {
     /// players as sounds, voices and music that were muffled, very quiet or gone, now and then.)
     fn fresh(&mut self) {
         let old = std::mem::replace(self, Voice::new(self.rack, self.kind, self.index));
-        (self.flags, self.reported, self.peak_win, self.rate) = (old.flags, old.reported, old.peak_win, old.rate);
+        (self.made, self.flags, self.reported, self.peak_win, self.rate) = (old.made, old.flags, old.reported, old.peak_win, old.rate);
         // (The levels' count goes on, so that nothing takes the old ones for current.)
         self.levels_gen = old.levels_gen + 1;
         self.sampler.decoded_samples = old.sampler.decoded_samples;
@@ -400,6 +403,8 @@ struct State {
     systems: FastMap<u64, System>,
     racks: FastMap<u64, Rack>,
     voices: FastMap<u64, Voice>,
+    /// Racks made so far.
+    made: u32,
     seen_params: HashSet<(u32, u16)>,
     noted: HashSet<&'static str>,
     /// Output peak since the last statistics line.
@@ -498,8 +503,9 @@ unsafe fn create_rack(system: u64, rack_id: u32, option: *const u8, buf: BufferI
     let kind = kind_of(rack_id);
     with(|s| {
         let voices: Vec<u64> = (0..max_voices).map(|i| handle + 0x100 + i as u64 * 0x10).collect();
+        s.made += 1;
         for (i, &v) in voices.iter().enumerate() {
-            s.voices.insert(v, Voice::new(handle, kind, i as u32));
+            s.voices.insert(v, Voice { made: s.made, ..Voice::new(handle, kind, i as u32) });
         }
         s.racks.insert(handle, Rack { system, rack_id, buf, voices });
     });
@@ -1389,6 +1395,35 @@ fn bus_of(d: &mut Voice, bus: usize, n: usize) -> &mut Vec<[f32; MAX_CH]> {
     b
 }
 
+/// Where the grain under way begins, in frames since the system was made (`bus_dump`).
+static RENDER_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Measurement only: `SOTC_BUS_DUMP=31,34` writes what comes out of these buses (the numbers after `#` in `SOTC_NGS2_TRACE=1`'s list) into `SOTC_AUDIO_DUMP`'s folder, `bus_<number>.f32` each, in stereo as the ports', all in step.
+fn bus_dump(v: &Voice, src: &[[f32; MAX_CH]]) {
+    use std::io::{Seek, Write};
+    static FILES: std::sync::OnceLock<Mutex<HashMap<u32, std::fs::File>>> = std::sync::OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let mut m = HashMap::new();
+        if let (Ok(l), Some(d)) = (std::env::var("SOTC_BUS_DUMP"), std::env::var_os("SOTC_AUDIO_DUMP")) {
+            let d = std::path::PathBuf::from(d);
+            let _ = std::fs::create_dir_all(&d);
+            for n in l.split(',').filter_map(|x| x.trim().parse::<u32>().ok()) {
+                if let Ok(f) = std::fs::File::create(d.join(format!("bus_{n}.f32"))) {
+                    m.insert(n, f);
+                }
+            }
+        }
+        Mutex::new(m)
+    });
+    let mut files = files.lock();
+    if files.is_empty() || v.kind == Kind::Sampler {
+        return;
+    }
+    let Some(f) = files.get_mut(&v.made) else { return };
+    let b: Vec<u8> = src.iter().flat_map(|x| [0, 1].map(|c| 0.8 * (x[c] + 0.7071 * (x[2] + x[4 + c] + x[6 + c])))).flat_map(f32::to_le_bytes).collect();
+    let _ = f.seek(std::io::SeekFrom::Start(RENDER_AT.load(std::sync::atomic::Ordering::Relaxed) * 8)).and_then(|_| f.write_all(&b));
+}
+
 /// Mixes `src` (`src_ch` channels) of voice `vh` along its patches into the
 /// destination voices' input buses. A patch whose effective levels changed
 /// since the voice's last grain ramps to them across this one (`tune
@@ -1396,6 +1431,11 @@ fn bus_of(d: &mut Voice, bus: usize, n: usize) -> &mut Vec<[f32; MAX_CH]> {
 fn route(s: &mut State, vh: u64, src: &[[f32; MAX_CH]], src_ch: usize) {
     let src_ch = src_ch.min(MAX_CH);
     let Some(v) = s.voices.get(&vh) else { return };
+    bus_dump(v, src);
+    let mute = crate::tune::get(crate::tune::BUS_MUTE);
+    if mute != 0 && v.made as i64 == mute && v.kind != Kind::Sampler {
+        return;
+    }
     // (The jobs before the destinations are borrowed for mixing.)
     let jobs = route_jobs(s, v, src_ch);
     let ramps = crate::tune::get(crate::tune::NGS2_FADES) & 2 != 0;
@@ -1775,6 +1815,7 @@ fn eq_at_rest(v: &Voice) -> bool {
 fn render(s: &mut State, system: u64, grain: usize, rate: u32, idle: bool, threads: bool) -> Vec<Vec<[f32; MAX_CH]>> {
     let _ftz = FtzGuard::new();
     let at = s.systems.get(&system).map_or(0, |y| y.renders.saturating_sub(1)) * grain as u64;
+    RENDER_AT.store(at, std::sync::atomic::Ordering::Relaxed);
     let rev_gain = reverb_ab_gain(s, at, rate);
     let racks: Vec<(u64, u32)> = s.racks.iter().filter(|(_, r)| r.system == system).map(|(&h, r)| (h, r.rack_id)).collect();
     let mut all: Vec<u64> = Vec::new();
@@ -2002,8 +2043,7 @@ fn note_dc(v: &Voice, buf: &[[f32; MAX_CH]], ch: usize) {
     }
 }
 
-/// One grain of a reverb rack: the reverberation of the input's mean (front
-/// pair; no centre or LFE) times wet, plus the input times dry.
+/// One grain of a reverb rack: the reverberation of the input's mean times wet, plus the input times dry.
 fn reverb_grain(v: &mut Voice, input: &[[f32; MAX_CH]], ich: usize, och: usize, rate: u32, wet_gain: f32) -> Vec<[f32; MAX_CH]> {
     let p = v.i3dl2;
     let mode = crate::tune::get(crate::tune::NGS2_REV8);
@@ -2017,11 +2057,8 @@ fn reverb_grain(v: &mut Voice, input: &[[f32; MAX_CH]], ich: usize, och: usize, 
         r.set(p);
     }
     let dry = p.dry;
-    // The input: the mean of the channels, or the non-LFE channels' sum /
-    // sqrt(2 x their number) (`tune ngs2_rev8` bit 1).
-    let no_lfe = mode & 2 != 0 && ich >= 4;
-    let in_gain = if no_lfe { 1.0 / ((2 * (ich - 1)) as f32).sqrt() } else { 1.0 / ich as f32 };
-    let mono: Vec<f32> = input.iter().map(|fr| (fr[..ich].iter().sum::<f32>() - if no_lfe { fr[3] } else { 0.0 }) * in_gain).collect();
+    // (The mean of the channels goes in.)
+    let mono: Vec<f32> = input.iter().map(|fr| fr[..ich].iter().sum::<f32>() / ich as f32).collect();
     let mut wet = Vec::with_capacity(input.len());
     r.process_block(&mono, &mut wet);
     input
@@ -2214,7 +2251,7 @@ sysv! {
                         Kind::Reverb => format!("reverb {}->{}ch {:?}", v.channels, v.out_channels, v.i3dl2),
                         Kind::Custom => format!("custom rack {rack:#x} {}->{}ch{}", v.channels, v.out_channels, v.taps.as_ref().map_or(String::new(), |t| format!(" delay dry {:.3} wet {:.3} input {:.3} feedback {:.3} cutoff {:.0} taps {:?}", t.dry, t.wet, t.input, t.feedback, t.cutoff, t.taps.iter().map(|&(g, d)| (g, d / 48)).collect::<Vec<_>>()))),
                     };
-                    lines.push(format!("{vh:#x} {:?} {what} peak {:.4}: [{}]", v.kind, v.peak_win, route.join("; ")));
+                    lines.push(format!("{vh:#x} {:?} {what} peak {:.4} #{}: [{}]", v.kind, v.peak_win, v.made, route.join("; ")));
                 }
                 lines.sort();
                 for l in lines {

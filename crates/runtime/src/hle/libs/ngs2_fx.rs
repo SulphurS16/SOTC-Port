@@ -9,8 +9,8 @@
 //! sends (docs/LOG.md: Audio):
 //! - Reverb racks (0x2001) are effect returns: I3DL2 wet 1.0, dry 0.0, so
 //!   they output the reverberation only. A Schroeder/Moorer network (six
-//!   damped combs, two allpasses per side) with an energy-normalized impulse
-//!   response, its decay from DecayTime, high-frequency damping from
+//!   or eight damped combs, two allpasses per side) whose tail always begins
+//!   equally loud (`TAIL`), its decay from DecayTime, high-frequency damping from
 //!   DecayHFRatio and RoomHF, pre-delay from ReverbDelay, scaled by Room x
 //!   Reverb (millibels) and wet; early reflections as one tap at
 //!   ReflectionsDelay scaled by Room x Reflections.
@@ -199,8 +199,9 @@ pub fn mb(v: i32) -> f32 {
 struct Comb {
     buf: Vec<f32>,
     pos: usize,
+    /// What comes back of the low tones (through the low-pass in its loop, `damp`, whose state is `lp`) and of everything: high tones die away faster with the first alone, slower with the second and less than nothing of the first.
     fb: f32,
-    /// The low-pass in its loop (high tones die away faster) and its state.
+    all: f32,
     damp: f32,
     lp: f32,
 }
@@ -221,9 +222,9 @@ impl Allpass {
         while i < x.len() {
             let run = (n - self.pos).min(x.len() - i);
             for (b, v) in self.buf[self.pos..self.pos + run].iter_mut().zip(&mut x[i..i + run]) {
-                let bv = *b;
-                *b = *v + bv * 0.5;
-                *v = bv - *v * 0.5;
+                let old = *b;
+                *b = *v + old * 0.5;
+                *v = old - *b * 0.5;
             }
             self.pos += run;
             if self.pos == n {
@@ -320,7 +321,7 @@ pub struct Reverb {
     hp_x: f32,
     hp_y: f32,
     hp_r: f32,
-    /// Output scale: energy normalization x Room x Reverb x wet.
+    /// Output scale: `TAIL` x Room x Reverb x wet.
     late_gain: f32,
     refl_gain: f32,
     /// The same at the last block's end.
@@ -346,7 +347,7 @@ impl Reverb {
         let combs: Vec<Comb> = lens
             .iter()
             .map(|&d| {
-                Comb { buf: vec![0.0; ((d as f32 * scale) as usize).max(1)], pos: 0, fb: 0.0, damp: 0.0, lp: 0.0 }
+                Comb { buf: vec![0.0; ((d as f32 * scale) as usize).max(1)], pos: 0, fb: 0.0, all: 0.0, damp: 0.0, lp: 0.0 }
             })
             .collect();
         let ap = |d: usize| Allpass { buf: vec![0.0; ((d as f32 * scale) as usize).max(1)], pos: 0 };
@@ -386,18 +387,16 @@ impl Reverb {
     pub fn set(&mut self, p: I3dl2) {
         self.p = p;
         let decay = p.decay.clamp(0.1, 20.0);
-        // High tones die away faster by DecayHFRatio (at 1 as fast as the low ones): at HFReference a loop loses what makes its decay that much shorter.
-        let high = decay * p.decay_hf.clamp(0.1, 1.0);
+        // High tones last DecayHFRatio times as long as the low ones: at HFReference a loop loses what makes its decay that much shorter, or keeps what makes it longer (the Shrine: 1.45).
+        let (ratio, mut passes) = (p.decay_hf.clamp(0.1, 2.0), 0.0);
         for c in &mut self.combs {
             let t = c.buf.len() as f32 / self.rate as f32;
-            c.fb = 10f32.powf(-3.0 * t / decay);
-            c.damp = one_pole_at(10f32.powf(-3.0 * t / high) / c.fb, p.hf_reference, self.rate);
+            passes += 1.0 / t;
+            let (low, high) = (10f32.powf(-3.0 * t / decay), 10f32.powf(-3.0 * t / (decay * ratio)));
+            (c.all, c.fb, c.damp) = if ratio <= 1.0 { (0.0, low, one_pole_at(high / low, p.hf_reference, self.rate)) } else { (high, low - high, one_pole_r(p.hf_reference * 0.5, self.rate)) };
         }
-        // Energy of the summed combs' impulse responses (unit input):
-        // sum over combs of 1 / (1 - fb^2); normalized to 1 (signs in the
-        // sums change nothing: the combs' outputs are uncorrelated).
-        let energy: f32 = self.combs.iter().map(|c| 1.0 / (1.0 - c.fb * c.fb).max(1e-4)).sum();
-        let norm = 1.0 / energy.sqrt();
+        // How loud the tail begins: always the same, so a longer one holds more in all (`TAIL`). A sound that goes round all combs gives each of them as much as it is, as often as their lengths say; their outputs are uncorrelated.
+        let norm = (TAIL * 3.0 * std::f32::consts::LN_10 * 2.0 / passes).sqrt();
         // RoomHF: what goes in, so much weaker at HFReference.
         self.in_coef = one_pole_at(mb(p.room_hf.min(0)), p.hf_reference, self.rate);
         self.refl_delay = ((p.reflections_delay.clamp(0.0, 0.3)) * self.rate as f32) as usize;
@@ -496,7 +495,7 @@ impl Reverb {
             for (c, yo) in self.combs.iter_mut().zip(y.iter_mut()) {
                 let v = c.buf[c.pos];
                 c.lp = v * (1.0 - c.damp) + c.lp * c.damp;
-                c.buf[c.pos] = late_in + c.lp * c.fb;
+                c.buf[c.pos] = late_in + v * c.all + c.lp * c.fb;
                 c.pos = wrap_inc(c.pos, c.buf.len());
                 *yo = v;
             }
@@ -530,6 +529,10 @@ impl Reverb {
     }
 }
 
+/// How much energy a reverb's tail holds for every second it lasts, in each channel that comes out, against the sound that goes in (the mean of the reverb's channels). So every tail begins equally loud, and a short one is heard less. By the PS4
+/// (2027-01-01, `docs/native/ENGINE.md`, "The reverb"): Wander's voice in quiet places of two recordings against the same voice here. Until then a tail held the same however short it was, and that was a guess: on the grassland a call rang on 10 to 12 dB
+/// too loud, as in a cave (issues 10 and 13), in the Shrine 7.
+const TAIL: f32 = 0.83;
 /// The longest way before a reverb's tail begins (s).
 const LONGEST_PRE_DELAY: f32 = 0.4;
 /// Corner of the reverb input's DC-blocking high-pass (Hz).
@@ -1234,8 +1237,13 @@ mod tests {
     }
 
     /// The first ear of an impulse through the Shrine's reverb, `glide` telling the parameters before each block of 256.
+    const PLACE: I3dl2 = I3dl2 { wet: 1.0, dry: 0.0, room: -674, room_hf: -57, decay: 1.16, decay_hf: 0.69, reflections: -1151, reflections_delay: 0.065, reverb: -183, reverb_delay: 0.0295, hf_reference: 1374.6 };
+
     fn ring(blocks: usize, glide: impl Fn(usize, &mut Reverb)) -> Vec<f32> {
-        let p = I3dl2 { wet: 1.0, dry: 0.0, room: -674, room_hf: -57, decay: 1.16, decay_hf: 0.69, reflections: -1151, reflections_delay: 0.065, reverb: -183, reverb_delay: 0.0295, hf_reference: 1374.6 };
+        ring_in(PLACE, blocks, glide)
+    }
+
+    fn ring_in(p: I3dl2, blocks: usize, glide: impl Fn(usize, &mut Reverb)) -> Vec<f32> {
         let mut r = Reverb::new(p, 48000, true);
         let (mut all, mut out) = (Vec::new(), Vec::new());
         for k in 0..blocks {
@@ -1268,42 +1276,61 @@ mod tests {
         assert!(other[60 * 256..60 * 256 + 8].iter().zip(&still[60 * 256..]).all(|(a, b)| (a - b).abs() <= b.abs() * 0.05 + 1e-6));
     }
 
-    /// DecayHFRatio and RoomHF hold at HFReference: there the Shrine's reverb dies in 0.8 s and not in 1.16, higher up faster still.
+    /// How long a tone's range takes to lose 60 dB: its level 0.25 s and 0.65 s in, over a fifth of a second each.
+    fn dies(x: &[f32], lo: f32, hi: f32) -> f64 {
+        let at = |t: f32| {
+            let s = &x[(t * 48000.0) as usize..][..9600];
+            let (mut e, mut hz) = (0f64, lo);
+            while hz < hi {
+                let (mut c, mut d) = (0f64, 0f64);
+                for (i, v) in s.iter().enumerate() {
+                    let w = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / s.len() as f64).cos();
+                    let (sn, cs) = (std::f64::consts::TAU * hz as f64 * i as f64 / 48000.0).sin_cos();
+                    c += *v as f64 * w * cs;
+                    d += *v as f64 * w * sn;
+                }
+                e += c * c + d * d;
+                hz += 10.0;
+            }
+            10.0 * e.log10()
+        };
+        60.0 * 0.4 / (at(0.25) - at(0.65))
+    }
+
+    /// DecayHFRatio and RoomHF hold at HFReference: there this place's reverb dies in 0.8 s and not in 1.16, higher up faster still.
     #[test]
     fn high_tones_die_as_fast_as_asked() {
         let x = ring(260, |_, _| {});
-        // How long a tone's range takes to lose 60 dB: its level 0.25 s and 0.65 s in, over a fifth of a second each.
-        let dies = |lo: f32, hi: f32| {
-            let at = |t: f32| {
-                let s = &x[(t * 48000.0) as usize..][..9600];
-                let (mut e, mut hz) = (0f64, lo);
-                while hz < hi {
-                    let (mut c, mut d) = (0f64, 0f64);
-                    for (i, v) in s.iter().enumerate() {
-                        let w = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / s.len() as f64).cos();
-                        let (sn, cs) = (std::f64::consts::TAU * hz as f64 * i as f64 / 48000.0).sin_cos();
-                        c += *v as f64 * w * cs;
-                        d += *v as f64 * w * sn;
-                    }
-                    e += c * c + d * d;
-                    hz += 10.0;
-                }
-                10.0 * e.log10()
-            };
-            60.0 * 0.4 / (at(0.25) - at(0.65))
-        };
-        let (low, there, high) = (dies(150.0, 350.0), dies(1250.0, 1500.0), dies(4000.0, 4300.0));
+        let (low, there, high) = (dies(&x, 150.0, 350.0), dies(&x, 1250.0, 1500.0), dies(&x, 4000.0, 4300.0));
         assert!((low - 1.14).abs() < 0.2, "{low}");
         assert!((there - 0.8).abs() < 0.15, "{there}");
         assert!(high < 0.45, "{high}");
+        // The Shrine asks for more than 1: there they last longer than the low ones, and nothing grows.
+        let x = ring_in(I3dl2 { decay: 1.1, decay_hf: 1.45, hf_reference: 1667.0, ..PLACE }, 260, |_, _| {});
+        let (low, high) = (dies(&x, 100.0, 250.0), dies(&x, 2500.0, 3500.0));
+        assert!((low - 1.15).abs() < 0.2, "{low}");
+        assert!((high - 1.6).abs() < 0.3, "{high}");
+    }
+
+    /// A tail begins as loud whether it lasts one second or three, as on the PS4: a short one holds less, and is heard less.
+    #[test]
+    fn a_tail_begins_as_loud_however_long_it_is() {
+        let energy = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        let of = |decay| ring_in(I3dl2 { room: 0, room_hf: 0, decay, decay_hf: 1.0, reflections: -10000, reverb: 0, reverb_delay: 0.01, ..PLACE }, 1000, |_, _| {});
+        let (short, long) = (of(0.8), of(2.7));
+        let db = 10.0 * (energy(&long[3000..8000]) / energy(&short[3000..8000])).log10();
+        assert!((0.0..2.5).contains(&db), "{db}");
+        for (x, decay) in [(&short, 0.8), (&long, 2.7)] {
+            let db = 10.0 * (energy(x) / (TAIL as f64 * decay)).log10();
+            assert!(db.abs() < 1.5, "{decay}: {db}");
+        }
     }
 
     #[test]
     fn reverb_is_wet_only_and_decays() {
         let p = I3dl2 { wet: 1.0, dry: 0.0, room: 0, room_hf: 0, decay: 1.0, decay_hf: 1.0, reflections: -10000, reflections_delay: 0.01, reverb: 0, reverb_delay: 0.0, hf_reference: 5000.0 };
         let mut r = Reverb::new(p, 48000, false);
-        // An impulse: no output at once (wet only), energy near 1, and the
-        // last 0.5 s far below the first.
+        // An impulse: no output at once (wet only), the energy a tail of a second has (`TAIL`), and the last 0.5 s far below the first.
         let first = r.process(1.0);
         assert!(first[0].abs() < 1e-6 && first[1].abs() < 1e-6);
         let mut e = [0f64; 2];
@@ -1320,7 +1347,7 @@ mod tests {
                 late += (y[0] as f64).powi(2);
             }
         }
-        assert!(e[0] > 0.3 && e[0] < 3.0, "energy {e:?}");
+        assert!(e[0] > 0.7 && e[0] < 1.4, "energy {e:?}");
         assert!(late < early * 1e-3, "early {early} late {late}");
     }
 
