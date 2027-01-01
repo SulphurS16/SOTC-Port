@@ -113,7 +113,13 @@ pub fn hold(core: &'static gnm::Core) -> Result<(), String> {
         // (Another share than usual, in MiB, to try what happens when it is full.)
         let share: Vec<u64> = std::env::var("SOTC_NATIVE_TOLD").map(|v| v.split(',').filter_map(|n| n.parse::<u64>().ok()).map(|n| n << 20).collect()).unwrap_or_default();
         let share = if let [a, b] = share[..] { [a, b] } else { FRAME };
-        core.start_frames(share[0], share[1], &|w| held.borrow_mut().push(Held::window(w)));
+        let place = |a: u64, n: u64| {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            // SAFETY: new memory of this process, for good; none where something lies already.
+            let p = unsafe { VirtualAlloc(a as _, n as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            (p as u64 == a).then_some(p as *mut u8)
+        };
+        core.start_frames(share[0], share[1], &gnm::frames::System { avoid: &|w| held.borrow_mut().push(Held::window(w)), place: &place });
     }
     crate::info!("native: {} MiB of the game's memory shown to the card in {} ms", (END - START) >> 20, t.elapsed().as_millis());
     Ok(())

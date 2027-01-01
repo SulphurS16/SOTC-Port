@@ -703,6 +703,12 @@ pub fn stop() {
     }
 }
 
+/// Whether something that may go wrong in every frame is said this time: the first three times and then every five thousandth. (A player's log had 55,000 lines of two such errors, issue 17.)
+pub(crate) fn seldom(told: &std::sync::atomic::AtomicU32) -> bool {
+    let n = told.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    n < 3 || n % 5000 == 0
+}
+
 /// What is done behind some of the game's programs: rays behind those that look the sun's shadows up and work out what lies in the corners, and what evens the blur.
 fn behind(c: &mut gnm::Context, p: &'static gnm::programs::Program, user: &[u32; 16]) {
     if gnm::casters::ON.load(std::sync::atomic::Ordering::Relaxed) {

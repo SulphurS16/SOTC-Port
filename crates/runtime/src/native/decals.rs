@@ -200,7 +200,10 @@ extern "sysv64" fn cull_all(params: u64) {
             unsafe { std::ptr::copy_nonoverlapping(table.as_ptr() as *const u32, at as *mut u32, table.len() * 10) };
             c.run("visible decals", one, &[a[0], a[1]], [most, table.len() as u32, 1], &touches);
         } else {
-            crate::error!("native: no memory for a frame's table of decals");
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if super::seldom(&TOLD) {
+                crate::error!("native: no memory for a frame's table of decals");
+            }
         }
     }
     c.barrier();

@@ -5,6 +5,8 @@
 //!   frame builder follows the programs' tables), the card finds it close by.
 //! - Large pieces are never read back; they lie in video memory the processor writes directly, where there is some (a few dozen
 //!   MiB are enough; every card lends that much), else where the card fetches them from.
+//! - Where the driver maps its memory at addresses the game's descriptions of buffers can't name (under Wine on Linux), both lie in
+//!   memory of the process's own, at an address of our choice, which the card is shown (`own`).
 //!
 //! The game uses the addresses as they are: to programs each kind is a window like any other (`space`).
 
@@ -78,17 +80,30 @@ thread_local! {
     static PIECE: Cell<(u64, u64, u64)> = const { Cell::new((u64::MAX, 0, 0)) };
 }
 
-/// A buffer the processor can write, at an address whose windows nobody else needs. `avoid` keeps the system from choosing
-/// addresses of a window (by its number) any longer.
-fn mapped(space: &Space, avoid: &dyn Fn(u64), quiet: bool, make: impl Fn() -> Result<Buffer, String>) -> Option<Buffer> {
+/// Descriptions of buffers hold 44 bits of an address.
+const MOST: u64 = 1 << 44;
+
+/// What the system does for this: no longer choose addresses of a window of 4 GiB, by its number; memory for good at an address of ours, so many bytes.
+pub struct System<'a> {
+    pub avoid: &'a dyn Fn(u64),
+    pub place: &'a dyn Fn(u64, u64) -> Option<*mut u8>,
+}
+
+/// A buffer the processor can write, at an address whose windows nobody else needs. Err: there is none; with the address where the driver puts its memory, if descriptions of buffers can't name that.
+fn mapped(space: &Space, avoid: &dyn Fn(u64), quiet: bool, make: impl Fn() -> Result<Buffer, String>) -> Result<Buffer, Option<u64>> {
+    // (`SOTC_HIGH=1`, a test: as if the driver put it there.)
+    let high = std::env::var("SOTC_HIGH").is_ok_and(|v| v == "1");
     let mut tries = vec![];
     for _ in 0..16 {
         match make() {
             Ok(b) => {
                 let a = b.ptr() as u64;
-                // (Descriptions of buffers hold 44 bits of an address.)
-                if a + b.size < 1 << 44 && space.free(a, b.size) {
-                    return Some(b);
+                // (A driver that does so once does so always.)
+                if a + b.size >= MOST || high {
+                    return Err(Some(a));
+                }
+                if space.free(a, b.size) {
+                    return Ok(b);
                 }
                 (a >> 32..=(a + b.size - 1) >> 32).for_each(avoid);
                 tries.push(b);
@@ -101,13 +116,28 @@ fn mapped(space: &Space, avoid: &dyn Fn(u64), quiet: bool, make: impl Fn() -> Re
             }
         }
     }
-    None
+    Err(None)
+}
+
+/// Memory of the process's own, shown to the card, at an address whose windows nobody else needs.
+fn own(g: &'static Gpu, space: &Space, place: &dyn Fn(u64, u64) -> Option<*mut u8>, size: u64) -> Option<Buffer> {
+    if g.caps.import == 0 {
+        return None;
+    }
+    let size = size.next_multiple_of(g.caps.import.max(64 << 10));
+    // (Most windows are the game's or begin with something else: every address descriptions can name is tried until one is free.)
+    (1..MOST >> 32).map(|w| w << 32).filter(|a| space.free(*a, size)).find_map(|a| {
+        let p = place(a, size)?;
+        // SAFETY: the system's for good (`System::place`), and nothing has been written there.
+        unsafe { g.import(p, size) }.map_err(|e| gpu::say(2, &format!("memory for what changes each frame, of our own: {e}"))).ok()
+    })
 }
 
 impl Frames {
     /// `small`, `large`: bytes of each kind for one frame.
     /// `card`: the arena's video memory for `CARD` bytes a frame of pieces only the card touches.
-    pub fn new(g: &'static Gpu, space: &Space, small: u64, large: u64, avoid: &dyn Fn(u64), card: Option<u64>) -> Frames {
+    pub fn new(g: &'static Gpu, space: &Space, small: u64, large: u64, system: &System, card: Option<u64>) -> Frames {
+        let avoid = system.avoid;
         let part = |base, size| Part { base, size, at: AtomicU64::new(0), most: AtomicU64::new(0) };
         let mut f = Frames {
             epoch: AtomicU64::new(0),
@@ -131,19 +161,29 @@ impl Frames {
         let mut steps: Vec<u64> = [large, 32 << 20, 24 << 20, 16 << 20].into_iter().filter(|&n| n <= large).collect();
         steps.dedup();
         // (`GPU_WITHOUT=direct`: none, as on a device without it.)
-        let mut made = if g.caps.direct_memory == 0 { None } else { steps.iter().find_map(|&n| mapped(space, avoid, true, || g.direct_buffer(n * FRAMES)).map(|b| (b, n))) };
+        let (mut made, mut high) = (None, None);
+        for &n in steps.iter().filter(|_| g.caps.direct_memory != 0) {
+            match mapped(space, avoid, true, || g.direct_buffer(n * FRAMES)) {
+                Ok(b) => made = Some((b, n)),
+                Err(h) => high = h,
+            }
+            if made.is_some() || high.is_some() {
+                break;
+            }
+        }
         let twin = std::env::var("SOTC_FRAME_TWIN").is_ok_and(|v| v == "1");
         if made.is_none() {
             direct = false;
             if twin {
-                if let (Some(b), Ok(t)) = (mapped(space, avoid, false, || g.staging_buffer(large * FRAMES)), g.buffer(large * FRAMES)) {
+                if let (Ok(b), Ok(t)) = (mapped(space, avoid, false, || g.staging_buffer(large * FRAMES)), g.buffer(large * FRAMES)) {
                     f.large.base = b.ptr() as u64;
                     space.add(f.large.base, t, Twin::Same);
                     let to = space.find(f.large.base).map(|x| x.0);
                     f.large_twin = to.map(|to| (b, to));
                 }
             } else {
-                made = mapped(space, avoid, false, || g.upload_buffer(large * FRAMES)).map(|b| (b, large));
+                let b = if high.is_some() { None } else { mapped(space, avoid, false, || g.upload_buffer(large * FRAMES)).map_err(|h| high = h).ok() };
+                made = b.or_else(|| own(g, space, system.place, large * FRAMES)).map(|b| (b, large));
             }
         }
         if let Some((b, n)) = made {
@@ -151,14 +191,20 @@ impl Frames {
             f.large.size = n;
             space.add(f.large.base, b, Twin::No);
         }
-        if let (Some(b), Ok(twin)) = (mapped(space, avoid, false, || g.readback_buffer(small * FRAMES)), g.buffer(small * FRAMES)) {
+        let b = if high.is_some() { None } else { mapped(space, avoid, false, || g.readback_buffer(small * FRAMES)).map_err(|h| high = h).ok() };
+        let b = b.or_else(|| own(g, space, system.place, small * FRAMES));
+        if let Some(a) = high {
+            gpu::say(1, &format!("the driver puts its memory at {a:#x}, beyond what the game's descriptions of buffers can name: memory of the port's own stands in"));
+        }
+        if let (Some(b), Ok(twin)) = (b, g.buffer(small * FRAMES)) {
             f.small.base = b.ptr() as u64;
             space.add(f.small.base, twin, Twin::Same);
             f.to = space.find(f.small.base).map(|x| x.0);
             f.from = Some(b);
         }
         let where_ = if direct { "in video memory written directly" } else if f.large_twin.is_some() { "copied into video memory in front of each frame's lists" } else { "where the card fetches them over the bus" };
-        gpu::say(0, &format!("{FRAMES} x {} + {} MiB for what changes each frame, at {:#x} and {:#x} (the large pieces {where_})", small >> 20, f.large.size >> 20, f.small.base, f.large.base));
+        let there = f.small.base != 0 && f.large.base != 0;
+        gpu::say(if there { 0 } else { 2 }, &format!("{FRAMES} x {} + {} MiB for what changes each frame, at {:#x} and {:#x} (the large pieces {where_})", small >> 20, f.large.size >> 20, f.small.base, f.large.base));
         f
     }
 

@@ -459,7 +459,10 @@ fn gather(params: u64, label: u64, passes: std::ops::Range<usize>) {
     let l = std::mem::take(&mut *ANSWERS.lock());
     let epoch = EPOCH.load(Relaxed);
     if let Err(e) = plan(params, epoch, &l, passes) {
-        crate::error!("native: the static world isn't drawn: {e}");
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if super::seldom(&TOLD) {
+            crate::error!("native: the static world isn't drawn: {e}");
+        }
     }
     // SAFETY: the frame's labels.
     unsafe { wr(rd::<u64>(params + LABELS) + label, 1u64) };
