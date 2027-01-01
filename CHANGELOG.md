@@ -2,6 +2,19 @@
 
 Newest first.
 
+## 0.1.4
+
+- Outside no longer sounds like the Shrine or a cave (issues #10 and #13). Every place has its own reverb, and the port played all of them 7 to 12 dB too loud, the faintest ones outside the most.
+- Under water everything is muffled at once, as on the PS4 (issue #13). The same reverb had covered it.
+- Introductions, music and Dormin's hints play to their end at every frame rate (issue #13). Above 60 FPS the game took them for over too early. That cut off the last stomps of some colossi and the hint at the fourth one.
+- The sound was compared with a PS4 in more places. They are a ride on the plain, the way to the sixth colossus, the cave and the lake of the fifth, a dive there, and the introductions of the first and the sixth. No player has confirmed it yet.
+- The black tendrils disappear after a colossus dies (issue #13). Above 75 FPS some of them stayed on Wander.
+- Agro's tail is one tail at a gallop. Its strands swung slightly out of step, so it looked like two.
+- With Auto-Center Camera off the camera also stays up or down where you left it (issue #11).
+- Plants no longer flash onto the water at the twelfth colossus for single frames (issue #14).
+- The time played that is kept in a save counts right above 60 FPS. What was counted too fast before stays in it.
+- Shaders prepared for 0.1.1 and later stay good.
+
 ## 0.1.3
 
 - Sounds, voices and music no longer come out muffled, very quiet or not at all (issues #8 and #10). Many sounds were played with the tone settings of an earlier one, and it got worse the longer the game ran. Dormin's voice, the falling colossus and the menus had this too.

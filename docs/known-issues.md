@@ -8,7 +8,9 @@
 - On a ROG Ally the game starts since 0.1.1, but it freezes, stutters and has low FPS (issue #9). The cause isn't known yet.
 - DLSS on RTX 50 cards has not been tested.
 - Intel's built-in graphics from before Arc, such as Iris Xe and UHD 770, can't run the port yet. A newer driver doesn't help.
-- Music, voices and other sounds were missing, muffled or very quiet before 0.1.3 (issues #8 and #10). The causes are fixed, but no player has confirmed it yet. The first colossus is silent until he has seen Wander, as on the PS4.
+- Sounds were missing, muffled or very quiet before 0.1.3, and in 0.1.3 there was too much reverb everywhere (issues #8, #10 and #13). The causes are fixed, but no player has confirmed it yet. The first colossus is silent until he has seen Wander, as on the PS4.
+- On GTX 10 cards some buildings are black or missing, and the sword's beam of light can be missing (issue #15). The cause isn't known yet.
+- On Linux through Proton buildings and terrain aren't drawn (issue #17). The port is only made for Windows so far.
 - HDR screens, G-SYNC, FreeSync and exclusive fullscreen have not been tested on a real screen.
 - Real controllers have not been tested.
 - Only the European release of the game was tested. A player runs the American one. The Japanese, Asian and Chinese ones should work.
