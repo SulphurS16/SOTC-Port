@@ -2210,9 +2210,9 @@ sysv! {
                     let what = match v.kind {
                         Kind::Sampler => format!("type {:#x} {}ch {} Hz pitch {:.3}", v.sampler.wf_type, v.sampler.channels, v.sampler.rate, v.sampler.pitch),
                         Kind::Mastering => format!("{}ch gain {:.3}", v.channels, v.gain),
-                        Kind::Submixer => format!("rack {rack:#x} {}ch{}", v.channels, if v.user_fx.is_some() { " +user effect" } else { "" }),
-                        Kind::Reverb => format!("reverb {}->{}ch wet {:.2} dry {:.2} decay {:.2}s", v.channels, v.out_channels, v.i3dl2.wet, v.i3dl2.dry, v.i3dl2.decay),
-                        Kind::Custom => format!("custom rack {rack:#x} {}->{}ch{}", v.channels, v.out_channels, if v.taps.is_some() { " +delay" } else { "" }),
+                        Kind::Submixer => format!("rack {rack:#x} {}ch{}{}{}", v.channels, if v.user_fx.is_some() { " +user effect" } else { "" }, v.eq_params.iter().enumerate().filter_map(|(i, e)| e.map(|(k, fc, q, l)| format!(" eq{i} {k:?} {fc:.0} Hz q {q:.2} x{l:.3}"))).collect::<String>(), v.comp_words.map_or(String::new(), |w| format!(" compressor {:?}", w.map(f32::from_bits)))),
+                        Kind::Reverb => format!("reverb {}->{}ch {:?}", v.channels, v.out_channels, v.i3dl2),
+                        Kind::Custom => format!("custom rack {rack:#x} {}->{}ch{}", v.channels, v.out_channels, v.taps.as_ref().map_or(String::new(), |t| format!(" delay dry {:.3} wet {:.3} input {:.3} feedback {:.3} cutoff {:.0} taps {:?}", t.dry, t.wet, t.input, t.feedback, t.cutoff, t.taps.iter().map(|&(g, d)| (g, d / 48)).collect::<Vec<_>>()))),
                     };
                     lines.push(format!("{vh:#x} {:?} {what} peak {:.4}: [{}]", v.kind, v.peak_win, route.join("; ")));
                 }

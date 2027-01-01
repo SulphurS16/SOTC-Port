@@ -67,6 +67,32 @@ extern "sysv64" fn wet_part(step: f32, whose: u64, from: u64, to: u64, place: u6
         f(if frame > 0.0 { step / frame / 60.0 } else { step }, whose, from, to, place);
     }
 }
+/// The old game's 60 turns a second (2027-01-01). The PS2's game hung on an interrupt, and what is left of it still does: where its streams stand (by that, not by the sound itself, a piece of music, a hint or a colossus's introduction
+/// counts as over: 0xb21e00, 0x6b2b70), how they fade (0x6b27d0), and the time played that goes into a save (`+0x2f29710`). A task (`vScheduler`, 0x579230) stands in for the interrupt: each frame adds its step to what is owed (`OWED`, by 0x7ce6c0), and
+/// every turn takes 1/60 s off. But one turn a frame it takes anyway, owed or not: 60 a second at up to 60 frames a second, above that as many as there are frames. At 120 every such piece was over in half its time: Dormin's words broken off in the
+/// middle, the last stomp of an introduction missing (issue 13). Here the jump over the taking off goes over the whole turn, but for its last step: that wakes those who wait for the frame, the game's own update among them.
+const TURNS_OF_60: [usize; 2] = [0x579288, 0x578de8];
+/// What is owed, in seconds.
+const OWED: u64 = 0x2f2_9728;
+/// At the end of each frame: where nobody adds to what is owed (before the game's update runs for the first time), the turns go by the clock.
+fn turns_frame() {
+    use crate::native::patch::{base, rd, wr};
+    static WAS: parking_lot::Mutex<(u32, Option<std::time::Instant>)> = parking_lot::Mutex::new((0, None));
+    if base() == 0 || TURNS_OF_60_IN.load(Relaxed) == 0 {
+        return;
+    }
+    // SAFETY: a number of the game's.
+    let owed: f32 = unsafe { rd(base() + OWED) };
+    let mut w = WAS.lock();
+    if owed > 0.0 || owed.to_bits() != w.0 || w.1.is_none() {
+        *w = (owed.to_bits(), Some(std::time::Instant::now()));
+    } else if w.1.is_some_and(|t| t.elapsed().as_secs_f32() > 1.0 / 60.0) {
+        unsafe { wr(base() + OWED, 1e-6f32) };
+        w.1 = None;
+    }
+}
+static TURNS_OF_60_IN: AtomicU32 = AtomicU32::new(0);
+
 /// The game's frames so far.
 static FRAMES: AtomicU32 = AtomicU32::new(0);
 
@@ -318,6 +344,16 @@ pub fn install(p: &mut crate::patch::Patcher) {
             crate::info!("by time: the frame step isn't quantized to 1/120 s (+{at:#x})");
         } else {
             crate::warn!("by time: +{at:#x} isn't the frame step's quantization; left as it is");
+        }
+    }
+    if crate::tune::get(crate::tune::FRAME_WAITS) > 0 {
+        for at in TURNS_OF_60 {
+            if p.image.get(at..at + 2) == Some(&[0x76, 0x0C][..]) {
+                p.image[at + 1] = 0x48;
+                TURNS_OF_60_IN.store(1, Relaxed);
+            } else {
+                crate::warn!("by time: +{at:#x} isn't the old game's interrupt; music and hints end too early above 60 frames a second");
+            }
         }
     }
     let n = crate::tune::get(crate::tune::PRETEND);
@@ -775,6 +811,7 @@ pub fn frame() {
         crate::blows::frame(entity(base, PLAYER), entity(base, COLOSSUS));
     }
     crate::playing::frame();
+    turns_frame();
     flush_frame();
     let mut g = SEARCH.lock();
     let Some(s) = g.as_mut() else { return };
