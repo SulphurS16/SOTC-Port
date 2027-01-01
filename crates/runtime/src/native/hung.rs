@@ -13,6 +13,9 @@
 //! horse at a gallop would be a jerk of its own (at 14 m/s 6 cm more or less, by which the chains flew worse than before). So a step sees the bone where it was
 //! at the step's own time, between the last frame's place and this one's. The bone itself is left alone: what hangs on it is moved by the difference for as long
 //! as the step takes.
+//!
+//! Some hang on others: four of the five strands of Agro's tail on the third and fifth bone of the longest. Those take their steps with it, and see its bone where that very step has left it, as on the console, not where
+//! this frame shows it, which is up to a step behind. (Until 2027-01-01 they saw the latter: four strands swung a thirtieth of a second after the fifth, and at a gallop the tail forked into two that bounced into each other. Found by a player.)
 
 use super::patch::{base, own, rd, wr};
 use parking_lot::Mutex;
@@ -125,6 +128,11 @@ impl There {
     unsafe fn all(&self) -> Vec<Bone> {
         // SAFETY: as above.
         self.bones.iter().map(|&i| unsafe { self.bone(i) }).collect()
+    }
+    /// The bone it hangs on, elsewhere.
+    unsafe fn hang(&self, b: &Bone) {
+        // SAFETY: as above.
+        unsafe { wr(self.pose + self.root as u64 * size_of::<Bone>() as u64, *b) };
     }
     unsafe fn put(&self, l: &[Bone]) {
         for (&i, b) in self.bones.iter().zip(l).filter(|x| *x.0 >= 0) {
@@ -250,10 +258,26 @@ unsafe fn shift(kind: Kind, this: u64, by: &Shift) {
 /// A bone that is further off than this from one frame to the next was put there.
 const PUT: f32 = 2.5;
 
+/// A step as it was taken in this frame: how it left its bones (in the model's space), and by how much what hangs was moved for it.
+#[derive(Clone)]
+struct Taken {
+    after: Vec<Bone>,
+    off: Option<Shift>,
+}
+/// What one hangs on, if that hangs itself: which of its bones, its steps of this frame, and the time it has over.
+struct Above {
+    at: usize,
+    taken: Vec<Taken>,
+    owed: f32,
+}
 /// One of them between its steps.
 #[derive(Default)]
 struct Hung {
     frame: u64,
+    /// Whose pose it moves, and when its turn came last, of all of them.
+    pose: u64,
+    turn: u64,
+    taken: Vec<Taken>,
     bones: Vec<i32>,
     root: i32,
     /// Its bones after the last three steps, the oldest first, seen from the one it hangs on.
@@ -267,6 +291,17 @@ struct Hung {
     told: Told,
 }
 static ALL: Mutex<Option<HashMap<u64, Hung>>> = Mutex::new(None);
+/// Turns taken so far.
+static TURNS: AtomicU64 = AtomicU64::new(0);
+/// What hangs on others steps with them (`native hung apart` for comparing: as before).
+pub static TOGETHER: AtomicBool = AtomicBool::new(true);
+
+/// The one that moved this one's bone last in this frame: they are moved in the order in which they hang on each other.
+fn above(all: &HashMap<u64, Hung>, t: &There, frame: u64) -> Option<Above> {
+    let of = |h: &Hung| h.bones.iter().position(|b| *b == t.root);
+    let h = all.values().filter(|h| h.frame == frame && h.pose == t.pose && !h.is.is_empty() && of(h).is_some()).max_by_key(|h| h.turn)?;
+    Some(Above { at: of(h)?, taken: h.taken.clone(), owed: h.owed })
+}
 
 extern "sysv64" fn single(step: f32, this: u64, manager: u64) {
     if let Some(f) = own::single() {
@@ -292,23 +327,36 @@ fn paced(kind: Kind, f: Step, step: f32, this: u64, manager: u64) {
     }
     // SAFETY: the game's component, as it hands it to its own step.
     let Some(t) = (unsafe { There::of(kind, this, manager) }) else { return f(step, this, manager) };
-    let mut h = ALL.lock().get_or_insert_with(HashMap::new).remove(&this).unwrap_or_default();
     let frame = FRAME.load(Relaxed);
+    let (mut h, above) = {
+        let mut g = ALL.lock();
+        let g = g.get_or_insert_with(HashMap::new);
+        (g.remove(&this).unwrap_or_default(), above(g, &t, frame).filter(|_| TOGETHER.load(Relaxed)))
+    };
     // (Another one in the same place, or one that wasn't there for a while.)
     if h.bones != t.bones || h.root != t.root || frame > h.frame + 8 {
         h = Hung { bones: t.bones.clone(), root: t.root, told: Told { kind: Some(kind), ..Default::default() }, ..Default::default() };
     }
-    h.frame = frame;
+    (h.frame, h.pose, h.turn) = (frame, t.pose, TURNS.fetch_add(1, Relaxed));
+    h.told.above = above.is_some();
     // SAFETY: as above.
     unsafe {
         if rate == 0 {
             f(step, this, manager);
             h.is.clear();
         } else {
-            h.go(kind, &t, f, step, 1.0 / rate as f32, this, manager);
+            h.go(kind, &t, f, step, 1.0 / rate as f32, this, manager, above);
         }
         if telling {
             h.told.note(&t, step);
+            // (How far its end is from what it hangs on: strands of one tail stay together.)
+            let g = ALL.lock();
+            let over = g.as_ref().and_then(|g| g.values().filter(|o| o.frame == frame && o.pose == t.pose && o.bones.len() > h.bones.len() && o.bones.contains(&t.root)).max_by_key(|o| o.bones.len()).map(|o| o.bones.clone()));
+            if let (Some(l), Some(&end)) = (over, h.bones.last()) {
+                let at = |i: i32| { let b = t.bone(i); [b[9], b[10], b[11]] };
+                let e = at(end);
+                h.told.apart.push(l.iter().map(|&i| (0..3).map(|k| (at(i)[k] - e[k]).powi(2)).sum::<f32>().sqrt()).fold(f32::MAX, f32::min));
+            }
         }
         if t.row > 0 && FRAME.load(Relaxed) < POINTS.load(Relaxed) as u64 {
             points(&t, this, step);
@@ -328,7 +376,7 @@ const MOST: u32 = 4;
 
 impl Hung {
     #[allow(clippy::too_many_arguments)]
-    unsafe fn go(&mut self, kind: Kind, t: &There, f: Step, step: f32, whole: f32, this: u64, manager: u64) {
+    unsafe fn go(&mut self, kind: Kind, t: &There, f: Step, step: f32, whole: f32, this: u64, manager: u64, above: Option<Above>) {
         // SAFETY: the caller's.
         unsafe {
             let first = self.is.is_empty();
@@ -338,16 +386,31 @@ impl Hung {
             // (Where the bone was last frame, if it came from there.)
             let from = self.world.replace(t.world).filter(|w| !first && step > 0.0 && (0..3).all(|c| (w[9 + c] - t.world[9 + c]).abs() < PUT));
             self.owed = if first { whole } else { self.owed + step };
+            self.taken.clear();
+            // (In step with what it hangs on.)
+            if let Some(a) = above.as_ref().filter(|a| !first || !a.taken.is_empty()) {
+                self.owed = a.owed + whole * a.taken.len() as f32;
+            }
             let mut k = 0;
             while self.owed >= whole * 0.999 && k < MOST {
                 if k > 0 {
                     // (Each step begins with the bones as they are drawn, not as the last one left them.)
                     t.put(&drawn);
                 }
+                // (The bone as the same step of what it hangs on has left it, and not as it is shown.)
+                let up = above.as_ref().and_then(|a| a.taken.get(k as usize).map(|s| (s.after[a.at], s.off)));
+                let hung_on = up.map_or(root, |u| u.0);
+                if up.is_some() {
+                    t.hang(&hung_on);
+                }
+                let began = t.all();
                 // (So long before this frame the step's own time was.)
                 let ago = ((self.owed - whole) / step.max(1e-6)).clamp(0.0, 1.0);
                 // (Bodies turn and go by speeds of their own: they are moved, not turned; it is a matter of milliseconds.)
-                let off = from.filter(|_| ago > 0.001).map(|w| Shift::new(&between(&t.world, &w, ago), &t.world, kind != Kind::Complex));
+                let off = match up {
+                    Some(u) => u.1,
+                    None => from.filter(|_| ago > 0.001).map(|w| Shift::new(&between(&t.world, &w, ago), &t.world, kind != Kind::Complex)),
+                };
                 if let Some(o) = &off {
                     shift(kind, this, o);
                 }
@@ -356,20 +419,25 @@ impl Hung {
                     shift(kind, this, &o.back());
                 }
                 let after = t.all();
-                if k == 0 && after == drawn {
+                if k == 0 && after == began {
                     // (It is switched off, or has no weight: the bones stay as they are drawn.)
+                    t.hang(&root);
                     self.is.clear();
                     self.owed = 0.0;
                     return;
                 }
-                let to_root = back(&root);
+                let to_root = back(&hung_on);
                 let is: Vec<Bone> = after.iter().map(|b| then(b, &to_root)).collect();
                 if first && k == 0 {
                     (self.was, self.is) = (is.clone(), is.clone());
                 }
                 self.before = std::mem::replace(&mut self.was, std::mem::replace(&mut self.is, is));
+                self.taken.push(Taken { after, off });
                 self.owed -= whole;
                 k += 1;
+            }
+            if above.is_some() {
+                t.hang(&root);
             }
             self.owed = self.owed.clamp(0.0, whole);
             let part = self.owed / whole;
@@ -415,6 +483,8 @@ pub static TELL: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 struct Told {
     kind: Option<Kind>,
+    /// It hangs on another.
+    above: bool,
     frames: u32,
     time: f32,
     speeds: Vec<u32>,
@@ -423,6 +493,8 @@ struct Told {
     last: Vec<[f32; 3]>,
     /// How many of its bones in how many frames were above the one it hangs on (by 5 cm and more), and how many there were: what hangs is below it, what flies about isn't.
     over: [u64; 2],
+    /// How far its end is from the nearest bone of the longer one it hangs on, in metres, frame by frame.
+    apart: Vec<f32>,
     /// How far from straight down it hangs in each frame, in degrees: from where it is held (or the bone it hangs on) to the middle of what is free. 90 is level, more is up in the air.
     hangs: Vec<f32>,
     /// The last frames in short, written out where a bone goes faster than `WILD` metres a second (what came before it is what matters).
@@ -533,8 +605,8 @@ pub fn tell(name: &str) {
     let mut l: Vec<String> = vec![];
     for (this, h) in g.get_or_insert_with(HashMap::new).iter_mut().filter(|h| h.1.told.frames > 0 && h.1.frame + 60 > now) {
         let last = std::mem::take(&mut h.told.last);
-        let kind = h.told.kind;
-        let t = std::mem::replace(&mut h.told, Told { kind, last, ..Default::default() });
+        let (kind, above) = (h.told.kind, h.told.above);
+        let t = std::mem::replace(&mut h.told, Told { kind, above, last, ..Default::default() });
         let all: u32 = t.speeds.iter().sum();
         let within = |share: f32| {
             let mut n = 0;
@@ -544,8 +616,12 @@ pub fn tell(name: &str) {
         let mut hangs = t.hangs;
         hangs.sort_by(f32::total_cmp);
         let at = |share: f32| hangs.get((share * hangs.len() as f32) as usize).copied().unwrap_or(0.0);
+        let mut apart = t.apart;
+        apart.sort_by(f32::total_cmp);
+        let far = |share: f32| apart.get((share * apart.len() as f32) as usize).copied().unwrap_or(0.0) * 100.0;
+        let apart = if apart.is_empty() { String::new() } else { format!("; its end {:.0} cm from what it hangs on in the middle, 95 % within {:.0}", far(0.5), far(0.95)) };
         let up = 100.0 * hangs.iter().filter(|a| **a > 90.0).count() as f32 / hangs.len().max(1) as f32;
-        l.push(format!("{:?} {this:x} of {bones} bones on {} ({}): hangs {:.0} degrees from straight down in the middle, 95 % within {:.0}, {up:.1} % of the time above level; {} frames in {:.1} s, a bone goes {:.3} m/s in the mean, half under {:.1}, 95 % under {:.1}, 99.9 % under {:.1}, the fastest {:.1}; above it {:.1} %", t.kind.unwrap_or(Kind::Single), h.root, unsafe { names(t.kind.unwrap_or(Kind::Single), *this) }, at(0.5), at(0.95), t.frames, t.time, t.way / t.time.max(1e-3) as f64 / bones.max(1) as f64, within(0.5), within(0.95), within(0.999), t.most, 100.0 * t.over[0] as f64 / t.over[1].max(1) as f64));
+        l.push(format!("{:?} {this:x} of {bones} bones on {} ({}): hangs {:.0} degrees from straight down in the middle, 95 % within {:.0}, {up:.1} % of the time above level; {} frames in {:.1} s, a bone goes {:.3} m/s in the mean, half under {:.1}, 95 % under {:.1}, 99.9 % under {:.1}, the fastest {:.1}; above it {:.1} %{}{apart}", t.kind.unwrap_or(Kind::Single), h.root, unsafe { names(t.kind.unwrap_or(Kind::Single), *this) }, at(0.5), at(0.95), t.frames, t.time, t.way / t.time.max(1e-3) as f64 / bones.max(1) as f64, within(0.5), within(0.95), within(0.999), t.most, 100.0 * t.over[0] as f64 / t.over[1].max(1) as f64, if t.above { "; hangs on another" } else { "" }));
     }
     drop(g);
     l.sort();
@@ -612,6 +688,51 @@ mod tests {
         for (a, b, c) in [(0.0f32, 1.0f32, 0.2f32), (0.0, 1.0, 1.0), (0.0, 1.0, 1.05), (3.0, 1.0, 0.9), (1.0, 1.0, 2.0)] {
             assert!((0..=50).all(|k| (b.min(c) - 1e-5..=b.max(c) + 1e-5).contains(&at(a, b, c, k as f32 / 50.0))), "{a} {b} {c}");
         }
+    }
+
+    /// What hangs on something that hangs itself (bone 2 on bone 1, that on bone 0) sees it at each step where that one's same step has left it, though it is shown on its way there.
+    #[test]
+    fn what_hangs_on_another_steps_with_it() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Fake {
+            pose: [Bone; 3],
+            steps: f32,
+            seen: Vec<(f32, f32)>,
+        }
+        extern "sysv64" fn upper(_: f32, _: u64, fake: u64) {
+            // SAFETY: the test's own.
+            let k = unsafe { &mut *(fake as *mut Fake) };
+            k.steps += 1.0;
+            k.pose[1] = turn(0.0, [k.steps * k.steps, 0.0, 0.0]);
+        }
+        extern "sysv64" fn lower(_: f32, _: u64, fake: u64) {
+            // SAFETY: as above.
+            let k = unsafe { &mut *(fake as *mut Fake) };
+            k.seen.push((k.pose[1][9], k.steps * k.steps));
+            k.pose[2] = turn(0.0, [k.pose[1][9], -1.0 - k.steps, 0.0]);
+        }
+        let mut k = Box::new(Fake::default());
+        let (at, memory) = (&raw mut *k as u64, vec![0u64; 0x80]);
+        let (mut a, mut b) = (Hung { bones: vec![1], ..Default::default() }, Hung { bones: vec![2], root: 1, ..Default::default() });
+        let mut shown = vec![];
+        for _ in 0..40 {
+            // (The animation's pose, as each frame begins.)
+            k.pose = [IDLE, turn(0.0, [0.0, 1.0, 0.0]), turn(0.0, [0.0, 2.0, 0.0])];
+            let there = |root: i32, bone: i32| There { pose: at, root, bones: vec![bone], held: vec![], row: 0, base: k.pose[root as usize], world: k.pose[root as usize] };
+            // SAFETY: a pose, a component and steps of the test's own.
+            unsafe {
+                a.go(Kind::Single, &there(0, 1), upper, 1.0 / 240.0, 1.0 / 30.0, memory.as_ptr() as u64, at, None);
+                let over = Above { at: 0, taken: a.taken.clone(), owed: a.owed };
+                let there = There { pose: at, root: 1, bones: vec![2], held: vec![], row: 0, base: k.pose[1], world: k.pose[1] };
+                b.go(Kind::Single, &there, lower, 1.0 / 240.0, 1.0 / 30.0, memory.as_ptr() as u64, at, Some(over));
+            }
+            assert!((a.owed - b.owed).abs() < 1e-6);
+            shown.push((k.pose[1][9], k.pose[2][9]));
+        }
+        assert!(k.seen.len() >= 5 && k.seen.iter().all(|(saw, is)| saw == is), "{:?}", k.seen);
+        // (Shown on the way, one with the other.)
+        assert!(shown.iter().any(|s| s.0.fract() > 0.01) && shown.iter().all(|s| (s.0 - s.1).abs() < 1e-4), "{shown:?}");
     }
 
     /// What goes with a bone from where it was to where it is, and back.

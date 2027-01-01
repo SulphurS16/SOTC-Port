@@ -281,6 +281,7 @@ pub fn control(line: &str) {
         },
         Some("hung") => match w.next() {
             Some("tell") => super::hung::tell(w.next().unwrap_or("")),
+            Some(w @ ("together" | "apart")) => super::hung::TOGETHER.store(w == "together", Relaxed),
             Some("points") => super::hung::POINTS.store(super::hung::FRAME.load(Relaxed) as u32 + w.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(300), Relaxed),
             Some(n) => super::hung::set(n.parse().unwrap_or(30), w.next().and_then(|v| v.parse().ok()).unwrap_or(29.97)),
             None => {}
