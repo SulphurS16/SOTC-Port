@@ -112,6 +112,9 @@ pub fn texel(data: u8) -> (u32, u32) {
 }
 
 /// An S# as our sampler.
+///
+/// The console compares in the lookups that ask for it, whatever the S# says: nine of the engine's fifteen name "always" and are only ever used without (`shaders` example `compares`). A PC's card may go by the
+/// sampler instead: NVIDIA's before the GTX 16 then give 1 for every lookup of a depth or a single float, and until 2027-01-02 all that stands was taken for hidden there, the sword's light for buried (issue 15).
 pub fn sampler(w: &[u32; 4]) -> SamplerDesc {
     let wrap = |v: u32| match v & 7 {
         0 => Wrap::Repeat,
@@ -140,7 +143,7 @@ pub fn sampler(w: &[u32; 4]) -> SamplerDesc {
         anisotropy: if min & 2 != 0 { ratio } else { 1 },
         // (Not where depths are compared, nor for textures without levels.)
         finer: compare == 0 && w[2] >> 26 & 3 != 0 && min & 1 != 0 && w[2] >> 20 & 1 != 0,
-        compare: (compare != 0).then(|| Compare::from_index(compare)),
+        compare: (compare != 0 && compare != 7).then(|| Compare::from_index(compare)),
         bias: (bias as f32 / 256.0).to_bits(),
         min_lod: ((w[1] & 0xFFF) as f32 / 256.0).to_bits(),
         max_lod: ((w[1] >> 12 & 0xFFF) as f32 / 256.0).to_bits(),
@@ -151,6 +154,16 @@ pub fn sampler(w: &[u32; 4]) -> SamplerDesc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine's for the occluders' depth and the soft edges of particles, and the two its shadows are looked up with.
+    #[test]
+    fn only_what_compares_is_a_sampler_that_compares() {
+        let of = |a: u32, c: u32| sampler(&[a, 0xFF_F000, c, 0x4000_0000]);
+        assert_eq!([of(0x0800_7092, 0x0500_0000).compare, of(0x0800_7000, 0x0500_0000).compare, of(0x0806_0600, 0x0AF0_0000).compare], [None; 3]);
+        assert_eq!([of(0x0800_4092, 0x0500_0000).compare, of(0x0800_4092, 0x0650_0000).compare], [Some(Compare::Greater); 2]);
+        assert_eq!((of(0x0800_7092, 0x0500_0000).wrap, of(0x0800_7092, 0x0500_0000).min), ([Wrap::Clamp; 3], Filter::Nearest));
+    }
+
     #[test]
     fn reads_a_texture() {
         // 1024 x 512, BC1 sRGB, 11 levels, the first one at level 2, thin tiles.
