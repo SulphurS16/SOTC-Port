@@ -12,7 +12,8 @@ const SMALL: u64 = 32 << 20;
 /// a run takes and gives back, `tools/run/places_sim.py`).
 ///
 /// Until 2027-01-02 only cards of 8 GB and less had them, for the sake of speed; but it is what lies behind the game's buffers page by page (`spread`) that costs it, a fifth of the card's time for a frame at 1440p, and small
-/// blocks cost nothing (`local/run/cost1.py`, the best of each part). On a card of 16 GB with rays and everything on Max they take 1.5 GB less. Larger cards have the loaded parts in somewhat larger ones, fewer to ask for.
+/// blocks cost nothing (`tools/run/cost.py`, the best of each part). On a card of 16 GB with rays and everything on Max they take 0.3 to 0.6 GB less over a tour, and what goes as the textures' budget falls really goes: of large
+/// blocks 3.3 GB stayed taken for half a gigabyte in use. Larger cards have the loaded parts in somewhat larger ones, fewer to ask for.
 fn spared(class: Class, much: bool) -> (u64, u64) {
     match class {
         Class::Passing if much => (16 << 20, 2 << 20),
