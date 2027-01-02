@@ -4,9 +4,21 @@
 
 use windows_sys::Wdk::Graphics::Direct3D::*;
 use windows_sys::Win32::Foundation::LUID;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+type Ask = unsafe extern "system" fn(*mut D3DKMT_QUERYSTATISTICS) -> i32;
+/// The system's function for it, looked up by its name: what stands in for Windows elsewhere (Proton) may have none, and then nothing is known.
+fn asks() -> Option<Ask> {
+    static ASKS: std::sync::LazyLock<Option<Ask>> = std::sync::LazyLock::new(|| {
+        // SAFETY: a library every program with a window has; the function is as its maker's headers say.
+        unsafe { GetProcAddress(GetModuleHandleA(c"gdi32.dll".as_ptr().cast()), c"D3DKMTQueryStatistics".as_ptr().cast()).map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Ask>(f)) }
+    });
+    *ASKS
+}
 
 /// Bytes all programs have asked for of a card's own memory, and how many of them lie there; None: the system doesn't say. `number`: Vulkan's `deviceLUID`. (Takes some microseconds.)
 pub fn held(number: [u8; 8]) -> Option<[u64; 2]> {
+    let asks = asks()?;
     let word = |i: usize| u32::from_le_bytes(number[i..i + 4].try_into().unwrap());
     let ask = |ty: D3DKMT_QUERYSTATISTICS_TYPE, segment: u32| {
         // SAFETY: plain numbers, all zero is one of them.
@@ -14,7 +26,7 @@ pub fn held(number: [u8; 8]) -> Option<[u64; 2]> {
         (q.Type, q.AdapterLuid) = (ty, LUID { LowPart: word(0), HighPart: word(4) as i32 });
         q.Anonymous.QuerySegment = D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT { SegmentId: segment };
         // SAFETY: the system writes the answer into the structure itself.
-        (unsafe { D3DKMTQueryStatistics(&raw mut q) } >= 0).then_some(q.QueryResult)
+        (unsafe { asks(&raw mut q) } >= 0).then_some(q.QueryResult)
     };
     // SAFETY: the answer to this question.
     let segments = unsafe { ask(D3DKMT_QUERYSTATISTICS_ADAPTER, 0)?.AdapterInformation.NbSegments };
