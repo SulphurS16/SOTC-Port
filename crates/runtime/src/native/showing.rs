@@ -194,9 +194,16 @@ pub fn take(n: usize) -> Vec<Free> {
 /// How long the last frame waited for an image of the window's (µs).
 pub static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `native stand MS`, a test: the next picture comes so much later, as if the driver had kept it.
+pub static STAND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The engine's frame, its `number`-th: its work goes to the card, and its picture into the window. Returns the submission's number. `timed`: what notes
 /// the card's times of it (`latency`).
 pub fn put(picture: &Arc<Image>, entry: u32, mut l: Vec<Piece>, number: u64, timed: Option<[u32; 2]>) -> u64 {
+    let stand = STAND.swap(0, Relaxed);
+    if stand > 0 {
+        std::thread::sleep(Duration::from_millis(stand));
+    }
     let waits = Instant::now();
     // (While a place is loaded no frame waits for the window, and only as many are seen as the limit allows: `hold::due`.)
     let loads = super::hold::loading();

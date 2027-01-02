@@ -64,6 +64,8 @@ Detail Distance	ディテール距離
 LOD distance of objects. Higher reduces pop-in but costs FPS.	物体のLOD距離です。上げるとポップインが減りますが、FPSは下がります。
 Foliage Distance	草木の描画距離
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	草や植物のLOD距離です。上げるとポップインが減りますが、FPSは下がります。
+Foliage Shadows	草木のシャドウ
+How far away plants cast shadows.	草木の影を描画する距離を設定します。
 Ray-Traced Shadows	Ray Tracing シャドウ
 More realistic shadows from the sun. Needs a fast graphics card.	太陽の影がよりリアルになります。高性能なGPUが必要です。
 Ray-Traced AO	Ray Tracing AO
@@ -282,6 +284,7 @@ Fullscreen	フルスクリーン
 Centered	中央寄せ
 Full Width	画面全体
 Original (PS4)	標準 (PS4)
+Original (PS4 Pro)	標準 (PS4 Pro)
 {} (Original)	{} (標準)
 {} % (Original)	{}% (標準)
 {} %	{}%

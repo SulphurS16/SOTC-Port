@@ -306,16 +306,28 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if std::env::var("SOTC_WHOLE_TEXTURES").is_ok_and(|v| v == "1") {
         gnm::textures::WHOLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // (Cards of 8 GB and less leave no memory lying empty between the game's buffers and textures. Larger ones take it in large pieces, which the driver is asked for less often and the card
-    // finds faster. `SOTC_SPARING=0|1`.)
-    let sparing = match std::env::var("SOTC_SPARING").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => as_with.map_or(g.caps.video_memory, |m| m << 20) <= 9 << 30,
+    // (Cards below 20 GB leave little memory lying empty between buffers and textures; larger ones take it in large pieces, which the driver is asked for less often. Cards of 6 GB and less have nothing behind what isn't in
+    // use of the game's buffers either, and those of 8 GB where the scene is larger than 1080 lines: half a gigabyte less, for 5 to 20 % of the card's time, as the card finds such memory page by page (2027-01-02).
+    // `SOTC_SPARING=0|1|2`, `SOTC_SPREAD=0|1`.)
+    // (A card in the processor lives on the PC's memory and is sparing with it too. Its memory comes at a gigabyte a second on a player's Arc, 120 to 670 ms for a large piece, and everybody who needed the driver meanwhile
+    // waited.)
+    let (size, chip) = (as_with.map_or(g.caps.video_memory, |m| m << 20), !g.caps.discrete || std::env::var("SOTC_CHIP").is_ok_and(|v| v == "1"));
+    let sparing = match std::env::var("SOTC_SPARING").ok().and_then(|v| v.trim().parse::<u8>().ok()) {
+        Some(n) => n,
+        None if size <= 9 << 30 || chip => 1,
+        None if size < 20 << 30 => 2,
+        None => 0,
     };
     gnm::gpu::SPARING.store(sparing, std::sync::atomic::Ordering::Relaxed);
-    let spread = sparing && g.spreads();
-    if sparing {
+    let spread = match std::env::var("SOTC_SPREAD").as_deref() {
+        Ok("0") => false,
+        Ok("1") => g.spreads(),
+        _ => {
+            let (w, h) = crate::window::sizes().render;
+            (size <= 13 << 29 || size <= 9 << 30 && w * h > 2_400_000) && !chip && g.spreads()
+        }
+    };
+    if sparing > 0 {
         crate::info!("native: sparing with the card's memory{}", if spread { ", which lies only behind what is in use of the game's buffers" } else { "" });
     }
     after_a_lost_card();
@@ -468,6 +480,7 @@ pub fn install(p: &mut crate::patch::Patcher) {
     hung::install(p);
     patches::install(p);
     patches::set_reach(patches::percent(crate::config::settings().foliage));
+    patches::set_shadows(crate::config::settings().foliage_shadows);
     lods::install(p);
     loading::install(p);
     let done: usize = l.iter().map(|t| patch::install(p, t)).sum();
@@ -544,6 +557,11 @@ pub fn still_there() {
         }
         _ => {}
     }
+}
+
+/// The game waits for a place behind its loading screen: then a picture may stand.
+pub fn loads() -> bool {
+    hold::loading()
 }
 
 /// For a test (`fault driver`): as if the driver never came back from a call again.

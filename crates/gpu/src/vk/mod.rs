@@ -17,10 +17,19 @@ mod spread;
 mod swapchain;
 
 pub use commands::{Commands, Pass, Submission};
+
+/// A call into the driver that kept its caller long is told, the first times: a picture stood still in it. (A player's Arc held one for five seconds, and the log couldn't say in what, 2026-12-31.)
+pub(crate) fn kept_long(what: &str, begun: std::time::Instant, more: impl FnOnce() -> String) {
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let took = begun.elapsed().as_millis();
+    if took >= 250 && TOLD.fetch_add(1, Relaxed) < 40 {
+        gpu_log!(0, "{what} took {took} ms{}", more());
+    }
+}
 pub use generated::{ENTRY as GENERATED_ENTRY, Set as GeneratedSet};
 pub use anti_lag::{NAME as ANTI_LAG, Step as LagStep};
 pub use latency::{Latency, Mark, Sleep, Timing};
-pub use memory::{BUDGET, MappedRange, Memory, SPARING};
+pub use memory::{BUDGET, MappedRange, Memory, SPARING, TIGHT};
 pub use pipeline::{Module, Part, Pipeline};
 pub use query::{Numbers, Query};
 pub use rays::{Build, Tree, TreeBuild, TreeSize, Triangles};
@@ -340,6 +349,8 @@ impl Gpu {
             if validate {
                 gpu_log!(1, "{}", if layers.is_empty() { "no validation layer found" } else { "Vulkan's own checks are on" });
             }
+            // (Each step of this is told where it takes long: this part of the start took eleven seconds on a player's Arc, 2026-12-31.)
+            let begun = std::time::Instant::now();
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts).enabled_layer_names(&layers).flags(flags), None).map_err(|e| format!("Vulkan instance: {e}"))?;
             let debug = if debug {
                 let d = ash::ext::debug_utils::Instance::new(&entry, &instance);
@@ -356,7 +367,11 @@ impl Gpu {
             // port.)
             let offline = std::env::var("GPU_OFFLINE").is_ok_and(|v| v == "1");
             let mut all: Vec<(u32, vk::PhysicalDevice, u32, String)> = Vec::new();
-            for p in err("devices", instance.enumerate_physical_devices())? {
+            kept_long("starting Vulkan", begun, String::new);
+            let begun = std::time::Instant::now();
+            let there = err("devices", instance.enumerate_physical_devices())?;
+            kept_long("looking for graphics cards", begun, String::new);
+            for p in there {
                 let props = instance.get_physical_device_properties(p);
                 let name = props.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
                 if props.api_version < vk::API_VERSION_1_3 {
@@ -497,8 +512,9 @@ impl Gpu {
             let mut p_lanes = vk::PhysicalDeviceSubgroupProperties::default();
             let mut p_sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut p_index = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+            let mut p_id = vk::PhysicalDeviceIDProperties::default();
             let mut p_trees = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index);
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index).push_next(&mut p_id);
             let host = dhas(ash::ext::external_memory_host::NAME) && !without("import");
             if host {
                 p2 = p2.push_next(&mut p_host);
@@ -554,6 +570,7 @@ impl Gpu {
                 storage_align: limits.min_storage_buffer_offset_alignment.max(16),
                 direct_memory: if without("direct") { 0 } else { direct },
                 video_memory: mem_props.memory_heaps_as_slice().iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0),
+                number: (p_id.device_luid_valid != 0).then_some(p_id.device_luid),
                 discrete: instance.get_physical_device_properties(pdev).device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
                 timestamps_ns: limits.timestamp_period as f64,
                 exact_samples: f.occlusion_query_precise != 0,
@@ -775,7 +792,11 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             asked.set(true);
             let mut made = None;
-            let mut make = || made = Some(instance.create_device(pdev, &info, None));
+            let mut make = || {
+                let begun = std::time::Instant::now();
+                made = Some(instance.create_device(pdev, &info, None));
+                kept_long("making the graphics device", begun, String::new);
+            };
             match extras {
                 Some(x) => x.making(&names.iter().map(|&p| CStr::from_ptr(p)).collect::<Vec<_>>(), &mut make),
                 None => make(),
@@ -992,6 +1013,11 @@ impl Gpu {
     /// The PC's memory taken for the card's use (`Memory::of_pc`).
     pub fn pc_memory_of(&self) -> [u64; 5] {
         self.memory.of_pc()
+    }
+
+    /// How many pieces of memory the driver has given, and the most at a time.
+    pub fn blocks(&self) -> [usize; 2] {
+        self.memory.blocks()
     }
 
     /// Who has the card's memory (`Memory::who`).

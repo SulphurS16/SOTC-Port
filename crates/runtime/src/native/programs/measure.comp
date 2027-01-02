@@ -1,6 +1,6 @@
 #version 460
 // How fast a graphics card is, for the first start's settings (`hwprobe`): a step of work of the kind a frame of the game is made of, textures looked up here and there and
-// arithmetic on what they hold, over a picture of 1920 by 1080. `mode` 0 fills the texture.
+// arithmetic on what they hold, over a picture of 1920 by 1080. `mode` 0 fills the texture; 2 is a step of sums alone, 16 numbers multiplied and added to 128 times at each point.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D grain;
 layout(set = 0, binding = 1, rgba16f) uniform image2D picture;
@@ -21,6 +21,19 @@ void main() {
         return;
     }
     if (p.x >= 1920 || p.y >= 1080) return;
+    if (mode == 2u) {
+        vec4 a = vec4(p.xyxy) * 1e-4, b = a + 0.25, c = a + 0.5, d = a + 0.75;
+        // (Numbers no compiler knows beforehand, and each sum goes by the last one's.)
+        float m = 1.0 - 0.0005 * float(mode), n = 0.0005 * float(mode);
+        for (int i = 0; i < 128; i++) {
+            a = a * m + n;
+            b = b * m + n;
+            c = c * m + n;
+            d = d * m + n;
+        }
+        if (dot(a + b, c + d) == 0.123) imageStore(picture, p, a);
+        return;
+    }
     vec2 uv = (vec2(p) + 0.5) / 1024.0;
     vec4 last = imageLoad(picture, p);
     vec3 light = vec3(0.0), view = normalize(vec3(uv - 0.5, 1.0));

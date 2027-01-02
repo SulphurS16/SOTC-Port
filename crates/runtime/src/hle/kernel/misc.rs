@@ -197,8 +197,8 @@ sysv! {
     fn __pthread_cxa_finalize(info: u64) {}
     fn _is_signal_return(addr: u64) -> i32 { 0 }
     // (A plain PS4, whatever the size: `title_patches::patch_render_size`.)
-    fn sceKernelIsNeoMode() -> i32 { 0 }
-    fn sceKernelHasNeoMode() -> i32 { 0 }
+    fn sceKernelIsNeoMode() -> i32 { crate::title_patches::pro() as i32 }
+    fn sceKernelHasNeoMode() -> i32 { crate::title_patches::pro() as i32 }
     fn sceKernelGetCompiledSdkVersion(ver: *mut u32) -> i32 {
         if ver.is_null() { return sce(EINVAL); }
         *ver = SDK_VERSION.load(Ordering::Relaxed) as u32;

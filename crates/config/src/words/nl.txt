@@ -64,6 +64,8 @@ Detail Distance	Detailafstand
 LOD distance of objects. Higher reduces pop-in but costs FPS.	LOD-afstand van objecten. Hoger geeft minder pop-in, maar kost FPS.
 Foliage Distance	Begroeiingsafstand
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	LOD-afstand van gras en planten. Hoger geeft minder pop-in, maar kost FPS.
+Foliage Shadows	Begroeiingsschaduwen
+How far away plants cast shadows.	Tot op welke afstand planten schaduwen werpen.
 Ray-Traced Shadows	Ray-traced schaduwen
 More realistic shadows from the sun. Needs a fast graphics card.	Realistischere schaduwen van de zon. Vraagt om een snelle videokaart.
 Ray-Traced AO	Ray-traced AO
@@ -282,6 +284,7 @@ Fullscreen	Volledig scherm
 Centered	Gecentreerd
 Full Width	Volledige breedte
 Original (PS4)	Origineel (PS4)
+Original (PS4 Pro)	Origineel (PS4 Pro)
 {} (Original)	{} (origineel)
 {} % (Original)	{} % (origineel)
 {} %	{} %

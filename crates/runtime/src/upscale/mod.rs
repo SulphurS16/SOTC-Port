@@ -134,12 +134,17 @@ fn asks(m: Method) -> bool {
 
 /// The names the notes about them have.
 const DLSS: &str = "dlss";
+const XESS: &str = "xess";
 fn trials() -> sotc_config::trials::Trials {
     sotc_config::paths::Paths::current().trials()
 }
 
 /// Before the device is made: whether anything speaks against asking for what DLSS wants.
 pub fn before_the_device() {
+    // (Intel's library was asked at the last start and never answered: `xess::answer`.)
+    if let Some(step) = trials().ended(XESS, env!("CARGO_PKG_VERSION"), crate::process_alive) {
+        leave_out(Method::Xess, &format!("its library gave no answer at the last start ({step})"));
+    }
     let Some(now) = dlss::driver() else { return };
     if let Some(step) = trials().ended(DLSS, &format!("{now} {}", env!("CARGO_PKG_VERSION")), crate::process_alive) {
         leave_out(Method::Dlss, &format!("the last start with it ended in NVIDIA's driver ({step})"));
@@ -172,8 +177,10 @@ pub fn lack(m: Method) -> Option<Lack> {
 static NEXT: AtomicU8 = AtomicU8::new(0);
 pub fn next_time(m: Method) {
     NEXT.fetch_or(1 << m as u8, Ordering::Relaxed);
-    if m == Method::Dlss {
-        trials().again(DLSS);
+    match m {
+        Method::Dlss => trials().again(DLSS),
+        Method::Xess => trials().again(XESS),
+        _ => {}
     }
 }
 pub fn waits_for_next(m: Method) -> bool {

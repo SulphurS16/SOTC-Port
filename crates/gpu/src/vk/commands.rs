@@ -374,9 +374,14 @@ impl Gpu {
     /// Hands work to a queue that is held. A driver without memory for it just now took nothing of it: it is offered again for a while.
     fn hand(&self, q: vk::Queue, info: &[vk::SubmitInfo2]) -> Result<(), String> {
         let from = std::time::Instant::now();
+        let mut refused = 0;
         loop {
             // SAFETY: the queue is held by the caller; the recordings are finished and submitted once.
             let r = unsafe { self.dev.queue_submit2(q, info, vk::Fence::null()) };
+            if !matches!(r, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)) || from.elapsed() >= PATIENT {
+                super::kept_long("handing work to the card", from, || if refused > 0 { format!(", {refused} times the driver had no memory for it") } else { String::new() });
+            }
+            refused += 1;
             match r {
                 Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) if from.elapsed() < PATIENT => std::thread::sleep(std::time::Duration::from_millis(5)),
                 Err(vk::Result::ERROR_DEVICE_LOST) => {

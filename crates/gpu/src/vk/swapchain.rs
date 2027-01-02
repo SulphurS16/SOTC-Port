@@ -418,11 +418,13 @@ impl Swapchain {
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&i);
         let mut numbered = vk::PresentIdKHR::default().present_ids(&ids);
         let info = if self.gpu.caps.ids && p.id != 0 { info.push_next(&mut numbered) } else { info };
-        let shown = {
+        let begun = Instant::now();
+        let (held, shown) = {
             let _l = self.gpu.swap_calls.lock();
             // SAFETY: the queue is held, and the swapchain by the lock.
-            self.gpu.with_queue(|q| unsafe { self.gpu.swap.queue_present(q, &info) })
+            self.gpu.with_queue(|q| (begun.elapsed(), unsafe { self.gpu.swap.queue_present(q, &info) }))
         };
+        super::kept_long("handing a picture to the window", begun, || format!(", {} of them until the queue was free", held.as_millis()));
         match shown {
             Ok(false) if !self.pretends => Ok(true),
             Ok(_) => Ok(!self.outgrown()),

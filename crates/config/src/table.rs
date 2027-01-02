@@ -72,6 +72,7 @@ pub const DEFS: &[Def] = &[
     row("shadows", "Shadow Distance", "How far away shadows are drawn."),
     row("detail", "Detail Distance", "LOD distance of objects. Higher reduces pop-in but costs FPS."),
     row("foliage", "Foliage Distance", "LOD distance of grass and plants. Higher reduces pop-in but costs FPS."),
+    row("foliage_shadows", "Foliage Shadows", "How far away plants cast shadows."),
     switch("ray_traced_shadows", "Ray-Traced Shadows", "More realistic shadows from the sun. Needs a fast graphics card."),
     switch("ray_traced_occlusion", "Ray-Traced AO", "More realistic shading in corners. Needs a fast graphics card."),
     row("field_of_view", "Field of View", "How much you see at once."),
@@ -128,7 +129,7 @@ pub struct Page {
 #[rustfmt::skip]
 pub const PAGES: [Page; 6] = [
     Page { name: "Display", help: "Window, resolution, frame rate and HDR.", keys: &["display_mode", "monitor", "render_resolution", "refresh_rate", "frame_limit", "vsync", "in_between_frames", "low_latency", "hdr", "hdr_white"] },
-    Page { name: "Graphics", help: "Upscaling, quality, ray tracing and the camera.", keys: &["upscaling", "upscaling_quality", "render_scale", PRESET, "texture_memory", "texture_filtering", "shadow_maps", "shadows", "detail", "foliage", "ray_traced_shadows", "ray_traced_occlusion", "field_of_view", "camera_distance"] },
+    Page { name: "Graphics", help: "Upscaling, quality, ray tracing and the camera.", keys: &["upscaling", "upscaling_quality", "render_scale", PRESET, "texture_memory", "texture_filtering", "shadow_maps", "shadows", "detail", "foliage", "foliage_shadows", "ray_traced_shadows", "ray_traced_occlusion", "field_of_view", "camera_distance"] },
     Page { name: "Effects", help: "Sharpening, blur, glow and other effects.", keys: &["sharpening", "motion_blur", "depth_of_field", "bloom", "vignette", "film_grain"] },
     Page { name: "Audio", help: "Volume and speakers.", keys: &["volume", "audio_device", "audio_channels", "mute_unfocused"] },
     Page { name: "Interface", help: "HUD, menus and overlay.", keys: &["hud_size", "hud_width", "edge_distance", "menu_size", "cutscene_bars", "perf_overlay", "intro_logos", "pause_unfocused"] },
@@ -260,7 +261,7 @@ fn size_name((w, h): (u32, u32)) -> String {
         _ => format!("{w} x {h}"),
     }
 }
-/// What the four steps of these come to, of what the PS4 has (`presets::NAMES`; the runtime's `quality` and `native::patches`), and what there is beyond them.
+/// What the four steps of these come to, of what the PS4 has (`settings::Quality`; the runtime's `quality` and `native::patches`), and what there is beyond them.
 const REACHES: [(&str, ([u32; 4], &[u32])); 3] = [("detail", crate::settings::DETAIL), ("shadows", ([60, 100, 160, 240], &[])), ("foliage", crate::settings::FOLIAGE)];
 
 /// What a setting can be set to here, and how each value reads; `now`, what it is, among them.
@@ -312,9 +313,10 @@ pub fn values(key: &str, here: &Here, now: &str) -> Vec<(String, String)> {
         PRESET => list(&presets::NAMES).into_iter().chain((now == CUSTOM).then(|| s(CUSTOM, "Custom"))).collect(),
         k if REACHES.iter().any(|r| r.0 == k) => {
             let (steps, beyond) = REACHES.iter().find(|r| r.0 == k).map_or(([100; 4], &[][..]), |r| r.1);
-            presets::NAMES.iter().zip(steps).map(|(n, p)| (n.0.to_string(), reads(p))).chain(beyond.iter().map(|&p| (p.to_string(), reads(p)))).collect()
+            crate::settings::Quality::ALL.iter().zip(steps).map(|(q, p)| (q.key().to_string(), reads(p))).chain(beyond.iter().map(|&p| (p.to_string(), reads(p)))).collect()
         }
         "shadow_maps" => list(&[("1024", "Original (PS4)"), ("2048", "High"), ("4096", "Max")]),
+        "foliage_shadows" => list(&[("ps4", "Original (PS4)"), ("pro", "Original (PS4 Pro)")]),
         "texture_filtering" => list(&[("game", "Original (PS4)"), ("2x", "2x"), ("4x", "4x"), ("8x", "8x"), ("16x", "16x")]),
         // (How much of the card's memory the game's textures may take, in MiB: its own number is the last.)
         "texture_memory" => list(&[("auto", "Automatic"), ("1024", "Low"), ("5120", "Original (PS4)")]),
@@ -603,7 +605,7 @@ mod tests {
     #[test]
     fn a_mix_of_ones_own() {
         let names = |now: &str| values(PRESET, &everything(), now).into_iter().map(|v| v.1).collect::<Vec<_>>();
-        assert_eq!((names("ps4"), names(CUSTOM)), (vec!["Low".to_string(), "Original (PS4)".into(), "High".into(), "Max".into()], vec!["Low".to_string(), "Original (PS4)".into(), "High".into(), "Max".into(), "Custom".into()]));
+        assert_eq!((names("ps4"), names(CUSTOM)), (vec!["Low".to_string(), "Original (PS4)".into(), "Original (PS4 Pro)".into(), "High".into(), "Max".into()], vec!["Low".to_string(), "Original (PS4)".into(), "Original (PS4 Pro)".into(), "High".into(), "Max".into(), "Custom".into()]));
     }
 
     #[test]

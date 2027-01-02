@@ -41,6 +41,7 @@ windows = { version = "0.61", features = [
 ] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt", "code_asm"] }
 windows-sys = { version = "0.61", features = [
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Media",

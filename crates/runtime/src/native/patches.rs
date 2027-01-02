@@ -25,11 +25,13 @@ own! {
 /// How far the plants reach, of 1 (`foliage`, `native foliage PERCENT`).
 static REACH: AtomicU32 = AtomicU32::new(0x3F80_0000);
 /// How many of the sun's shadow maps the plants are drawn into, the nearest first: two on a PS4 (8 m), three in the Cinematic mode of a PS4 Pro (24 m; the game's own number for each mode,
-/// `r_virtualGeometryNumShadowCascades_BasePS4` and `_Cinematic`, handed on by 0x5bb40). As on a Pro where they reach farther than any preset has them, else as the PS4 has it.
+/// `r_virtualGeometryNumShadowCascades_BasePS4` and `_Cinematic`, handed on by 0x5bb40). The player's choice (`foliage_shadows`).
 static MAPS: AtomicU32 = AtomicU32::new(2);
 const NUMBER_OF_MAPS: u64 = 0x49C;
+pub fn set_shadows(as_on_a_pro: bool) {
+    MAPS.store(if as_on_a_pro { 3 } else { 2 }, Relaxed);
+}
 pub fn set_reach(percent: u32) {
-    MAPS.store(if percent > sotc_config::settings::FOLIAGE.0[3] { 3 } else { 2 }, Relaxed);
     // (As many plants as the square of it.)
     let most = if ROOM.load(Relaxed) > 2 { 400 } else { 200 };
     REACH.store((percent.clamp(10, most) as f32 / 100.0).to_bits(), Relaxed);

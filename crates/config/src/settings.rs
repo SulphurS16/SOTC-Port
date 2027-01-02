@@ -538,6 +538,8 @@ pub struct Settings {
     pub ray_traced_occlusion: bool,
     /// How far grass and small plants grow in view.
     pub foliage: Reach,
+    /// Plants cast shadows as far as on a PS4 Pro (24 m), not as on a PS4 (8 m).
+    pub foliage_shadows: bool,
     /// Hidden trophies' names and details shown before they are unlocked.
     pub hidden_trophies: bool,
     /// The logos at the start skipped (the title's `+skipSplash=1`).
@@ -607,6 +609,7 @@ impl Default for Settings {
             ray_traced_shadows: false,
             ray_traced_occlusion: false,
             foliage: Reach::Step(Quality::Ps4),
+            foliage_shadows: false,
             hidden_trophies: false,
             skip_logos: false,
             save_backups: crate::saves::KEEP,
@@ -713,6 +716,8 @@ ray_traced_shadows = off
 ray_traced_occlusion = off
 # low, ps4, high or ultra, or in percent of the game's own 230, 300 or 400
 foliage = ps4
+# How far away plants cast shadows, ps4 or pro
+foliage_shadows = ps4
 # The names of hidden trophies, hide or show
 hidden_trophies = hide
 # The logos at the start, show or skip
@@ -732,6 +737,11 @@ update_dir =
 /// The makers' upscalers have a setting and a quality of their own since, the render scale is there without them only, the view has degrees, and a language is called as its text files are.
 pub fn renew(f: &mut KvFile) {
     let of = |f: &KvFile, k: &str| f.get(k).map(|v| strip_comment(v).trim().to_ascii_lowercase()).unwrap_or_default();
+    // (Until 0.1.4 they came only with a Foliage Distance beyond the presets. High and Max have them since 0.1.5, and stay what they are for whoever has chosen one.)
+    let far = |v: &str| Reach::of(v, FOLIAGE).is_some_and(|r| r.percent(FOLIAGE) > 100);
+    if of(f, "foliage_shadows").is_empty() && far(&of(f, "foliage")) {
+        f.set("foliage_shadows", "pro");
+    }
     let by = of(f, "anti_aliasing");
     if by.is_empty() {
         return;
@@ -1008,6 +1018,11 @@ impl Settings {
                     Some(r) => s.foliage = r,
                     None => errs.push(bad("low, ps4, high or ultra, or 230, 300 or 400")),
                 },
+                "foliage_shadows" => match lv.as_str() {
+                    "ps4" => s.foliage_shadows = false,
+                    "pro" => s.foliage_shadows = true,
+                    _ => errs.push(bad("ps4 or pro")),
+                },
                 "texture_memory" => match lv.as_str() {
                     "auto" | "0" => s.texture_memory = 0,
                     v => match num(v).filter(|n| TEXTURE_MEMORY.contains(n)) {
@@ -1118,6 +1133,7 @@ impl Settings {
         f.set("shadows", self.shadows.key());
         f.set("shadow_maps", &self.shadow_maps.to_string());
         f.set("foliage", &self.foliage.key());
+        f.set("foliage_shadows", if self.foliage_shadows { "pro" } else { "ps4" });
         f.set("hidden_trophies", if self.hidden_trophies { "show" } else { "hide" });
         f.set("intro_logos", if self.skip_logos { "skip" } else { "show" });
         f.set("save_backups", &if self.save_backups == 0 { "none".to_string() } else { self.save_backups.to_string() });
@@ -1199,6 +1215,17 @@ mod tests {
         assert_eq!(of("anti_aliasing = game\nupscaling = performance\nfield_of_view = 50\n"), (Upscaling::Off, UpscalingQuality::Quality, 50, FOV_MIN, None));
         assert_eq!(of("upscaling = fsr\nupscaling_quality = balanced\nrender_scale = 70\nfield_of_view = 100\n"), (Upscaling::Fsr, UpscalingQuality::Balanced, 70, 100, None));
         // Written back it is a file of today's, with its other lines.
+        // (Plants' shadows came with a far Foliage Distance: High and Max are still High and Max, with them.)
+        for (foliage, far, step) in [("ps4", false, 1), ("low", false, 0), ("high", true, 3), ("ultra", true, 4), ("300", true, 9)] {
+            let rows = crate::presets::sets(crate::presets::NAMES.get(step).map_or("ps4", |n| n.0));
+            let old: String = rows.iter().filter(|r| r.0 != "foliage" && r.0 != "foliage_shadows").map(|(k, v)| format!("{k} = {v}\n")).collect();
+            let (s, errs) = Settings::parse(&format!("{old}foliage = {foliage}\n"));
+            assert!(errs.is_empty() && s.foliage_shadows == far, "{foliage}: {errs:?}");
+            let mut f = KvFile::parse("");
+            s.store(&mut f);
+            assert_eq!(crate::presets::at(|k| f.get(k).map(str::to_string)), (step < 5).then_some(step), "{foliage}");
+        }
+        assert!(!Settings::parse("foliage = ultra\nfoliage_shadows = ps4\n").0.foliage_shadows);
         let mut f = KvFile::parse("# mine\nanti_aliasing = fsr # soft\nupscaling = balanced\nvolume = 70\n");
         renew(&mut f);
         let once = f.text();
@@ -1301,6 +1328,7 @@ mod tests {
             ray_traced_shadows: true,
             ray_traced_occlusion: true,
             foliage: Reach::Step(Quality::High),
+            foliage_shadows: true,
             texture_memory: 2048,
             game_dir: Some(PathBuf::from(r"E:\Games\CUSA08809")),
             hidden_trophies: true,

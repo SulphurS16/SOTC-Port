@@ -270,6 +270,16 @@ fn opened(h: i32) -> Option<Arc<Open>> {
 
 /// How the title opens a file: 1 to read, 2 to write, 4 at its end, 8 made if it isn't there, 0x10 emptied.
 fn open(path: &str, how: u32) -> Result<i32, i32> {
+    // (`SOTC_TRACE_OPENS=TEXT`: every file the game asks for whose name holds it, and whether it is there.)
+    static SAID: OnceLock<Option<String>> = OnceLock::new();
+    let said = SAID.get_or_init(|| std::env::var("SOTC_TRACE_OPENS").ok()).as_ref().is_some_and(|t| path.contains(t.as_str()));
+    let r = open_it(path, how);
+    if said {
+        crate::info!("files: {path} {}", if r.is_ok() { "opened" } else { "isn't there" });
+    }
+    r
+}
+fn open_it(path: &str, how: u32) -> Result<i32, i32> {
     COUNTS[0].fetch_add(1, Relaxed);
     let theirs = if how & 2 == 0 { given(path) } else { None };
     let o = match theirs {

@@ -12,7 +12,7 @@ mod vk;
 pub use format::{Format, FormatClass};
 pub use vk::{
     compiled_here,
-    ANTI_LAG, BINARIES, BOUND, BUDGET, Buffer, CACHE_READ, Commands, DEVICE, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, LagStep, Latency, MappedRange, Mark, Memory, Module, Numbers, PIECE, Part, Parts, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, SPARING, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
+    ANTI_LAG, BINARIES, BOUND, BUDGET, Buffer, CACHE_READ, Commands, DEVICE, Extras, GENERATED_ENTRY, GLOBALS_BYTES, GeneratedSet, Gpu, Image, LagStep, Latency, MappedRange, Mark, Memory, Module, Numbers, PIECE, Part, Parts, Pass, Pipeline, Next, Point, Present, Presented, QUEUES, Query, Raw, SPARING, TIGHT, Semaphore, Sleep, Slots, Submission, Surface, Swapchain, Timing,
     View, Build, Tree, TreeBuild, TreeSize, Triangles,
 };
 
@@ -38,6 +38,8 @@ pub struct Caps {
     /// Bytes of video memory the processor can write directly.
     pub direct_memory: u64,
     pub video_memory: u64,
+    /// The number the system knows the card by (Windows: its LUID).
+    pub number: Option<[u8; 8]>,
     /// A card of its own, not part of the processor.
     pub discrete: bool,
     pub timestamps_ns: f64,

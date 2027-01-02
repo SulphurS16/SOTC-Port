@@ -29,6 +29,7 @@ mod sampler;
 mod tune;
 mod ehframe;
 mod envmon;
+mod wholecard;
 mod overlay;
 mod clibcheck;
 mod exception;
@@ -1830,6 +1831,8 @@ fn main() {
     let mut ticks = 0u64;
     // Hang report: once flips have started, a 10 s gap logs what every thread is in.
     let (mut last_flip, mut last_flip_at, mut hang_reported) = (0u64, Instant::now(), false);
+    // (And a picture that stands for a second and a half while one plays or is in a menu: where the threads that make it are at that moment, a few times in a session.)
+    let (mut stands, mut told) = (0u32, false);
     loop {
         std::thread::sleep(Duration::from_millis(250));
         ticks += 1;
@@ -1846,12 +1849,15 @@ fn main() {
             card_lost();
         }
         if flip != last_flip {
-            (last_flip, last_flip_at, hang_reported) = (flip, Instant::now(), false);
+            (last_flip, last_flip_at, hang_reported, told) = (flip, Instant::now(), false, false);
         } else if flip > 0 && !hang_reported && last_flip_at.elapsed() > Duration::from_secs(10) {
             hang_reported = true;
             warn!("no flip for 10 s (last flip {flip})");
             // (By a thread of its own: a driver that never comes back from a call would keep this one, `native::still_there`.)
             let _ = std::thread::Builder::new().name("report".into()).spawn(standstill);
+        } else if flip > 200 && !told && stands < 6 && last_flip_at.elapsed() > Duration::from_millis(1500) && !native::loads() && !focus::paused() {
+            (stands, told) = (stands + 1, true);
+            let _ = std::thread::Builder::new().name("report".into()).spawn(|| sampler::log_stacks("the picture stands", "frame builder|Game Render|GAME_MainThread|Shadow Game Update|RenderFlip|crew"));
         }
         if ticks % 8 == 0 && exception::break_stats_enabled() {
             exception::dump_break_stats();

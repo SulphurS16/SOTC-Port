@@ -64,6 +64,8 @@ Detail Distance	ระยะแสดงรายละเอียด
 LOD distance of objects. Higher reduces pop-in but costs FPS.	ระยะ LOD ของวัตถุ ยิ่งสูงวัตถุยิ่งโผล่กะทันหัน (pop-in) น้อยลง แต่ FPS จะลดลง
 Foliage Distance	ระยะแสดงพืชพรรณ
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	ระยะ LOD ของหญ้าและพืช ยิ่งสูงยิ่งโผล่กะทันหัน (pop-in) น้อยลง แต่ FPS จะลดลง
+Foliage Shadows	เงาของพืชพรรณ
+How far away plants cast shadows.	ระยะที่แสดงเงาของพืช
 Ray-Traced Shadows	เงาแบบ Ray-Traced
 More realistic shadows from the sun. Needs a fast graphics card.	เงาจากดวงอาทิตย์ที่สมจริงขึ้น ต้องใช้การ์ดจอแรง
 Ray-Traced AO	Ray-Traced AO
@@ -282,6 +284,7 @@ Fullscreen	เต็มจอ
 Centered	ตรงกลาง
 Full Width	เต็มความกว้าง
 Original (PS4)	ต้นฉบับ (PS4)
+Original (PS4 Pro)	ต้นฉบับ (PS4 Pro)
 {} (Original)	{} (ต้นฉบับ)
 {} % (Original)	{} % (ต้นฉบับ)
 {} %	{} %

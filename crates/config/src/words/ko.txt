@@ -64,6 +64,8 @@ Detail Distance	디테일 거리
 LOD distance of objects. Higher reduces pop-in but costs FPS.	물체의 LOD 거리입니다. 높일수록 팝인이 줄지만 FPS가 낮아집니다.
 Foliage Distance	초목 거리
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	풀과 식물의 LOD 거리입니다. 높일수록 팝인이 줄지만 FPS가 낮아집니다.
+Foliage Shadows	초목 그림자
+How far away plants cast shadows.	초목의 그림자를 표시할 거리를 설정합니다.
 Ray-Traced Shadows	Ray Tracing 그림자
 More realistic shadows from the sun. Needs a fast graphics card.	햇빛 그림자가 더 사실적으로 보입니다. 고성능 그래픽 카드가 필요합니다.
 Ray-Traced AO	Ray Tracing AO
@@ -282,6 +284,7 @@ Fullscreen	전체 화면
 Centered	중앙
 Full Width	전체 너비
 Original (PS4)	원본 (PS4)
+Original (PS4 Pro)	원본 (PS4 Pro)
 {} (Original)	{} (원본)
 {} % (Original)	{}% (원본)
 {} %	{}%

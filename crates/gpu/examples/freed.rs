@@ -20,7 +20,7 @@ fn main() {
     turn(30);
     println!("at first {} MiB", count());
     for (mib, sparing) in [(1u64, true), (4, true), (12, true), (40, false), (128, false), (4, true)] {
-        gpu::SPARING.store(sparing, std::sync::atomic::Ordering::Relaxed);
+        gpu::SPARING.store(sparing as u8, std::sync::atomic::Ordering::Relaxed);
         let n = 768 / mib;
         let t = Instant::now();
         let l: Vec<_> = (0..n).map(|_| g.buffer(mib << 20).unwrap()).collect();

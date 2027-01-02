@@ -864,6 +864,7 @@ fn live(_: &Menu, id: &str, setting: &str) {
             use sotc_config::settings::{FOLIAGE, Quality, Reach};
             crate::native::patches::set_reach(crate::native::patches::percent(Reach::of(setting, FOLIAGE).unwrap_or(Reach::Step(Quality::Ps4))))
         }
+        "foliage_shadows" => crate::native::patches::set_shadows(setting == "pro"),
         "texture_memory" => crate::native::pool::CHOSEN.store(setting.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         "ray_traced_shadows" => crate::native::rays::SHADOWS.store(setting == "on", std::sync::atomic::Ordering::Relaxed),
         "ray_traced_occlusion" => crate::native::rays::OCCLUSION.store(setting == "on", std::sync::atomic::Ordering::Relaxed),

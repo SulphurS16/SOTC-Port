@@ -380,7 +380,7 @@ pub fn control(line: &str) {
             let (used, reserved) = core().g.memory_used();
             crate::info!("native: {n} files' textures: {} MiB of their own, {} MiB of loaded parts, whole they would take {} MiB; all video memory: {} MiB used, {} MiB taken", own >> 20, parts >> 20, whole >> 20, used >> 20, reserved >> 20);
             let m = core().g.video_memory_of().map(|b| b >> 20);
-            crate::info!("native: of the card's own: {} MiB taken for what stays ({} used), {} for loaded parts ({} used); the system grants {:?} MiB, counts {:?}", m[0], m[1], m[2], m[3], core().g.video_memory().map(|x| x[0] >> 20), core().g.video_memory().map(|x| x[1] >> 20));
+            crate::info!("native: of the card's own: {} MiB taken for what stays ({} used), {} for loaded parts ({} used), in {:?} blocks (now, at most); the system grants {:?} MiB, counts {:?}", m[0], m[1], m[2], m[3], core().g.blocks(), core().g.video_memory().map(|x| x[0] >> 20), core().g.video_memory().map(|x| x[1] >> 20));
             crate::info!("native: beside our own things the driver has {:?} MiB of the card", core().g.beside().map(|b| b >> 20));
             crate::info!("native: the processor's memory, MiB handed out and taken: {}", crate::falloc::holds());
             let m = core().g.pc_memory_of();
@@ -473,8 +473,13 @@ pub fn control(line: &str) {
             n => super::lods::TELL.store(n != Some("0"), Relaxed),
         },
         // patches 1|0: which patches of grass each frame uses, when that changes (`patches`).
-        // foliage PERCENT: how far grass and small plants reach, of the game's own.
-        Some("foliage") => super::patches::set_reach(w.next().and_then(|p| p.parse().ok()).unwrap_or(100)),
+        // stand MS: the next picture comes so much later (`showing::STAND`).
+        Some("stand") => super::showing::STAND.store(w.next().and_then(|v| v.parse().ok()).unwrap_or(2000), Relaxed),
+        // foliage PERCENT: how far grass and small plants reach, of the game's own; foliage shadows pro|ps4: how far they cast shadows.
+        Some("foliage") => match w.next() {
+            Some("shadows") => super::patches::set_shadows(w.next() == Some("pro")),
+            p => super::patches::set_reach(p.and_then(|p| p.parse().ok()).unwrap_or(100)),
+        },
         Some("patches") => match w.next() {
             Some("again") => super::patches::AGAIN.store(true, Relaxed),
             Some("where") => super::patches::WHERE.store(true, Relaxed),

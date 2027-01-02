@@ -10,15 +10,22 @@ const SMALL: u64 = 32 << 20;
 /// The same on cards with little memory (`SPARING`), and from how many bytes on a piece lies alone. In blocks of 128 MiB the loaded parts of textures left 570 to 740 MiB of 1,024 empty between
 /// them as they went one by one, what stays another 250. After a tour of seven places it is 73 instead of 591 MiB, and 34 instead of 258 (2026-12-25, eleven ways tried on a record of what
 /// a run takes and gives back, `tools/run/places_sim.py`).
-fn spared(class: Class) -> (u64, u64) {
+///
+/// Until 2027-01-02 only cards of 8 GB and less had them, for the sake of speed; but it is what lies behind the game's buffers page by page (`spread`) that costs it, a fifth of the card's time for a frame at 1440p, and small
+/// blocks cost nothing (`local/run/cost1.py`, the best of each part). On a card of 16 GB with rays and everything on Max they take 1.5 GB less. Larger cards have the loaded parts in somewhat larger ones, fewer to ask for.
+fn spared(class: Class, much: bool) -> (u64, u64) {
     match class {
+        Class::Passing if much => (16 << 20, 2 << 20),
         Class::Passing => (4 << 20, 1 << 20),
         Class::Images => (16 << 20, 2 << 20),
         Class::Linear | Class::Behind => (32 << 20, 8 << 20),
     }
 }
-/// The card has little memory: small pieces lie in small blocks, large ones alone, so that what goes leaves no holes. (More calls into the driver, which larger cards needn't pay.)
-pub static SPARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Small pieces lie in small blocks, large ones alone, so that what goes leaves no holes: 1 on a card with little memory, 2 on one with more, 0 not at all. (More calls into the driver, which the largest cards needn't
+/// pay.)
+pub static SPARING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// A driver takes 4,096 pieces of memory and no more, as most say: beyond so many blocks they are large again.
+const MOST_BLOCKS: usize = 3000;
 /// How long a block with nothing in it rests before the system gets it back: in the PC's memory, in the card's, in the part of the card's the processor writes directly. A call into the
 /// driver for one takes milliseconds, and whoever needs memory waited meanwhile. (Until 2026-12-24 empty blocks went back at once: 14 ms at times while riding, 2 to 5 mostly. The way is
 /// that of another port.)
@@ -29,6 +36,8 @@ const REST: [std::time::Duration; 3] = [std::time::Duration::from_secs(20), std:
 const READY: (usize, usize, u64) = (2, 4, 24 << 20);
 /// For tests: the system said to leave so many bytes of the card and no more, as to a smaller one; 0: what it says.
 pub static BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whoever knows more than the system tells one program (what others hold of the card, how much is free of the PC's memory where the card has none of its own) says that there is little left: nothing empty rests then.
+pub static TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -183,6 +192,12 @@ impl Allocator {
     pub fn used(&self) -> (u64, u64) {
         let reserved = self.blocks.lock().iter().flatten().map(|b| b.size).sum();
         (self.used.load(std::sync::atomic::Ordering::Relaxed), reserved)
+    }
+
+    /// How many blocks there are, and the most there were.
+    pub fn blocks(&self) -> [usize; 2] {
+        let l = self.blocks.lock();
+        [l.iter().flatten().count(), l.len()]
     }
 
     /// Who has the card's memory: file and line of the port, pieces, bytes, the most first. (`card` false: the PC's memory for the card.)
@@ -343,10 +358,10 @@ impl Allocator {
     fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, class: Class, spill: bool, passes: bool) -> Result<Option<Memory>, String> {
         let align = req.alignment.max(1);
         let size = req.size.next_multiple_of(align.min(4096));
-        let sparing = self.on_card(ty) && SPARING.load(std::sync::atomic::Ordering::Relaxed);
-        let (block, alone) = if !self.on_card(ty) { (SMALL, SMALL / 4 + 1) } else if sparing { spared(class) } else { (BLOCK, BLOCK / 4 + 1) };
-        let big = size >= alone || class == Class::Behind;
         let mut blocks = self.blocks.lock();
+        let sparing = if self.on_card(ty) && blocks.len() < MOST_BLOCKS { SPARING.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        let (block, alone) = if !self.on_card(ty) { (SMALL, SMALL / 4 + 1) } else if sparing > 0 { spared(class, sparing > 1) } else { (BLOCK, BLOCK / 4 + 1) };
+        let big = size >= alone || class == Class::Behind;
         if big {
             // One of about that size that rests, or one of those that stay: the smallest.
             let fits = |x: &Block| x.whole && x.empty.is_some() && x.ty == ty && x.class == class && x.size >= size && if x.stays { passes } else { x.size - size <= size / 4 };
@@ -365,7 +380,7 @@ impl Allocator {
                 if x.ty != ty || x.class != class || x.whole {
                     continue;
                 }
-                let free = if class == Class::Passing || sparing { x.holes.iter().map(|h| h.1).sum() } else { 0 };
+                let free = if class == Class::Passing || sparing > 0 { x.holes.iter().map(|h| h.1).sum() } else { 0 };
                 for (h, &(o, n)) in x.holes.iter().enumerate() {
                     let at = o.next_multiple_of(align);
                     if at + size <= o + n && best.is_none_or(|y| (free, n) < y.0) {
@@ -449,7 +464,7 @@ impl Allocator {
     /// Gives one block back that has rested long enough (called again and again by the cleaner's thread, which nobody waits for). One of each kind always stays; where the card is nearly full
     /// none of its own rests at all.
     pub fn tidy(&self, dev: &ash::Device) {
-        let tight = self.card_budget().is_some_and(|(budget, used)| used > budget / 100 * 70);
+        let tight = TIGHT.load(std::sync::atomic::Ordering::Relaxed) || self.card_budget().is_some_and(|(budget, used)| used > budget / 100 * 70);
         let gone = {
             let mut blocks = self.blocks.lock();
             let long = |x: &Block| {

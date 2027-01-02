@@ -64,6 +64,8 @@ Detail Distance	Yksityiskohtien etäisyys
 LOD distance of objects. Higher reduces pop-in but costs FPS.	Kohteiden LOD-etäisyys. Suurempi arvo vähentää pop-in-ilmiötä, mutta laskee FPS-lukemaa.
 Foliage Distance	Kasvillisuuden etäisyys
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Ruohon ja kasvien LOD-etäisyys. Suurempi arvo vähentää pop-in-ilmiötä, mutta laskee FPS-lukemaa.
+Foliage Shadows	Kasvillisuuden varjot
+How far away plants cast shadows.	Kuinka kauas kasvien varjot piirretään.
 Ray-Traced Shadows	Ray Tracing -varjot
 More realistic shadows from the sun. Needs a fast graphics card.	Realistisemmat auringon varjot. Vaatii nopean näytönohjaimen.
 Ray-Traced AO	Ray Tracing -AO
@@ -282,6 +284,7 @@ Fullscreen	Koko näyttö
 Centered	Keskellä
 Full Width	Koko leveys
 Original (PS4)	Alkuperäinen (PS4)
+Original (PS4 Pro)	Alkuperäinen (PS4 Pro)
 {} (Original)	{} (PS4)
 {} % (Original)	{} % (PS4)
 {} %	{} %

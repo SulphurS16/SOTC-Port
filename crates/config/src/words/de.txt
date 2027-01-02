@@ -64,6 +64,8 @@ Detail Distance	Detaildistanz
 LOD distance of objects. Higher reduces pop-in but costs FPS.	LOD-Distanz von Objekten. Höhere Werte mindern Pop-in, kosten aber FPS.
 Foliage Distance	Vegetationsdistanz
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	LOD-Distanz von Gras und Pflanzen. Höhere Werte mindern Pop-in, kosten aber FPS.
+Foliage Shadows	Vegetationsschatten
+How far away plants cast shadows.	Bis zu welcher Entfernung Pflanzen Schatten werfen.
 Ray-Traced Shadows	Ray-Tracing-Schatten
 More realistic shadows from the sun. Needs a fast graphics card.	Realistischere Sonnenschatten. Braucht eine schnelle Grafikkarte.
 Ray-Traced AO	Ray-Tracing-AO
@@ -282,6 +284,7 @@ Fullscreen	Vollbild
 Centered	Zentriert
 Full Width	Volle Breite
 Original (PS4)	Original (PS4)
+Original (PS4 Pro)	Original (PS4 Pro)
 {} (Original)	{} (Original)
 {} % (Original)	{} % (Original)
 {} %	{} %

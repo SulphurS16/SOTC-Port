@@ -64,6 +64,8 @@ Detail Distance	细节距离
 LOD distance of objects. Higher reduces pop-in but costs FPS.	物体的 LOD 距离。数值越高，物体突然出现 (pop-in) 越少，但 FPS 会降低。
 Foliage Distance	植被距离
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	草和植物的 LOD 距离。数值越高，突然出现 (pop-in) 越少，但 FPS 会降低。
+Foliage Shadows	植被阴影
+How far away plants cast shadows.	调整植物阴影的显示距离。
 Ray-Traced Shadows	Ray Tracing 阴影
 More realistic shadows from the sun. Needs a fast graphics card.	让阳光投下的阴影更真实。需要高性能显卡。
 Ray-Traced AO	Ray Tracing AO
@@ -282,6 +284,7 @@ Fullscreen	全屏
 Centered	居中
 Full Width	全宽
 Original (PS4)	原版（PS4）
+Original (PS4 Pro)	原版（PS4 Pro）
 {} (Original)	{}（原版）
 {} % (Original)	{}%（原版）
 {} %	{}%

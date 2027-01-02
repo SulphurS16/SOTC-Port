@@ -36,7 +36,8 @@ pub fn probe() -> Hardware {
         h.gpu_vendor = c.vendor;
         h.discrete = c.discrete;
         h.vram_mib = c.vram;
-        h.step_ms = c.step_ms;
+        h.step_ms = c.took.map(|t| t[0]);
+        h.sums_ms = c.took.map(|t| t[1]);
     }
     h
 }
@@ -77,12 +78,12 @@ fn gpu(speed: bool) -> Option<Card> {
                 let has = instance.enumerate_device_extension_properties(pd).unwrap_or_default();
                 let has = |n: &std::ffi::CStr| has.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
                 let (reflex, anti_lag, rays) = (has(ash::nv::low_latency2::NAME), has(gnm::gpu::ANTI_LAG), has(ash::khr::ray_query::NAME) && has(ash::khr::acceleration_structure::NAME));
-                best = Some((Card { name, vendor: props.vendor_id, discrete, vram, reflex, anti_lag, rays, step_ms: None }, pd));
+                best = Some((Card { name, vendor: props.vendor_id, discrete, vram, reflex, anti_lag, rays, took: None }, pd));
             }
         }
         if let Some((c, pd)) = best.as_mut().filter(|_| speed) {
             match measure(&instance, *pd) {
-                Ok(ms) => c.step_ms = Some(ms),
+                Ok(took) => c.took = Some(took),
                 Err(e) => eprintln!("the card's speed isn't known: {e}"),
             }
         }
@@ -101,15 +102,17 @@ struct Card {
     anti_lag: bool,
     /// Programs can ask what a ray meets.
     rays: bool,
-    step_ms: Option<f32>,
+    /// Milliseconds for a step of work, and for one of sums alone.
+    took: Option<[f32; 2]>,
 }
 
-/// How long the card takes for a step of work of the kind the game's frames are made of (`programs/measure.comp`), in milliseconds: the shortest of many, in small pieces, so that
-/// other programs on the card and its waking up don't count. Takes about a third of a second.
+/// How long the card takes for a step of work of the kind the game's frames are made of (`programs/measure.comp`), and for one of sums alone, in milliseconds: the shortest of many, in small
+/// pieces, so that other programs on the card and its waking up don't count. Takes about a third of a second. (The first is over as fast as the card's caches give out textures, which slow cards are
+/// good at for what they can calculate: see `sotc_config::auto::slower`.)
 ///
 /// # Safety
 /// `pd` is one of the instance's.
-unsafe fn measure(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Result<f32, String> {
+unsafe fn measure(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Result<[f32; 2], String> {
     let e = |what: &'static str| move |r: vk::Result| format!("{what}: {r}");
     unsafe {
         let props = instance.get_physical_device_properties(pd);
@@ -132,7 +135,7 @@ unsafe fn measure(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Result<f3
 
 /// # Safety
 /// As `measure`.
-unsafe fn steps(instance: &ash::Instance, dev: &ash::Device, pd: vk::PhysicalDevice, family: u32, ns: f32) -> Result<f32, String> {
+unsafe fn steps(instance: &ash::Instance, dev: &ash::Device, pd: vk::PhysicalDevice, family: u32, ns: f32) -> Result<[f32; 2], String> {
     let e = |what: &'static str| move |r: vk::Result| format!("{what}: {r}");
     unsafe {
         let memory = instance.get_physical_device_memory_properties(pd);
@@ -178,20 +181,21 @@ unsafe fn steps(instance: &ash::Instance, dev: &ash::Device, pd: vk::PhysicalDev
         let infos = [grain_view, picture_view, grain_view].map(|v| [vk::DescriptorImageInfo { sampler, image_view: v, image_layout: vk::ImageLayout::GENERAL }]);
         let writes: Vec<_> = infos.iter().enumerate().map(|(i, x)| vk::WriteDescriptorSet::default().dst_set(set[0]).dst_binding(i as u32).descriptor_type(kinds[i]).image_info(x)).collect();
         dev.update_descriptor_sets(&writes, &[]);
+        // (So many steps of the one kind, then of the other.)
         const N: u32 = 4;
-        let questions = dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(N + 1), None).map_err(e("questions"))?;
+        let questions = dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * N + 1), None).map_err(e("questions"))?;
         let commands = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(e("commands"))?;
         let c = dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(commands).command_buffer_count(1)).map_err(e("commands"))?;
         let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None).map_err(e("fence"))?;
         let queue = dev.get_device_queue(family, 0);
         let all = |from, to| vk::MemoryBarrier::default().src_access_mask(from).dst_access_mask(to);
-        let (begun, mut best) = (std::time::Instant::now(), f32::MAX);
+        let (begun, mut best) = (std::time::Instant::now(), [f32::MAX; 2]);
         for turn in 0u32.. {
             if turn >= 4 && begun.elapsed().as_millis() > 330 {
                 break;
             }
             dev.begin_command_buffer(c[0], &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("commands"))?;
-            dev.cmd_reset_query_pool(c[0], questions, 0, N + 1);
+            dev.cmd_reset_query_pool(c[0], questions, 0, 2 * N + 1);
             dev.cmd_bind_pipeline(c[0], vk::PipelineBindPoint::COMPUTE, pipeline);
             dev.cmd_bind_descriptor_sets(c[0], vk::PipelineBindPoint::COMPUTE, layout, 0, &set, &[]);
             let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
@@ -204,9 +208,9 @@ unsafe fn steps(instance: &ash::Instance, dev: &ash::Device, pd: vk::PhysicalDev
                 dev.cmd_dispatch(c[0], 128, 128, 1);
                 dev.cmd_pipeline_barrier(c[0], compute, compute, Default::default(), &[written], &[], &[]);
             }
-            dev.cmd_push_constants(c[0], layout, vk::ShaderStageFlags::COMPUTE, 0, &1u32.to_le_bytes());
             dev.cmd_write_timestamp(c[0], vk::PipelineStageFlags::BOTTOM_OF_PIPE, questions, 0);
-            for i in 0..N {
+            for i in 0..2 * N {
+                dev.cmd_push_constants(c[0], layout, vk::ShaderStageFlags::COMPUTE, 0, &(1 + i / N).to_le_bytes());
                 dev.cmd_dispatch(c[0], 240, 135, 1);
                 dev.cmd_pipeline_barrier(c[0], compute, compute, Default::default(), &[written], &[], &[]);
                 dev.cmd_write_timestamp(c[0], vk::PipelineStageFlags::BOTTOM_OF_PIPE, questions, i + 1);
@@ -215,12 +219,12 @@ unsafe fn steps(instance: &ash::Instance, dev: &ash::Device, pd: vk::PhysicalDev
             dev.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&c)], fence).map_err(e("work"))?;
             dev.wait_for_fences(&[fence], true, 5_000_000_000).map_err(e("work"))?;
             dev.reset_fences(&[fence]).map_err(e("fence"))?;
-            let mut at = [0u64; N as usize + 1];
+            let mut at = [0u64; 2 * N as usize + 1];
             dev.get_query_pool_results(questions, 0, &mut at, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).map_err(e("questions"))?;
-            for w in at.windows(2) {
-                let ms = w[1].wrapping_sub(w[0]) as f32 * ns / 1e6;
+            for (i, w) in at.windows(2).enumerate() {
+                let (ms, b) = (w[1].wrapping_sub(w[0]) as f32 * ns / 1e6, &mut best[i / N as usize]);
                 if ms > 0.0 {
-                    best = best.min(ms);
+                    *b = b.min(ms);
                 }
             }
         }
@@ -229,6 +233,6 @@ unsafe fn steps(instance: &ash::Instance, dev: &ash::Device, pd: vk::PhysicalDev
             dev.destroy_image_view(v, None);
         }
         dev.destroy_pipeline(pipeline, None);
-        if best == f32::MAX { Err("the card's clock stands still".into()) } else { Ok(best) }
+        if best.contains(&f32::MAX) { Err("the card's clock stands still".into()) } else { Ok(best) }
     }
 }

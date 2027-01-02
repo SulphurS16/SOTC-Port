@@ -181,12 +181,52 @@ fn set_hud_scale(w: u32, h: u32) {
     HUD_SCALE[1].store((1.0 / k).max(1.0).to_bits(), Ordering::Relaxed);
 }
 
+/// `SOTC_PRO=1`, a test: the game is told that it runs on a PS4 Pro, to hold its pictures against the port's (issue 4). It makes its three sets of targets then and looks for shaders made for that console.
+pub fn pro() -> bool {
+    static PRO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("SOTC_PRO").is_ok_and(|v| v == "1"));
+    *PRO
+}
+/// What it then draws instead of 1920x1080: 2560x1440, for a screen of 3840x2160, and no less than 1600x900 where it draws smaller by itself. (`mov r13d`, `mov r15d`, `mov r12d`, `mov r15d`; the last two words of four
+/// with the sizes at 0xF9F300.)
+const PRO_SIZE_IMMS: [(u64, [u8; 2], u32, bool); 4] = [
+    (0x95d5b, [0x41, 0xbd], 0xa00, true),
+    (0x95d76, [0x41, 0xbf], 0x5a0, false),
+    (0x95bfc, [0x41, 0xbc], 0xf00, true),
+    (0x95bf1, [0x41, 0xbf], 0x870, false),
+];
+/// The same for that test: the scene and the picture as large as the settings say, never smaller.
+fn patch_render_size_pro(p: &mut Patcher, (w, h): (u32, u32), (ow, oh): (u32, u32)) {
+    const LEAST: usize = 0xf9f300;
+    let ok = PRO_SIZE_IMMS.iter().all(|&(off, op, imm, _)| {
+        let i = off as usize;
+        p.image.get(i..i + 2).is_some_and(|b| b == op) && p.image.get(i + 2..i + 6).is_some_and(|b| b == imm.to_le_bytes())
+    });
+    if !ok {
+        return crate::warn!("render size: the title's set-up on a PS4 Pro is not as expected");
+    }
+    for (k, &(off, _, _, width)) in PRO_SIZE_IMMS.iter().enumerate() {
+        let i = off as usize + 2;
+        let (vw, vh) = if k < 2 { (w, h) } else { (ow, oh) };
+        p.image[i..i + 4].copy_from_slice(&(if width { vw } else { vh }).to_le_bytes());
+    }
+    p.image[LEAST..LEAST + 4].copy_from_slice(&w.to_le_bytes());
+    p.image[LEAST + 4..LEAST + 8].copy_from_slice(&h.to_le_bytes());
+    for &(off, _, _, width) in &SIZE_IMMS[2..6] {
+        let i = off as usize + 1;
+        p.image[i..i + 4].copy_from_slice(&(if width { ow } else { oh }).to_le_bytes());
+    }
+    crate::info!("render size: as on a PS4 Pro at {w}x{h}, shown at {ow}x{oh}");
+}
+
 /// The game draws and shows pictures of the player's sizes (`window::sizes`) instead of 1920x1080: the display target and its two views take the picture's, the render target the
 /// scene's, and the title's last step scales between them. So it starts; `native::targets` changes them while it runs. (Until 2026-12-24 sizes above 1920x1080 went by the title's
 /// PS4 Pro path, which keeps three sets of targets over one memory and leaves less of it for textures. Its settings are the same on both.)
 fn patch_render_size(p: &mut Patcher) {
     let crate::window::Sizes { render: (w, h), output: (ow, oh), .. } = crate::window::sizes();
     set_hud_scale(ow, oh);
+    if pro() {
+        return patch_render_size_pro(p, (w, h), (ow, oh));
+    }
     if (w, h) == (1920, 1080) && (ow, oh) == (1920, 1080) {
         return;
     }

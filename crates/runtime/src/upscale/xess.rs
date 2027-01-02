@@ -72,35 +72,64 @@ fn list(p: *const *const c_char, n: u32) -> Vec<CString> {
     (0..n as usize).filter_map(|i| unsafe { p.add(i).as_ref() }.filter(|s| !s.is_null()).map(|&s| unsafe { std::ffi::CStr::from_ptr(s) }.to_owned())).collect()
 }
 
+/// So long the library may take to say what it wants. It is a matter of milliseconds as a rule; on a player's Arc this part of the start took eleven seconds.
+const ANSWERS: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What the library says, asked on a thread of its own: one that doesn't come back is left to itself, and there is no XeSS in this session nor at the next start, until it is chosen again. (After the owner's
+/// another port, 72192597: on a PC with a Tesla V100 beside Intel's built-in graphics the library never answered, and the game stood still at its start until somebody took the file away.)
+fn answer<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    super::trials().begin(super::XESS, what);
+    let begun = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("xess asks".into()).spawn(move || drop(tx.send(f()))).ok()?;
+    // (`SOTC_XESS_HANGS=1`, tests: as if it never answered.)
+    let hangs = std::env::var("SOTC_XESS_HANGS").is_ok_and(|v| v == "1");
+    let r = rx.recv_timeout(if hangs { std::time::Duration::from_secs(1) } else { ANSWERS }).ok().filter(|_| !hangs);
+    match &r {
+        // (The note stays, and the next start reads it.)
+        None => super::leave_out(super::Method::Xess, &format!("its library gave no answer for {:.0} seconds, asked for {what}", begun.elapsed().as_secs_f32())),
+        Some(_) => super::trials().over(super::XESS),
+    }
+    if begun.elapsed().as_millis() > 250 {
+        crate::info!("upscaler: Intel's library took {} ms to say {what}", begun.elapsed().as_millis());
+    }
+    r
+}
+
 /// The instance extensions XeSS asks for (before the instance is made;
 /// empty without its library).
 pub fn instance_extensions() -> Vec<CString> {
     let Ok(a) = asked() else { return Vec::new() };
-    let (mut n, mut p, mut ver) = (0u32, std::ptr::null(), 0u32);
-    if unsafe { (a.instance_extensions)(&mut n, &mut p, &mut ver) } != 0 {
-        return Vec::new();
-    }
-    list(p, n)
+    answer("what it wants of Vulkan", move || {
+        let (mut n, mut p, mut ver) = (0u32, std::ptr::null(), 0u32);
+        // SAFETY: the library's own question, with room for its answers.
+        if unsafe { (a.instance_extensions)(&mut n, &mut p, &mut ver) } != 0 { Vec::new() } else { list(p, n) }
+    })
+    .unwrap_or_default()
 }
 
 /// The device extensions XeSS asks for on this physical device.
 pub fn device_extensions(instance: vk::Instance, pdev: vk::PhysicalDevice) -> Vec<CString> {
     let Ok(a) = asked() else { return Vec::new() };
-    let (mut n, mut p) = (0u32, std::ptr::null());
-    if unsafe { (a.device_extensions)(instance, pdev, &mut n, &mut p) } != 0 {
-        return Vec::new();
-    }
-    list(p, n)
+    answer("what it wants of the card", move || {
+        let (mut n, mut p) = (0u32, std::ptr::null());
+        // SAFETY: as above.
+        if unsafe { (a.device_extensions)(instance, pdev, &mut n, &mut p) } != 0 { Vec::new() } else { list(p, n) }
+    })
+    .unwrap_or_default()
 }
 
 /// The device features XeSS asks for, as the structure types of the chain
 /// it builds (logged; the port enables what it can of them itself).
 pub fn device_features(instance: vk::Instance, pdev: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const c_void)> {
     let Ok(a) = asked() else { return Vec::new() };
-    let mut chain: *mut c_void = std::ptr::null_mut();
-    if unsafe { (a.device_features)(instance, pdev, &mut chain) } != 0 {
-        return Vec::new();
-    }
+    // (The address alone goes from one thread to the other: what lies there is the library's for the session.)
+    let chain = answer("which of the card's features it wants", move || {
+        let mut chain: *mut c_void = std::ptr::null_mut();
+        // SAFETY: as above.
+        if unsafe { (a.device_features)(instance, pdev, &mut chain) } != 0 { 0 } else { chain as usize }
+    })
+    .unwrap_or(0);
     let mut out = Vec::new();
     let mut p = chain as *const vk::BaseOutStructure;
     while let Some(s) = unsafe { p.as_ref() } {

@@ -15,6 +15,8 @@ pub struct Hardware {
     pub vram_mib: u64,
     /// A step of work of the kind the game's frames are made of, milliseconds.
     pub step_ms: Option<f32>,
+    /// A step of sums alone.
+    pub sums_ms: Option<f32>,
     /// Logical processors.
     pub threads: usize,
     pub ram_mib: u64,
@@ -22,8 +24,12 @@ pub struct Hardware {
     pub display: Option<(u32, u32, u32)>,
 }
 
-/// That step on the card the frames below were measured with.
+/// Those steps on the card the frames below were measured with.
 const STEP: f32 = 0.17;
+const SUMS: f32 = 0.10;
+/// A card in the processor shares its power and the PC's memory with everything else, and the short measurement sees it at its fastest. (The Arc of a Core Ultra 9 185H has a seventeenth of that card's arithmetic and
+/// took fifty times as long for the game on battery, a player's log of 2026-12-31.)
+const SHARED: f32 = 1.5;
 /// A frame at the plain before the Shrine, the heaviest place known, on that card with detail and shadows as on the PS4 (2026-12-24, the shortest of many): millions of points
 /// and milliseconds.
 const FRAMES: [(f32, f32); 4] = [(0.92, 2.6), (2.07, 3.9), (3.69, 4.8), (8.29, 7.3)];
@@ -48,10 +54,14 @@ fn upscaled_ms(points: f32, slower: f32) -> f32 {
 }
 
 /// How many times as slow as that card. (Not measured: by its memory and kind.)
+///
+/// Whichever of the two steps says more. The first is over as soon as the card's caches have given out its textures, and there a slow card is nearly as good as a fast one: until 2027-01-02 it counted alone, and
+/// that Arc, six to nine times as slow by it, was given the whole of 1920x1200 without an upscaler and 14 frames a second (issue 12).
 fn slower(h: &Hardware) -> f32 {
+    let shared = if h.discrete { 1.0 } else { SHARED };
     match h.step_ms {
-        Some(ms) if ms > 0.0 => (ms / STEP).max(0.3),
-        _ if !h.discrete => 20.0,
+        Some(ms) if ms > 0.0 => (ms / STEP).max(h.sums_ms.unwrap_or(0.0) / SUMS).max(0.3) * shared,
+        _ if !h.discrete => 30.0,
         _ if h.vram_mib < 3500 => 10.0,
         _ if h.vram_mib < 7500 => 6.0,
         _ => 3.0,
@@ -84,9 +94,9 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
         let points = (w * hh) as f32 / 1e6;
         frame_ms(points * s * s, slow) + if s < 1.0 { upscaled_ms(points, slow) } else { 0.0 }
     };
-    // (Too slow for that at any size: 1080 lines brought up from half of them while that stays above 40 a second, a smaller picture for slower ones still.)
-    let small = if dh <= 1080 { screens[0] } else { screens[1] };
-    let mut picked = (if ms(small, 0.5) <= 25.0 { small } else { screens[2] }, UpscalingQuality::Performance);
+    // (Too slow for that at any size: 1080 lines brought up from half of them while that stays at the console's 30 a second, a smaller picture for slower ones still.)
+    let small = if dh <= 1200 { screens[0] } else { screens[1] };
+    let mut picked = (if ms(small, 0.5) <= 34.0 { small } else { screens[2] }, UpscalingQuality::Performance);
     'all: for &screen in screens[..2].iter().filter(|s| s.1 <= dh) {
         for u in scales {
             if ms(screen, u.scale()) <= GOAL {
@@ -122,7 +132,7 @@ pub fn choose(h: &Hardware) -> (Vec<(&'static str, String)>, String) {
         h.gpu_name,
         if h.discrete { "discrete" } else { "integrated" },
         h.vram_mib,
-        h.step_ms.map_or("its speed not measured".to_string(), |s| format!("a step of work in {s:.2} ms")),
+        h.step_ms.map_or("its speed not measured".to_string(), |s| format!("a step of work in {s:.2} ms, of sums in {:.2}, {slow:.1} times an RTX 4090's", h.sums_ms.unwrap_or(0.0))),
         h.threads,
         h.ram_mib,
         ms(screen, scale.scale())
@@ -135,7 +145,7 @@ mod tests {
     use super::*;
 
     fn hw(slow: f32, vendor: u32, name: &str, display: (u32, u32)) -> Hardware {
-        Hardware { gpu_name: name.into(), gpu_vendor: vendor, discrete: slow < 30.0, dlss: name.contains("RTX 20"), vram_mib: 8192, step_ms: Some(STEP * slow), threads: 12, ram_mib: 16384, display: Some((display.0, display.1, 60)) }
+        Hardware { gpu_name: name.into(), gpu_vendor: vendor, discrete: slow < 30.0, dlss: name.contains("RTX 20"), vram_mib: 8192, step_ms: Some(STEP * slow), sums_ms: None, threads: 12, ram_mib: 16384, display: Some((display.0, display.1, 60)) }
     }
     fn of(v: &[(&'static str, String)], k: &str) -> String {
         v.iter().find(|x| x.0 == k).map_or(String::new(), |x| x.1.clone())
@@ -163,6 +173,18 @@ mod tests {
         assert_eq!(on(37.0, 0x8086, "Iris Xe", (1920, 1080)), ["display", "performance", "low", "xess"]);
         assert_eq!(on(70.0, 0x8086, "UHD 770", (1920, 1080)), ["1280x720", "performance", "low", "xess"]);
         assert!(choose(&hw(37.0, 0x8086, "Iris Xe", (1920, 1080))).1.contains("integrated"));
+    }
+
+    /// The step of textures flatters slow cards: the sums count as well. (That Arc, by its arithmetic; its first step is what its settings came from. And a fast card in a processor.)
+    #[test]
+    fn sums_count_too() {
+        let on = |step: f32, sums: f32, discrete: bool, display: (u32, u32)| {
+            let (v, _) = choose(&Hardware { discrete, step_ms: Some(STEP * step), sums_ms: Some(SUMS * sums), ..hw(1.0, 0x8086, "Arc", display) });
+            [of(&v, "render_resolution"), of(&v, "upscaling_quality"), of(&v, "detail"), of(&v, "upscaling")]
+        };
+        assert_eq!(on(8.0, 17.2, false, (1920, 1200)), ["display", "performance", "low", "xess"]);
+        assert_eq!(on(2.5, 4.5, false, (2560, 1600)), ["display", "quality", "ps4", "xess"]);
+        assert_eq!(on(1.0, 1.0, true, (2560, 1440)), ["display", "", "ultra", ""]);
     }
 
     /// A fast card with little memory on a large screen: a picture its memory holds, shown as large as the screen.

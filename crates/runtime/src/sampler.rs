@@ -200,7 +200,7 @@ pub fn log_stacks(what: &str, prefix: &str) {
             let mut frames = [0u64; DEPTH];
             if let Some(k) = capture(h, &mut frames) {
                 let stack: Vec<String> = frames[..k].iter().map(|&a| module_offset(a)).collect();
-                if stack.iter().any(|s| s.starts_with("nv") || s.starts_with("win32u") || s.starts_with("gdi32")) {
+                if stack.iter().any(|s| ["nv", "ig", "amd", "ati", "vulkan", "win32u", "gdi32"].iter().any(|d| s.starts_with(d))) {
                     crate::info!("stacks ({what}): thread {tid}: {}", stack.join(" < "));
                 }
             }

@@ -64,6 +64,8 @@ Detail Distance	Detay Mesafesi
 LOD distance of objects. Higher reduces pop-in but costs FPS.	Nesnelerin LOD mesafesi. Yükseltmek pop-in'i azaltır ama FPS düşer.
 Foliage Distance	Bitki Örtüsü Uzaklığı
 LOD distance of grass and plants. Higher reduces pop-in but costs FPS.	Çimlerin ve bitkilerin LOD mesafesi. Yükseltmek pop-in'i azaltır ama FPS düşer.
+Foliage Shadows	Bitki Örtüsü Gölgeleri
+How far away plants cast shadows.	Bitki gölgelerinin ne kadar uzaktan görüneceği.
 Ray-Traced Shadows	Ray Tracing Gölgeleri
 More realistic shadows from the sun. Needs a fast graphics card.	Daha gerçekçi güneş gölgeleri. Güçlü bir ekran kartı gerektirir.
 Ray-Traced AO	Ray Tracing AO
@@ -282,6 +284,7 @@ Fullscreen	Tam Ekran
 Centered	Ortada
 Full Width	Tam Genişlik
 Original (PS4)	Orijinal (PS4)
+Original (PS4 Pro)	Orijinal (PS4 Pro)
 {} (Original)	{} (Orijinal)
 {} % (Original)	%{} (Orijinal)
 {} %	%{}

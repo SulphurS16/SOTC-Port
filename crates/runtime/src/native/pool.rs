@@ -110,6 +110,45 @@ pub fn own() -> u64 {
     OWN.load(Relaxed)
 }
 
+/// The card is part of the processor and has no memory but the PC's. (`SOTC_CHIP=1`, a test: as if this one were.)
+pub fn chip() -> bool {
+    static TEST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("SOTC_CHIP").is_ok_and(|v| v == "1"));
+    *TEST || !core().g.caps.discrete
+}
+
+/// What is left for this program of the memory the card works in, as far as the system tells: what other programs hold of a card of its own (`wholecard`; `SOTC_OTHERS=MIB`, a test: so much), or how much of the PC's memory
+/// is free where the card has none (`SOTC_FREE=MIB`: so much). None: not told.
+///
+/// The system's own answer to one program (`gpu::Gpu::video_memory`) says neither. On 2027-01-02 it granted this one 23.4 of 24 GB while others held 8, and a player's card of 16 GB was full to the brim, with others'
+/// programs beside (issue 16). And of a PC's 32 GB it granted a chip in the processor 18, whoever else needed them: the game took 13.5 and stood still now and then (issue 12).
+fn left(ours: u64) -> Option<u64> {
+    static TEST: std::sync::LazyLock<[Option<u64>; 2]> = std::sync::LazyLock::new(|| ["SOTC_OTHERS", "SOTC_FREE"].map(|n| std::env::var(n).ok()?.trim().parse::<u64>().ok().map(|m| m << 20)));
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let g = core().g;
+    let (left, told) = if chip() {
+        let (ram, free) = crate::hwprobe::memory_mib();
+        if ram == 0 {
+            return None;
+        }
+        let free = TEST[1].map_or(free, |m| m >> 20);
+        // (The system and all else go on needing some: a tenth of it stays free, two gigabytes at least.)
+        let spare = (ram / 10).max(2048);
+        (((ours >> 20) + free).saturating_sub(spare) << 20, format!("the card works in the PC's memory, {free} of its {ram} MiB are free, {spare} stay so"))
+    } else {
+        let [asked, there] = crate::wholecard::held(g.caps.number?)?;
+        // (`SOTC_VRAM`: as if the card were no larger than that.)
+        let whole = Some(gnm::gpu::BUDGET.load(Relaxed)).filter(|&b| b != 0).unwrap_or(g.caps.video_memory);
+        let others = TEST[0].unwrap_or_else(|| crate::wholecard::others(asked, ours, whole));
+        (whole.saturating_sub(others), format!("of the card's {} MiB all programs have asked for {}, {} lie there", whole >> 20, asked >> 20, there >> 20))
+    };
+    let mib = left >> 20;
+    if mib.abs_diff(SAID.load(Relaxed)) > 1024 {
+        SAID.store(mib, Relaxed);
+        crate::info!("native: {told}: {mib} are left to the game, which has {}", ours >> 20);
+    }
+    Some(left)
+}
+
 /// What this card has for textures now.
 fn by_the_card() -> u32 {
     let g = core().g;
@@ -121,7 +160,16 @@ fn by_the_card() -> u32 {
     // (Meshes nobody reads make room when textures want it, and those that are read come before textures: `heat`.)
     let (cold, near) = super::heat::wants();
     let stays = (g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts)) + near).saturating_sub(cold);
-    pool(granted, stays, own)
+    let left = left(stays + parts);
+    gnm::gpu::TIGHT.store(left.is_some_and(|l| stays + parts > l / 100 * 70), Relaxed);
+    beside(pool(granted, stays, own), left.map(|l| pool(l.min(granted), stays, own)), if chip() { 1024 } else { ENOUGH })
+}
+
+/// What the textures keep, MiB, however much other programs hold. What stands before the camera takes 600 to 1,500; the rest is what was seen a while ago and comes back when it is seen again.
+const ENOUGH: u32 = 2048;
+/// The budget: as the system grants it, and no more than is left beside other programs, which costs the textures nothing below `enough`.
+fn beside(granted: u32, left: Option<u32>, enough: u32) -> u32 {
+    left.map_or(granted, |l| granted.min(l.max(enough)))
 }
 
 /// The budget, for so many bytes granted, taken by all that stays, and among that by the levels that are always there. (Some of it is left free, for what comes on top while the
@@ -143,5 +191,14 @@ mod tests {
         assert!((800..1200).contains(&of(6.0)), "{}", of(6.0));
         assert!((2000..2800).contains(&of(8.0)), "{}", of(8.0));
         assert_eq!(of(16.0), super::GAMES);
+    }
+
+    /// Other programs take from what the system would grant, but not what the textures need.
+    #[test]
+    fn others_are_left_theirs() {
+        let of = super::beside;
+        assert_eq!((of(5120, None, 2048), of(5120, Some(5120), 2048)), (5120, 5120));
+        assert_eq!((of(5120, Some(3000), 2048), of(5120, Some(500), 2048)), (3000, 2048));
+        assert_eq!((of(1200, Some(500), 2048), of(384, Some(384), 2048)), (1200, 384));
     }
 }
