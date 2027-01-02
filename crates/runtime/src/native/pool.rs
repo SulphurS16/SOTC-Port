@@ -148,7 +148,7 @@ fn left(ours: u64) -> Option<u64> {
 
 /// What this card has for textures now. `chosen`: what the player lets them have at most (0: no choice), for which others' programs needn't give way.
 ///
-/// (Until 0.1.5 a choice was taken as it was: with Original (PS4), 5 GB, a card of 8 GB filled up within a minute and all that is drawn from went over the bus, issue 22.)
+/// (Until 0.1.5 a choice was taken as it was: with Original (PS4), 5 GB, a card of 8 GB filled up within a minute and all geometry went over the bus, issue 22.)
 fn by_the_card(chosen: u32) -> u32 {
     let g = core().g;
     let (_, [own, ..]) = core().textures.files();
@@ -166,9 +166,13 @@ fn by_the_card(chosen: u32) -> u32 {
     match chosen {
         0 => beside,
         // (More than is free of the PC's memory isn't there for a chip, whatever the system grants.)
-        n => n.min(if chip() { beside } else { all }),
+        n => n.min(if chip() { beside } else { all.max(SHARP) }),
     }
 }
+
+/// What a player's choice always gives the textures, MiB, on cards that haven't even the room for that: all that stands before the camera at 1080p is whole with it. (Left to itself a card of 4 GB has 700 to 800 and shows some of
+/// them coarser. Whoever chose Original (PS4) there wanted them sharp, and pays for it with a part of them in the PC's memory.)
+const SHARP: u32 = 1536;
 
 /// What the textures keep, MiB, however much other programs hold, and however many meshes lie on the card that nobody reads. What stands before the camera takes 600 to 1,500; the rest is what was seen a while ago and
 /// comes back when it is seen again.
