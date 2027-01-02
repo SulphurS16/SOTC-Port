@@ -4,7 +4,13 @@ use crate::{Uploads, program, two};
 use gpu::{Access, Buffer, Build, Commands, Gpu, Pipeline, Query, Tree, TreeBuild, Triangles};
 use std::collections::{HashMap, VecDeque};
 
-/// A mesh as an engine draws it.
+/// Where on the card the data lies now that the caller knows by an address of its own; None: nowhere any more. What it says holds for the frame that is being recorded.
+///
+/// (A mesh waits for its turn before it is sorted, and its data may be moved meanwhile. Until 0.1.5 meshes were known by where they lay when they were taken: on cards that move them, 8 GB and less, trees were made from
+/// whatever lay there by then, of triangles across the whole land. The rays took 100 to 250 ms instead of half a one, for as long as the game ran, 2027-01-02.)
+pub type Find = fn(u64) -> Option<u64>;
+
+/// A mesh as an engine draws it, by the caller's own addresses (`Find`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Mesh {
     /// The place (three floats) of the corner an index of 0 names, the bytes to the next one, how many there can be.
@@ -17,8 +23,9 @@ pub struct Mesh {
     pub count: u32,
 }
 impl Mesh {
-    fn triangles(&self, rows: u64) -> Triangles {
-        Triangles { vertices: self.corners, stride: self.step, most: self.room.max(1) - 1, indices: self.indices, wide: self.wide, triangles: self.count / 3, opaque: true, rows }
+    /// `rows`: an address of the card's.
+    fn triangles(&self, find: Find, rows: u64) -> Option<Triangles> {
+        Some(Triangles { vertices: find(self.corners)?, stride: self.step, most: self.room.max(1) - 1, indices: find(self.indices)?, wide: self.wide, triangles: self.count / 3, opaque: true, rows })
     }
     pub fn good(&self) -> bool {
         self.count >= 3 && self.corners != 0 && self.indices != 0 && self.step >= 12
@@ -68,6 +75,7 @@ const REST: u64 = 1200;
 
 pub struct Scene {
     gpu: &'static Gpu,
+    find: Find,
     place: Pipeline,
     uploads: Uploads,
     models: Vec<Option<Model>>,
@@ -101,12 +109,13 @@ pub struct Scene {
 
 
 impl Scene {
-    pub fn new(gpu: &'static Gpu) -> Result<Scene, String> {
+    pub fn new(gpu: &'static Gpu, find: Find) -> Result<Scene, String> {
         if !gpu.caps.rays {
             return Err("the graphics card or its driver has no ray tracing".into());
         }
         Ok(Scene {
             gpu,
+            find,
             place: program(gpu, include_bytes!("../shaders/place.comp.spv"))?,
             uploads: Uploads::new(gpu),
             models: vec![None], // (0 is nobody's.)
@@ -218,7 +227,7 @@ impl Scene {
     }
     /// A mesh whose corners are this frame's alone.
     pub fn moving(&mut self, m: &Mesh, rows: u64) {
-        self.moving.push(m.triangles(rows));
+        self.moving.extend(m.triangles(self.find, rows));
     }
 
     /// Bytes of the trees that are kept, how many there are, and how many are still to be sorted.
@@ -244,7 +253,8 @@ impl Scene {
                 }
                 continue;
             }
-            let t = x.mesh.triangles(0);
+            // (Gone before its turn came: whoever took it gives it back.)
+            let Some(t) = x.mesh.triangles(self.find, 0) else { continue };
             let s = gpu.size_of(&[t], Build::Keep);
             x.tree = Some(gpu.tree(s.tree, false)?);
             built.new += k;

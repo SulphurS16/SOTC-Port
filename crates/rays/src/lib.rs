@@ -13,7 +13,7 @@ mod light;
 mod scene;
 
 pub use light::{CAMERA, Kind, Light, Times, To, Want};
-pub use scene::{Built, Mesh, Room, Scene};
+pub use scene::{Built, Find, Mesh, Room, Scene};
 
 fn program(gpu: &'static gpu::Gpu, b: &[u8]) -> Result<gpu::Pipeline, String> {
     let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();

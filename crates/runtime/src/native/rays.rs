@@ -186,8 +186,10 @@ pub fn take(l: &[Option<Caster>]) -> Vec<u32> {
             }
         }
     }
+    // (`SOTC_RAYS_LATE=FRAMES`, a test: their turn comes so much later, and much has moved by then.)
+    static LATE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("SOTC_RAYS_LATE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8));
     let s = g.as_mut().unwrap();
-    l.iter().map(|c| c.and_then(|c| mesh(&c)).map_or(0, |m| s.scene.take(&m, 8))).collect()
+    l.iter().map(|c| c.and_then(|c| mesh(&c)).map_or(0, |m| s.scene.take(&m, *LATE))).collect()
 }
 pub fn give(l: &[u32]) {
     if let Some(s) = STATE.lock().as_mut() {
@@ -195,17 +197,19 @@ pub fn give(l: &[u32]) {
     }
 }
 
+/// Where on the card the game's address leads now.
 fn at(a: u64) -> Option<u64> {
-    // (A mesh's data may lie anywhere, and where it is now holds for this frame's builds: it is kept there some frames after it moved.)
+    // (A mesh's data may lie anywhere, and where it is now holds for this frame's builds alone: it is kept there four frames after it moved.)
     if let Some((b, at, _)) = core().arena.still.as_ref().and_then(|s| s.find(a)) {
         return Some(b.address + at);
     }
     let (b, at) = core().space.find(a)?;
     Some(b.address + at)
 }
+/// By the game's addresses, which stay (`rays::Find`).
 fn mesh(c: &Caster) -> Option<Mesh> {
-    let m = Mesh { corners: at(c.corners)?, step: c.step, room: c.room, indices: at(c.indices)?, wide: c.wide, count: c.count };
-    m.good().then_some(m)
+    let m = Mesh { corners: c.corners, step: c.step, room: c.room, indices: c.indices, wide: c.wide, count: c.count };
+    (m.good() && at(c.corners).is_some() && at(c.indices).is_some()).then_some(m)
 }
 
 // --- The game's dispatches ------------------------------------------------------------------------------------------------------
@@ -344,7 +348,7 @@ impl State {
     fn new() -> Result<State, String> {
         let g = core().g;
         Ok(State {
-            scene: Scene::new(g)?,
+            scene: Scene::new(g, at)?,
             light: Light::new(g)?,
             camera: g.buffer(256)?,
             last: g.buffer(256)?,
