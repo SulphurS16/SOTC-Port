@@ -306,26 +306,23 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
     if std::env::var("SOTC_WHOLE_TEXTURES").is_ok_and(|v| v == "1") {
         gnm::textures::WHOLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // (Cards below 20 GB leave little memory lying empty between buffers and textures; larger ones take it in large pieces, which the driver is asked for less often. Cards of 6 GB and less have nothing behind what isn't in
-    // use of the game's buffers either, and those of 8 GB where the scene is larger than 1080 lines: half a gigabyte less, for 5 to 20 % of the card's time, as the card finds such memory page by page (2027-01-02).
-    // `SOTC_SPARING=0|1|2`, `SOTC_SPREAD=0|1`.)
+    // (Cards below 20 GB leave little memory lying empty between buffers and textures; larger ones take it in large pieces, which the driver is asked for less often. `SOTC_SPARING=0|1|2`.)
     // (A card in the processor lives on the PC's memory and is sparing with it too. Its memory comes at a gigabyte a second on a player's Arc, 120 to 670 ms for a large piece, and everybody who needed the driver meanwhile
     // waited.)
     let (size, chip) = (as_with.map_or(g.caps.video_memory, |m| m << 20), !g.caps.discrete || std::env::var("SOTC_CHIP").is_ok_and(|v| v == "1"));
     let sparing = match std::env::var("SOTC_SPARING").ok().and_then(|v| v.trim().parse::<u8>().ok()) {
         Some(n) => n,
-        None if size <= 9 << 30 || chip => 1,
+        None if small(size) || chip => 1,
         None if size < 20 << 30 => 2,
         None => 0,
     };
     gnm::gpu::SPARING.store(sparing, std::sync::atomic::Ordering::Relaxed);
+    // (Small cards also have nothing behind what isn't in use of the game's buffers, half a gigabyte less, which costs nothing; and their meshes lie where they are read, `gnm::still`, for 7 to 11 % of the card's time at
+    // 1440p, `tools/run/cost.py`, 2027-01-02. `SOTC_SPREAD=0|1`, `SOTC_HEAT=0|1`.)
     let spread = match std::env::var("SOTC_SPREAD").as_deref() {
         Ok("0") => false,
         Ok("1") => g.spreads(),
-        _ => {
-            let (w, h) = crate::window::sizes().render;
-            (size <= 13 << 29 || size <= 9 << 30 && w * h > 2_400_000) && !chip && g.spreads()
-        }
+        _ => small(size) && g.spreads(),
     };
     if sparing > 0 {
         crate::info!("native: sparing with the card's memory{}", if spread { ", which lies only behind what is in use of the game's buffers" } else { "" });
@@ -443,6 +440,15 @@ pub fn start(title: Option<&str>) -> Result<(), String> {
         showing::show_in(g.surface(w.hinstance, w.hwnd)?, (CLIENT_W.load(Relaxed), CLIENT_H.load(Relaxed)))?;
     }
     Ok(())
+}
+
+/// A card with little memory, by its size in bytes.
+///
+/// **Its programs are of another form** (`shaders::Options::heat`), and what a player prepared is good for that form alone. Whoever moves this border, or lets it go by something else than the card, has to raise
+/// `sotc_config::PREPARES` as well. On 2027-01-02 it nearly went out going by the picture's size too: every card of 8 GB would have begun 0.1.5 at 1080p without one prepared shader, with the launcher saying that all are
+/// ready.
+fn small(size: u64) -> bool {
+    size <= 9 << 30
 }
 
 /// What a preparing holds for: the card, its driver, the translator and the port, by the version since which it makes the same (a later one may prepare more, or mend a program: what is kept already isn't
@@ -771,5 +777,16 @@ mod waits {
         }
         super::statics::next_frame();
         super::rays::next_frame();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Which cards have programs of the small cards' form, in every version whose shaders are to stay good (`small`).
+    #[test]
+    fn the_small_cards_stay_the_same() {
+        let of = |gib: f64| super::small((gib * 1073741824.0) as u64);
+        assert_eq!([4.0, 6.0, 8.0, 9.0].map(of), [true; 4]);
+        assert_eq!([10.0, 12.0, 16.0, 24.0].map(of), [false; 4]);
     }
 }

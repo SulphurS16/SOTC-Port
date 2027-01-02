@@ -1,4 +1,4 @@
-//! The game's meshes on cards with little memory: what programs read of them lies on the card, all else in the PC's memory.
+//! The game's meshes on cards with little memory: what programs read of them lies on the card, all else in the PC's memory where the card hasn't room for it beside enough textures.
 //!
 //! Standing at the plain the card reads 260 of the 1,810 MiB of buffers the game has there, and 665 in a whole turn of the camera (2026-12-26). So a mesh's data, which never changes, keeps
 //! the address the game knows it by, in windows where nothing else lies (`START`), and may lie anywhere: programs look its place up in a table with a row for every page of 32 KiB
@@ -32,6 +32,38 @@ const COLD_FOR_TEXTURES: Duration = Duration::from_secs(20);
 /// How often it is thought over what comes and goes, and how much at once.
 const EVERY: Duration = Duration::from_millis(100);
 const ONCE: u64 = 48 << 20;
+
+/// How far the card is filled, of so many bytes the system grants: from here on what nobody reads leaves it, and textures go no further either (`native::pool`).
+///
+/// Both have to go by the same number, and what is read has to come beyond it (`LAST`). Until 0.1.5 textures went to 97 % less 100 MB and nothing came above 94 %, which is the same on the 4 GB this was tuned for.
+/// On a player's RTX 2070 Super the textures stood 113 MiB above it once they had filled the card: 1.3 GB of meshes had left it in two seconds, none ever came back, up to 170 MiB of each frame were read over the bus, 25 ms
+/// instead of 10 (issue 22, 2027-01-02).
+pub fn most(granted: u64) -> u64 {
+    (granted / 100 * 94).min((granted / 100 * 97).saturating_sub(100 << 20))
+}
+/// What is read comes to the card up to so many hundredths of what is granted. (From 97 on textures go to the PC's memory themselves, `gpu::Memory`.)
+const LAST: u64 = 96;
+
+/// Where there is room for all of them (`Still::roomy`) so much stays free when they come back unasked, and so much comes at once.
+const FREE: u64 = 192 << 20;
+const UNASKED: u64 = CHUNK[0];
+
+/// Pieces of memory for what moves, made by a thread nobody waits for: those that are there, with their side and since when, and those asked for. (The driver takes 12 ms for 16 MiB of the PC's memory on that player's
+/// PC. Made where they were needed, on the thread that builds the frames, they held up thirty frames in two seconds.)
+#[derive(Default)]
+struct Made {
+    there: Vec<(usize, Buffer, Instant)>,
+    asked: Vec<(usize, u64)>,
+    /// When there was none to be had last, and how often that was.
+    none: Option<Instant>,
+    times: u32,
+}
+/// So long nobody is asked again then.
+const NONE: Duration = Duration::from_secs(3);
+/// So long one waits for somebody who needs it.
+const UNUSED: Duration = Duration::from_secs(5);
+/// How soon it is looked again after pieces were asked for.
+const SOON: Duration = Duration::from_millis(15);
 
 /// Where data lies: on the card (0) or in the PC's memory (1), in which piece, where in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,11 +222,22 @@ struct Said {
     full: u64,
 }
 
+/// Bytes of meshes: on the card and read by nobody for a while, which go when something else wants the room; in the PC's memory and read lately; in the PC's memory in all.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Wants {
+    pub cold: u64,
+    pub near: u64,
+    pub away: u64,
+}
+
 pub struct Still {
     g: &'static Gpu,
     /// For each page the address its data has for the card, and in the upper 16 bits the block's number.
     table: Buffer,
     all: Mutex<All>,
+    made: Arc<Mutex<Made>>,
+    /// Textures have enough beside all meshes: these belong on the card, read or not.
+    roomy: std::sync::atomic::AtomicBool,
 }
 
 /// So much is taken of a piece for `n` bytes.
@@ -208,10 +251,14 @@ impl Still {
         let table = g.buffer(shaders::PAGES as u64 * 8).ok()?;
         let mut a = All { blocks: vec![None], ..Default::default() };
         a.addresses.hole(START, END - START);
-        Some(Still { g, table, all: Mutex::new(a) })
+        Some(Still { g, table, all: Mutex::new(a), made: Default::default(), roomy: Default::default() })
     }
     pub(crate) fn table(&self) -> u64 {
         self.table.address
+    }
+    /// Whether textures have enough beside all meshes.
+    pub fn roomy(&self, yes: bool) {
+        self.roomy.store(yes, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn has(&self, address: u64) -> bool {
         (START..END).contains(&address)
@@ -242,10 +289,66 @@ impl Still {
         Some(Place { side, chunk, at: 0 })
     }
 
+    /// Room for a block that moves while frames are built: where there is some, or in a piece that was made for it. Err: how large a one it needs.
+    fn place_moved(&self, a: &mut All, side: usize, bytes: u64, not: &[u32]) -> Result<Place, u64> {
+        if let Some(p) = self.place(a, side, bytes, not, false) {
+            return Ok(p);
+        }
+        let n = size(bytes);
+        let whole = if n > CHUNK[side] / 4 { n.next_multiple_of(64 << 10) } else { CHUNK[side] };
+        let mut l = self.made.lock();
+        let i = l.there.iter().position(|x| x.0 == side && x.1.size == whole).ok_or(whole)?;
+        let buffer = Arc::new(l.there.swap_remove(i).1);
+        let mut room = Room::new(whole);
+        room.take(0, n);
+        let chunk = a.sides[side].add(Chunk { buffer, room });
+        Ok(Place { side, chunk, at: 0 })
+    }
+    /// Has pieces made, as many as `wanted` names beyond those that are there or on their way. False: none are to come.
+    fn make(&self, mut wanted: Vec<(usize, u64)>) -> bool {
+        let mut l = self.made.lock();
+        if wanted.is_empty() || l.none.is_some_and(|t| t.elapsed() < NONE) {
+            return false;
+        }
+        for h in l.there.iter().map(|x| (x.0, x.1.size)).chain(l.asked.iter().copied()) {
+            if let Some(i) = wanted.iter().position(|w| *w == h) {
+                wanted.swap_remove(i);
+            }
+        }
+        if wanted.is_empty() {
+            return true;
+        }
+        l.asked.extend(&wanted);
+        let (g, made, all) = (self.g, self.made.clone(), wanted.clone());
+        let work = move || {
+            for (side, whole) in wanted {
+                let b = if side == 0 { g.buffer(whole) } else { g.far_buffer(whole) };
+                let mut l = made.lock();
+                l.asked.iter().position(|x| *x == (side, whole)).map(|i| l.asked.swap_remove(i));
+                match b {
+                    Ok(b) => l.there.push((side, b, Instant::now())),
+                    Err(e) => {
+                        (l.none, l.times) = (Some(Instant::now()), l.times + 1);
+                        if l.times <= 5 {
+                            gpu::say(1, &format!("no memory for the game's meshes: {e}"));
+                        }
+                    }
+                }
+            }
+        };
+        let made = std::thread::Builder::new().name("meshes' memory".into()).spawn(work).is_ok();
+        if !made {
+            l.asked.retain(|x| !all.contains(x));
+        }
+        made
+    }
+
     /// An address for a block of `n` bytes that never changes; None: there is no room.
     pub(crate) fn take(&self, n: u64) -> Option<u64> {
-        // (While a place loads all of its meshes come at once. Those that find the card filled go to the PC's memory, and what is read of them follows.)
-        let full = self.g.video_memory().is_some_and(|[granted, used]| used > granted / 100 * 70);
+        // (While a place loads all of its meshes come at once. Those that find the card filled go to the PC's memory, and what is read of them follows. Where there is room for all it is filled only near its end: with the
+        // smaller cards' 70 % every mesh met on a ride was first read over the bus on cards of 8 GB, while a gigabyte of theirs lay empty.)
+        let roomy = self.roomy.load(std::sync::atomic::Ordering::Relaxed);
+        let full = self.g.video_memory().is_some_and(|[granted, used]| if roomy { used + n + FREE > most(granted) } else { used > granted / 100 * 70 });
         let mut a = self.all.lock();
         let number = match a.free.pop() {
             Some(n) => n,
@@ -379,9 +482,9 @@ impl Still {
             return;
         }
         a.at = Some(now);
+        self.made.lock().there.retain(|x| now - x.2 < UNUSED);
         let Some([granted, used]) = self.g.video_memory() else { return };
-        // (Textures go as far, `native::pool`: they give way by their own budget where meshes need the room, `wants`.)
-        let most = granted / 100 * 94;
+        let most = most(granted);
         let frame = a.frame;
         let still = |b: &Block| !b.moving && !b.gone && b.laid + 3 <= frame;
         // What is read and lies in the PC's memory: small ones first, which are the most for their bytes.
@@ -413,7 +516,7 @@ impl Still {
                 over = over.saturating_sub(b);
             }
         }
-        let mut room = most.saturating_sub(used).min(ONCE);
+        let mut room = (granted / 100 * LAST).saturating_sub(used).min(ONCE);
         let mut come = vec![];
         for (b, n) in near {
             if b > room {
@@ -422,6 +525,15 @@ impl Still {
             }
             room -= b;
             come.push(n);
+        }
+        // Those that had to go come back where there is room for all, a few at a time and only while nobody waits for any.
+        if come.is_empty() && out.is_empty() && self.roomy.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut room = most.saturating_sub(used + FREE).min(UNASKED);
+            for (n, b) in a.blocks.iter().enumerate() {
+                let Some(b) = b.as_ref().filter(|b| still(b) && b.place.side == 1 && size(b.bytes) <= room) else { continue };
+                room -= size(b.bytes);
+                come.push(n as u16);
+            }
         }
         // Pieces of the card's memory that lie nearly empty are cleared.
         let bytes = |a: &All, l: &[u16]| l.iter().map(|n| size(a.blocks[*n as usize].as_ref().unwrap().bytes)).sum::<u64>();
@@ -435,23 +547,26 @@ impl Still {
         if out.is_empty() && come.is_empty() && within.is_empty() {
             return;
         }
-        let mut c = match self.g.commands_on(Queue::Copies) {
-            Ok(c) => c,
-            Err(e) => return gpu::say(1, &format!("meshes stay where they are: {e}")),
-        };
-        c.buffers(Access::All, Access::CopyFrom);
-        c.barriers();
-        let mut moves = vec![];
-        for (l, side, new) in [(out, 1, true), (come, 0, true), (within, 0, false)] {
+        // Where each goes, as far as there are places; the others when there are some.
+        let (mut moves, mut copies, mut lack, mut small) = (vec![], vec![], vec![], [0; 2]);
+        for (l, side, moved) in [(out, 1, true), (come, 0, true), (within, 0, false)] {
             for n in l {
                 let (bytes, from) = {
                     let b = a.blocks[n as usize].as_ref().unwrap();
                     (b.bytes, b.place)
                 };
-                let Some(to) = self.place(a, side, bytes, if side == 0 { &clear } else { &[] }, new) else { break };
+                let not: &[u32] = if side == 0 { &clear } else { &[] };
+                let to = match if moved { self.place_moved(a, side, bytes, not) } else { self.place(a, side, bytes, not, false).ok_or(0) } {
+                    Ok(to) => to,
+                    Err(0) => break,
+                    Err(whole) => {
+                        if whole == CHUNK[side] { small[side] += size(bytes) } else { lack.push((side, whole)) }
+                        continue;
+                    }
+                };
                 let at = |p: Place| a.sides[p.side].chunks[p.chunk as usize].as_ref().map(|k| (k.buffer.clone(), p.at));
-                let (Some((f, o)), Some((t, q))) = (at(from), at(to)) else { break };
-                c.copy_buffer(&f, o, &t, q, size(bytes).min(f.size - o).min(t.size - q));
+                let (Some(f), Some(t)) = (at(from), at(to)) else { break };
+                copies.push((f, t, size(bytes)));
                 a.blocks[n as usize].as_mut().unwrap().moving = true;
                 moves.push(Move { number: n, to });
                 if from.side != side {
@@ -460,11 +575,26 @@ impl Still {
                 }
             }
         }
-        c.buffers(Access::CopyTo, Access::All);
-        c.barriers();
-        // (Behind all that was sent so far: what filled these blocks is part of it.)
-        let after = self.g.next_submission() - 1;
-        match self.g.submit_on(Queue::Copies, vec![c.finish()], after, &[], None) {
+        (0..2).for_each(|s| lack.extend((0..small[s].div_ceil(CHUNK[s])).map(|_| (s, CHUNK[s]))));
+        if self.make(lack) {
+            a.at = now.checked_sub(EVERY - SOON);
+        }
+        if moves.is_empty() {
+            return;
+        }
+        let sent = self.g.commands_on(Queue::Copies).and_then(|mut c| {
+            c.buffers(Access::All, Access::CopyFrom);
+            c.barriers();
+            for ((f, o), (t, q), n) in &copies {
+                c.copy_buffer(f, *o, t, *q, (*n).min(f.size - o).min(t.size - q));
+            }
+            c.buffers(Access::CopyTo, Access::All);
+            c.barriers();
+            // (Behind all that was sent so far: what filled these blocks is part of it.)
+            let after = self.g.next_submission() - 1;
+            self.g.submit_on(Queue::Copies, vec![c.finish()], after, &[], None)
+        });
+        match sent {
             Ok(n) => a.coming.push((n, moves)),
             Err(e) => {
                 gpu::say(1, &format!("meshes stay where they are: {e}"));
@@ -478,15 +608,19 @@ impl Still {
         }
     }
 
-    /// Bytes on the card that nobody has read for a while, which go when something else wants the room; and bytes that were read lately and lie in the PC's memory.
-    pub fn wants(&self) -> (u64, u64) {
+    /// What the room for everything else depends on.
+    pub fn wants(&self) -> Wants {
         let now = Instant::now();
         let a = self.all.lock();
-        let lately = |b: &Block| b.read.is_some_and(|t| now - t < COLD_FOR_TEXTURES);
-        a.blocks.iter().flatten().filter(|b| !b.gone).fold((0, 0), |s, b| match (b.place.side, lately(b)) {
-            (0, false) => (s.0 + size(b.bytes), s.1),
-            (1, true) => (s.0, s.1 + size(b.bytes)),
-            _ => s,
+        a.blocks.iter().flatten().filter(|b| !b.gone).fold(Wants::default(), |mut s, b| {
+            let (n, lately) = (size(b.bytes), b.read.is_some_and(|t| now - t < COLD_FOR_TEXTURES));
+            if b.place.side == 1 {
+                s.away += n;
+                s.near += if lately { n } else { 0 };
+            } else if !lately {
+                s.cold += n;
+            }
+            s
         })
     }
     /// Bytes of blocks, and taken for them: on the card, in the PC's memory.

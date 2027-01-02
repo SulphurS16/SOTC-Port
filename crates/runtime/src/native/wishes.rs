@@ -73,7 +73,7 @@ pub fn status() -> Option<String> {
     })
 }
 
-/// Bytes of the card's memory that all that is looked at would take beyond what textures have.
+/// Bytes of the card's memory that all that is looked at would take beyond what textures have, as far as their budget goes (at its end others give way, and nothing more is taken).
 static WANTED: AtomicU64 = AtomicU64::new(0);
 pub fn wanted() -> u64 {
     WANTED.load(Relaxed)
@@ -228,7 +228,8 @@ extern "sysv64" fn counted(manager: u64) {
                 None => least += bytes(o.texture, rd::<u8>(o.slot + 0xD) as u64),
             }
         }
-        WANTED.store(((taken[0] + least).saturating_sub(now) as f64 * super::pool::EACH) as u64, Relaxed);
+        let more = (taken[0] + least).min(super::pool::budget()).saturating_sub(now);
+        WANTED.store((more as f64 * super::pool::EACH) as u64, Relaxed);
         let may = room(now);
         // All of it a little coarser where not even what is looked at fits, but no more than helps. (Back at once, to the next but one step where it fits only just.)
         let last = COARSER.len() - 1;

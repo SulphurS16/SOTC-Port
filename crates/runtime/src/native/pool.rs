@@ -89,10 +89,7 @@ pub fn tend(ms: f32) {
     }
     s.at = now;
     set(IN_FLIGHT, loads());
-    let want = match CHOSEN.load(Relaxed) {
-        0 => by_the_card(),
-        n => n,
-    };
+    let want = by_the_card(CHOSEN.load(Relaxed));
     // (Small changes aren't worth textures that go and come back; a smaller gain is taken once it has been there for a while.)
     let more = if now - s.told > Duration::from_secs(8) { s.pool / 32 } else { s.pool / 8 };
     if (want < s.pool - s.pool / 32 || want > s.pool + more || s.pool == 0 && want != 0) && set(POOL, want) {
@@ -149,24 +146,38 @@ fn left(ours: u64) -> Option<u64> {
     Some(left)
 }
 
-/// What this card has for textures now.
-fn by_the_card() -> u32 {
+/// What this card has for textures now. `chosen`: what the player lets them have at most (0: no choice), for which others' programs needn't give way.
+///
+/// (Until 0.1.5 a choice was taken as it was: with Original (PS4), 5 GB, a card of 8 GB filled up within a minute and all that is drawn from went over the bus, issue 22.)
+fn by_the_card(chosen: u32) -> u32 {
     let g = core().g;
     let (_, [own, ..]) = core().textures.files();
     OWN.store(own, Relaxed);
     let granted = g.video_memory().map_or((g.caps.video_memory as f64 * 0.85) as u64, |x| x[0]);
     // (All that is counted for this program but the streamed parts: programs' code, lists and what else the driver keeps are some 900 MiB beside our own things.)
     let [stays, _, parts, _] = g.video_memory_of();
-    // (Meshes nobody reads make room when textures want it, and those that are read come before textures: `heat`.)
-    let (cold, near) = super::heat::wants();
-    let stays = (g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts)) + near).saturating_sub(cold);
+    let stays = g.video_memory().map_or(stays + (900 << 20), |x| x[1].saturating_sub(parts));
     let left = left(stays + parts);
     gnm::gpu::TIGHT.store(left.is_some_and(|l| stays + parts > l / 100 * 70), Relaxed);
-    beside(pool(granted, stays, own), left.map(|l| pool(l.min(granted), stays, own)), if chip() { 1024 } else { ENOUGH })
+    let (meshes, enough) = (super::heat::wants(), if chip() { 1024 } else { ENOUGH });
+    let of = |granted: u64| share(granted, stays, meshes, own, enough);
+    super::heat::roomy(pool(left.map_or(granted, |l| l.min(granted)), stays + meshes.away, own) >= enough);
+    let (all, beside) = (of(granted), beside(of(granted), left.map(|l| of(l.min(granted))), enough));
+    match chosen {
+        0 => beside,
+        // (More than is free of the PC's memory isn't there for a chip, whatever the system grants.)
+        n => n.min(if chip() { beside } else { all }),
+    }
 }
 
-/// What the textures keep, MiB, however much other programs hold. What stands before the camera takes 600 to 1,500; the rest is what was seen a while ago and comes back when it is seen again.
+/// What the textures keep, MiB, however much other programs hold, and however many meshes lie on the card that nobody reads. What stands before the camera takes 600 to 1,500; the rest is what was seen a while ago and
+/// comes back when it is seen again.
 const ENOUGH: u32 = 2048;
+/// The budget beside the game's meshes (`gnm::still`). Where textures have `enough` beside all of them, room stays for those in the PC's memory as well: they are 1.4 GB, each wanted again a turn of the camera or a ride
+/// later. (Given to textures instead, what a mesh left was filled at once, and the next one had to go.) Where they haven't, the meshes nobody reads make room, as far as that, and only those that are read come first.
+fn share(granted: u64, stays: u64, m: gnm::still::Wants, own: u64, enough: u32) -> u32 {
+    pool(granted, stays + m.away, own).max(pool(granted, (stays + m.near).saturating_sub(m.cold), own).min(enough))
+}
 /// The budget: as the system grants it, and no more than is left beside other programs, which costs the textures nothing below `enough`.
 fn beside(granted: u32, left: Option<u32>, enough: u32) -> u32 {
     left.map_or(granted, |l| granted.min(l.max(enough)))
@@ -175,7 +186,7 @@ fn beside(granted: u32, left: Option<u32>, enough: u32) -> u32 {
 /// The budget, for so many bytes granted, taken by all that stays, and among that by the levels that are always there. (Some of it is left free, for what comes on top while the
 /// game goes on.)
 fn pool(granted: u64, stays: u64, own: u64) -> u32 {
-    let room = granted as f64 * 0.97 - 100e6 - stays as f64;
+    let room = gnm::still::most(granted) as f64 - stays as f64;
     (((own as f64 + room.max(0.0) / EACH) / 1048576.0) as u32 / 32 * 32).clamp(LEAST, GAMES)
 }
 
@@ -191,6 +202,28 @@ mod tests {
         assert!((800..1200).contains(&of(6.0)), "{}", of(6.0));
         assert!((2000..2800).contains(&of(8.0)), "{}", of(8.0));
         assert_eq!(of(16.0), super::GAMES);
+    }
+
+    /// The meshes nobody reads stay while textures have enough, make room up to that, and those that are read come first; a card of 8, 6 and 4 GB.
+    #[test]
+    fn meshes_and_textures() {
+        // (`there`: MiB of meshes on the card, of 1,300; 200 of them are read.)
+        let of = |gb: f64, there: u64, near: u64| {
+            let m = gnm::still::Wants { cold: there.saturating_sub(200 - near) << 20, near: near << 20, away: (1300 - there) << 20 };
+            super::share((gb * 0.93 * 1073741824.0) as u64, (1900 + there) << 20, m, 320 << 20, 2048)
+        };
+        // 8 GB: the same wherever they lie.
+        assert!(of(8.0, 1300, 0) > 2048);
+        assert_eq!((of(8.0, 200, 0), of(8.0, 100, 100)), (of(8.0, 1300, 0), of(8.0, 1300, 0)));
+        // 6 GB: they make room as far as textures need it, and it stays so once they have gone.
+        assert_eq!((of(6.0, 1300, 0), of(6.0, 400, 0)), (2048, 2048));
+        // 4 GB: all that nobody reads goes, and what is read comes first.
+        assert!((super::LEAST + 300..1400).contains(&of(4.0, 1300, 0)), "{}", of(4.0, 1300, 0));
+        assert_eq!((of(4.0, 200, 0), of(4.0, 100, 100)), (of(4.0, 1300, 0), of(4.0, 1300, 0)));
+        // With the textures at their budget there is room below what meshes that are read may fill.
+        for granted in [3178u64 << 20, 6949 << 20, 14 << 30] {
+            assert!(gnm::still::most(granted) + (90 << 20) < granted / 100 * 97);
+        }
     }
 
     /// Other programs take from what the system would grant, but not what the textures need.

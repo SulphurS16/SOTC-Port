@@ -11,9 +11,16 @@ pub fn tend() {
     s.sort(super::wishes::wanted());
 }
 
-/// How many bytes of the card's memory would go if something else wanted them, and how many more meshes want themselves.
-pub fn wants() -> (u64, u64) {
-    core().arena.still.as_ref().map_or((0, 0), |s| s.wants())
+/// What the game's meshes have and want of the card's memory; nothing where all of them always lie there.
+pub fn wants() -> gnm::still::Wants {
+    core().arena.still.as_ref().map_or_else(Default::default, |s| s.wants())
+}
+
+/// Textures have enough beside all meshes.
+pub fn roomy(yes: bool) {
+    if let Some(s) = &core().arena.still {
+        s.roomy(yes);
+    }
 }
 
 pub fn status() -> Option<String> {

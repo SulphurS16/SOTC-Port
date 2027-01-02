@@ -11,8 +11,8 @@ const SMALL: u64 = 32 << 20;
 /// them as they went one by one, what stays another 250. After a tour of seven places it is 73 instead of 591 MiB, and 34 instead of 258 (2026-12-25, eleven ways tried on a record of what
 /// a run takes and gives back, `tools/run/places_sim.py`).
 ///
-/// Until 2027-01-02 only cards of 8 GB and less had them, for the sake of speed; but it is what lies behind the game's buffers page by page (`spread`) that costs it, a fifth of the card's time for a frame at 1440p, and small
-/// blocks cost nothing (`tools/run/cost.py`, the best of each part). On a card of 16 GB with rays and everything on Max they take 0.3 to 0.6 GB less over a tour, and what goes as the textures' budget falls really goes: of large
+/// Until 2027-01-02 only cards of 8 GB and less had them, for the sake of speed; but small blocks cost nothing, and neither does memory that lies only behind what is in use (`spread`). What those cards pay for is that their
+/// programs say which meshes they read (`gnm::still`), 7 to 11 % of a frame at 1440p (`tools/run/cost.py`, each by itself, the best of each part). On a card of 16 GB with rays and everything on Max they take 0.3 to 0.6 GB less over a tour, and what goes as the textures' budget falls really goes: of large
 /// blocks 3.3 GB stayed taken for half a gigabyte in use. Larger cards have the loaded parts in somewhat larger ones, fewer to ask for.
 fn spared(class: Class, much: bool) -> (u64, u64) {
     match class {
