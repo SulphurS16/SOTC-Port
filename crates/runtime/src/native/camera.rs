@@ -33,7 +33,7 @@
 //! button that turns it back. Off, the answer is no, and nothing drags the view after him either: it moves along with him as the player left it. The button, a colossus looked at, aiming and the game's own shots
 //! have ways of their own.
 //! While it follows (mode 1) there is another that doesn't ask: two pulls (0x7a8e80) that bring the view back to where the way it follows in wants it, one across and one up and down. The second is always on, also while he stands: a view
-//! turned down by 20 degrees was level again after three seconds (issue 11, until 2027-01-01 with the setting off, too). Off, their ramps go down instead of up. Two more keep the camera out of the ground and out of walls: they stay.
+//! turned down by 20 degrees was level again after three seconds (issue 11, until 2027-01-01 with the setting off, too). Off, their ramps go down instead of up, but not while he holds the sword up (`RAISED`). Two more keep the camera out of the ground and out of walls: they stay.
 
 use super::patch::{own, rd, redirect, wr};
 use super::view::Rows;
@@ -60,8 +60,25 @@ static CENTERS: AtomicBool = AtomicBool::new(true);
 pub fn set_centers(on: bool) {
     CENTERS.store(on, Relaxed);
 }
+/// He holds the sword up into the sun, and the sticks aim its light: the view goes where he turns, by the very same pulls and dragging. So they stay whatever the setting says: off, neither stick moved anything (issue 13, 0.1.4).
+/// Told by what he does, two bits of the word the camera reads (+0x410: 0x0040140347f2d128 and its like on foot, 0x00401c0343d0d128 on Agro; the second goes out as he lets the sword down).
+static RAISED: AtomicBool = AtomicBool::new(false);
+const RAISES: u64 = 1 << 42 | 1 << 30;
+fn centers() -> bool {
+    CENTERS.load(Relaxed) || RAISED.load(Relaxed)
+}
 extern "sysv64" fn turns(follows: u64) -> u32 {
-    if CENTERS.load(Relaxed) { own::turns().map_or(0, |f| f(follows)) } else { 0 }
+    // SAFETY: the engine's own object at the entry of its function, which reads the same word.
+    let does: u64 = unsafe { rd(follows + 0x410) };
+    RAISED.store(does & RAISES == RAISES, Relaxed);
+    // (`native camera pulls`: what he does, in the bits the camera goes by, whenever it changes.)
+    if PULLS.load(Relaxed) > 0 {
+        static WAS: AtomicU64 = AtomicU64::new(0);
+        if WAS.swap(does, Relaxed) != does {
+            crate::info!("camera: class {does:#018x}, turns {}, drags {}, the game's answer {}", does >> 0x27 & 3, does >> 0x21 & 15, own::turns().map_or(0, |f| f(follows)));
+        }
+    }
+    if centers() { own::turns().map_or(0, |f| f(follows)) } else { 0 }
 }
 
 /// `native camera pulls`: what moves the view by itself, and by how much, goes into the log for so many calls.
@@ -73,7 +90,7 @@ const CENTERING: [u64; 2] = [0x31D8 - 0x16B0, 0x3210 - 0x16B0];
 /// One of the camera's pulls on an angle: from where it is towards where it wants it, within so much either way, as fast as its ramp has come (`on`: the ramp goes up, else down again).
 #[allow(clippy::too_many_arguments)]
 extern "sysv64" fn eases(is: f32, wants: f32, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, step: f32, pull: u64, on: u32, camera: u64) -> f32 {
-    let centers = CENTERS.load(Relaxed) || !CENTERING.contains(&pull.wrapping_sub(camera));
+    let centers = centers() || !CENTERING.contains(&pull.wrapping_sub(camera));
     let on = if centers { on } else { on & !0xFF };
     let r = own::eases().map_or(is, |g| g(is, wants, a, b, c, d, e, f, step, pull, on, camera));
     // (Nor does it run out: the view stays as it was left from the moment it is switched off.)
@@ -493,7 +510,7 @@ extern "sysv64" fn drag(step: f32, at: u64, view: u64, camera: u64) -> u64 {
         }
     }
     // (`auto_center_camera` off: nothing drags it, it moves along as it stands.)
-    if !CENTERS.load(Relaxed) {
+    if !centers() {
         return 0;
     }
     own::drag().map_or(0, |f| f(step, at, view, camera))
