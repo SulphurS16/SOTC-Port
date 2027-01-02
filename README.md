@@ -26,7 +26,7 @@ Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bl
 - NVIDIA DLSS, AMD FSR and Intel XeSS for upscaling or as anti-aliasing at full size.
 - Ray-traced sun shadows and ambient occlusion.
 - Less pop-in. **Detail Distance** is the LOD distance of objects and **Foliage Distance** that of grass and plants. Both go far beyond the PS4.
-- A better picture than on a PS4 Pro, in 4K and higher, with sharper shadows and textures and farther detail. No Pro mode is needed for it.
+- A quality preset as on a PS4 Pro, and High and Max beyond it, with sharper shadows and textures and farther detail. 4K and higher.
 - Field of view, camera distance and a camera that doesn't center itself. Motion blur, depth of field, bloom, vignette and film grain can be turned off.
 - HDR through the game's own HDR mode.
 - Keyboard and mouse with raw mouse look and a pointer in every menu. Every key can be changed, and the game shows your own keys.

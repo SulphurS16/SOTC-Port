@@ -19,7 +19,7 @@ body:
     attributes:
       label: Version of the port
       description: It is in the launcher's title bar.
-      placeholder: "0.1.4"
+      placeholder: "0.1.5"
     validations:
       required: true
   - type: input

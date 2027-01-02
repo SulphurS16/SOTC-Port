@@ -2,6 +2,21 @@
 
 Newest first.
 
+## 0.1.5
+
+- Buildings are no longer black or missing on GTX 10 cards, and the sword's beam of light shows again (issue #15). Not yet tested on such a card.
+- On Linux through Proton buildings, terrain and decals should be drawn (issue #17). Not yet tested there, and the port is still only made for Windows.
+- Quality Preset has a new step, Original (PS4 Pro) (issue #4). The game was run as on a PS4 Pro and compared. Plants cast shadows three times as far there, and one texture filter is finer. Apart from the resolution, the cloak, the fur, the textures and the far terrain look the same on both consoles.
+- Foliage Shadows is a new setting. High and Max have the longer shadows of plants now, which costs next to no FPS.
+- The game leaves other programs the graphics memory they hold, as long as its own textures stay sharp (issue #16). With 6 GB held by others it takes about 9 GB instead of 10.5 at 1440p on Max with ray tracing.
+- With Texture Quality on Original (PS4) the FPS no longer drop bit by bit on cards with 6 to 8 GB (issue #22). The textures filled the card, and everything else had to be read from the PC's memory. Now they take as much as the card has room for. Not yet confirmed by the player.
+- Ray tracing can no longer crash the game or drop it to a few FPS on cards with 8 GB or less. It happened when models moved in graphics memory at the wrong moment. It was found in a test, no player has reported it.
+- The first start picks settings that suit slow graphics cards and graphics inside a processor (issue #12). If the game is slow on such a PC, choose Reset Settings in the launcher once.
+- On graphics inside a processor the game takes less of the PC's memory (issue #12). That may also end the standstills there, which isn't confirmed. The log now says what a standstill waits for.
+- With Auto-Center Camera off the camera turns with the raised sword again (issue #13).
+- The game starts without XeSS if Intel's library never answers.
+- Shaders prepared for 0.1.1 and later stay good.
+
 ## 0.1.4
 
 - Outside no longer sounds like the Shrine or a cave (issues #10 and #13). Every place has its own reverb, and the port played all of them 7 to 12 dB too loud, the faintest ones outside the most.

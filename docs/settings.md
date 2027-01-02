@@ -12,7 +12,8 @@ All settings are in the launcher and in the game's settings on the page **PC Set
 - **Low Latency** shows what you do sooner. NVIDIA Reflex and AMD Anti-Lag 2 are choices on cards that have them.
 - **Upscaling** offers DLSS, FSR and XeSS. **Upscaling Quality** says how many pixels are rendered. With Native AA it is all of them, and only edges get smoother.
 - **Render Scale** is for playing without an upscaler. Below 100 % the game gets faster, above it sharper.
-- **Quality Preset** sets textures, shadows and detail together, from Low to Max. Original (PS4) is as on the console.
+- **Quality Preset** sets textures, shadows and detail together, from Low to Max. Original (PS4) and Original (PS4 Pro) are as on those consoles.
+- **Texture Quality** on Automatic uses what your graphics card has free. Original (PS4) uses as much as the console, as far as the card has room for it.
 - **Performance Overlay** shows the FPS with all frames in it. Detailed adds the lowest 1 %, the load and the latency.
 
 What does nothing as things are is grey and says why.
@@ -22,18 +23,19 @@ DLSS needs a file from NVIDIA. Choose it and the port offers the download once y
 ## LOD and pop-in
 
 - **Detail Distance** is the LOD distance of objects. The higher it is, the farther away they keep their full detail, and the farther away small things such as stones and ivy appear. It goes up to 800 % of the PS4's.
-- **Foliage Distance** is the LOD distance of grass and plants. It goes up to 400 %. At 230 % and higher, plants also cast shadows farther, as on a PS4 Pro.
+- **Foliage Distance** is the LOD distance of grass and plants. It goes up to 400 %.
 - **Shadow Distance** says how far away shadows are drawn.
+- **Foliage Shadows** says how far away plants cast shadows. On a PS4 Pro it is three times as far as on a PS4. High and Max have that too.
 
 The Max preset sets Detail Distance to 200 % and Foliage Distance to 170 %. On a strong graphics card both can go higher by hand. At 800 % things appear when they are only about ten pixels tall on a 2560x1440 screen. The farthest settings cost about a fifth of the FPS on the open plain of the test PC and next to nothing in the forests.
 
-## Beyond a PS4 Pro
+## PS4 Pro
 
-There is no Pro mode, because nothing is missing without one. A PS4 Pro draws the game at 2560x1440 instead of 1920x1080, or at 60 FPS, and its plants cast shadows three times as far. The port can do all of that at once and goes further.
+On a PS4 Pro the game has a Graphics Mode. Cinematic Mode renders 2560x1440 instead of 1920x1080, and plants cast shadows three times as far. Performance Mode runs at 60 FPS and has one finer texture filter. That is all the game itself does differently there. The game was run here as on a PS4 Pro and its pictures were compared. Wander's cloak, the fur, the textures and the far terrain look the same on both consoles, apart from the resolution.
 
-- **Resolution** matches the screen, 4K included, and **Render Scale** goes above it.
-- **Quality Preset** on Max has sharper shadows and textures and farther detail than a PS4 Pro.
-- **Foliage Distance** at 230 % and higher has its shadows of plants.
+- **Quality Preset** on Original (PS4 Pro) has the longer shadows of plants and the finer filter.
+- **Resolution** matches your screen and **Frame Rate Limit** goes as high as you like, so both modes are possible at once.
+- High and Max go further than a PS4 Pro, with sharper shadows and textures and farther detail.
 
 ## Picture and camera
 

@@ -14,7 +14,7 @@
 
 One PC with a Ryzen 9 5900X, 32 GB of memory, an NVIDIA RTX 4090 and Windows 11. Smaller cards were simulated on it. That shows how much memory the game needs, not how fast a smaller card is.
 
-- The game takes about 6 GB of memory. At 2560x1440 with every setting at its highest it takes about 10 GB of graphics memory, and less on cards that have less.
+- The game takes about 6 GB of memory. At 2560x1440 on the Max preset with ray tracing it takes about 10 GB of graphics memory, and less where the card has less or other programs need some.
 - With 4 GB of graphics memory the game fits at 1920x1080, with a few softer textures.
 - Detail Distance and Foliage Distance above the Max preset are for strong graphics cards.
 - Preparing the game's shaders took under 6 minutes on this PC.
